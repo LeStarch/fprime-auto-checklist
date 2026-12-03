@@ -121,3 +121,35 @@ def test_no_requirements_is_a_failure_not_na():
 def test_sarif_without_rule_metadata_is_unchecked():
     ev = results.CodeqlEvidence(ran=True, findings={}, rules_run=[])
     assert results.judge_item(checklist.ITEMS_BY_ID["3.3"], {}, ev).status == results.UNCHECKED
+
+
+def test_hardware_from_ci_makes_5_3_follow_ci_status():
+    from fprime_auto_checklist.checklist import ITEMS
+    from fprime_auto_checklist.results import NO, UNCHECKED, YES, CodeqlEvidence, judge_item
+
+    item = next(i for i in ITEMS if i.id == "5.3")
+    codeql = CodeqlEvidence(ran=False, reason="not run")
+    no_record = {"status": "fail", "failures": ["no docs/hardware-run.md"]}
+    passing = {"C2": no_record, "C3": {"status": "pass", "detail": "12 checks"}}
+    failing = {"C2": no_record, "C3": {"status": "fail", "failures": ["check 'build' concluded failure"]}}
+    running = {"C2": no_record, "C3": {"status": "skip", "detail": "not done yet: 2 CI check(s) still running"}}
+
+    assert judge_item(item, passing, codeql).status == NO  # default: the hardware-run record decides
+    verdict = judge_item(item, passing, codeql, hardware_from_ci=True)
+    assert verdict.status == YES and any("--hardware-from-ci" in n for n in verdict.notes)
+    assert judge_item(item, failing, codeql, hardware_from_ci=True).status == NO
+    assert judge_item(item, running, codeql, hardware_from_ci=True).status == UNCHECKED
+
+
+def test_ci_status_pending_runs_are_not_failures():
+    from fprime_auto_checklist.checks import check_ci_status
+
+    runs = [
+        {"name": "build", "status": "completed", "conclusion": "success"},
+        {"name": "ut", "status": "in_progress", "conclusion": None},
+        {"name": "self", "status": "in_progress", "conclusion": None},
+    ]
+    assert check_ci_status.evaluate(runs, {"self"}) == []
+    assert check_ci_status.pending(runs, {"self"}) == ["ut"]
+    runs.append({"name": "lint", "status": "completed", "conclusion": "failure"})
+    assert len(check_ci_status.evaluate(runs, {"self"})) == 1

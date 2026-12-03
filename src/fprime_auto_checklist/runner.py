@@ -96,6 +96,7 @@ class RunOptions:
     sarif: Optional[Path] = None
     repo: Optional[str] = None
     sha: Optional[str] = None
+    ci_ignore: List[str] = field(default_factory=list)
     jobs: Optional[int] = None
 
 
@@ -311,7 +312,8 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
     repo = opts.repo or _git_remote_repo(opts.project)
     sha = opts.sha or _git_head(opts.project)
     if repo and sha and (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")):
-        _invoke(check_ci_status, base + ["--repo", repo, "--sha", sha], records_file, log)
+        ignore = [arg for name in opts.ci_ignore for arg in ("--ignore", name)]
+        _invoke(check_ci_status, base + ["--repo", repo, "--sha", sha, *ignore], records_file, log)
     else:
         _not_done(
             records_file,

@@ -95,6 +95,18 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     ci = parser.add_argument_group("CI status (C3; needs GITHUB_TOKEN)")
     ci.add_argument("--repo", default=None, help="owner/name (default: origin remote)")
     ci.add_argument("--sha", default=None, help="commit to inspect (default: HEAD)")
+    ci.add_argument(
+        "--ci-ignore",
+        action="append",
+        default=[],
+        help="Check-run name C3 ignores (repeatable), e.g. the job running this tool",
+    )
+    ci.add_argument(
+        "--hardware-from-ci",
+        action="store_true",
+        help="Project policy: a passing CI run is the hardware run, so 5.3 follows the CI status (C3) "
+        "instead of the docs/hardware-run.md record (C2)",
+    )
     q = parser.add_argument_group("static analysis (CodeQL or its clang-tidy swap-in)")
     q.add_argument(
         "--analyzer",
@@ -274,10 +286,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         sarif=sarif,
         repo=args.repo,
         sha=args.sha,
+        ci_ignore=args.ci_ignore,
         jobs=args.jobs,
     )
     records = run_checks(opts, work_dir, log)
-    verdicts = judge_all(records, codeql_evidence)
+    verdicts = judge_all(records, codeql_evidence, hardware_from_ci=args.hardware_from_ci)
     tool_verdicts = _tool_copy(verdicts)
 
     commit = args.sha or _git_head(module) or _git_head(project)

@@ -54,7 +54,11 @@ fprime-auto-checklist run --module Svc/MyComponent -o MyComponent-checklist.md -
 2. run the model/doc/source checks in-process; add build-level checks with
    `--build` (`I2` warnings, `U4` leaks, `U5` coverage, and `C1` with
    `--deployment`), `U1` with `--artifacts-dir`, `C3` when `GITHUB_TOKEN` is
-   set (repo/sha default to `origin`/`HEAD`);
+   set (repo/sha default to `origin`/`HEAD`; `--ci-ignore <check name>`
+   leaves out the job running the tool; checks still running leave 5.5
+   UNCHECKED rather than NO).  A project whose CI run is its hardware run
+   passes `--hardware-from-ci`: 5.3 then follows `C3` instead of the
+   `docs/hardware-run.md` record;
 3. write the checklist Markdown with every item marked
 
    | Status | Meaning |

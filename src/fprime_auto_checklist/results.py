@@ -117,7 +117,19 @@ def _combine(outcomes: List[str]) -> str:
     return YES
 
 
-def judge_item(item: Item, records: Dict[str, dict], codeql: CodeqlEvidence) -> Verdict:
+#: Note on 5.3 when the project declares that a passing CI run is its hardware run (``--hardware-from-ci``).
+HARDWARE_FROM_CI_NOTE = "CI passing counts as the hardware run (project policy, --hardware-from-ci)."
+
+
+def _judge_hardware_from_ci(item: Item, records: Dict[str, dict]) -> Verdict:
+    """5.3 decided by the CI status (C3) instead of the hardware-run record (C2)."""
+    status, notes = _check_outcome(Evidence("check", "C3"), records)
+    return Verdict(item, status, _trim(notes + [HARDWARE_FROM_CI_NOTE]))
+
+
+def judge_item(item: Item, records: Dict[str, dict], codeql: CodeqlEvidence, hardware_from_ci: bool = False) -> Verdict:
+    if hardware_from_ci and any(ev.kind == "human" and ev.ref == "HW-RUN" for ev in item.evidence):
+        return _judge_hardware_from_ci(item, records)
     outcomes: List[str] = []
     notes: List[str] = []
     for ev in item.evidence:
@@ -152,8 +164,8 @@ def _trim(notes: List[str]) -> List[str]:
     return notes[:MAX_NOTES] + [f"... {len(notes) - MAX_NOTES} more"]
 
 
-def judge_all(records: Dict[str, dict], codeql: CodeqlEvidence) -> List[Verdict]:
-    return [judge_item(item, records, codeql) for item in ITEMS]
+def judge_all(records: Dict[str, dict], codeql: CodeqlEvidence, hardware_from_ci: bool = False) -> List[Verdict]:
+    return [judge_item(item, records, codeql, hardware_from_ci) for item in ITEMS]
 
 
 def summarize(verdicts: List[Verdict]) -> Dict[str, int]:

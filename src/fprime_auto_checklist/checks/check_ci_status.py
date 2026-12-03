@@ -18,31 +18,51 @@ from pathlib import Path
 
 from ._report import finish, make_parser
 
+MAX_PAGES = 20
+#: One query per (repo, sha) per process: the tool is run for many modules of the same commit.
+_CACHE: dict = {}
 BAD = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
 
 
 def fetch_check_runs(repo: str, sha: str, token: str) -> list:
-    url = f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs?per_page=100"
-    req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "fprime-component-checks",
-    })
-    with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 -- fixed https://api.github.com URL
-        return json.load(resp).get("check_runs", [])
+    key = (repo, sha)
+    if key in _CACHE:
+        return _CACHE[key]
+    runs: list = []
+    for page in range(1, MAX_PAGES + 1):
+        url = f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs?per_page=100&page={page}"
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "fprime-component-checks",
+        })
+        with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 -- fixed https://api.github.com URL
+            batch = json.load(resp).get("check_runs", [])
+        runs.extend(batch)
+        if len(batch) < 100:
+            break
+    _CACHE[key] = runs
+    return runs
 
 
 def evaluate(check_runs: list, ignore: set) -> list:
     failures = []
     for run in check_runs:
         name = run.get("name", "?")
-        if name in ignore:
+        if name in ignore or run.get("status") != "completed":
             continue
-        if run.get("status") != "completed":
-            failures.append(f"check '{name}' has not completed ({run.get('status')})")
-        elif run.get("conclusion") in BAD:
+        if run.get("conclusion") in BAD:
             failures.append(f"check '{name}' concluded {run.get('conclusion')}: {run.get('html_url', '')}")
     return failures
+
+
+def pending(check_runs: list, ignore: set) -> list:
+    """Names of the check runs that have not completed (CI is still running)."""
+    return [
+        run.get("name", "?")
+        for run in check_runs
+        if run.get("name", "?") not in ignore and run.get("status") != "completed"
+    ]
 
 
 def main(argv=None) -> int:
@@ -77,6 +97,10 @@ def main(argv=None) -> int:
         if not check_runs:
             failures.append(f"no check runs reported for {args.sha}")
         failures.extend(evaluate(check_runs, ignore))
+        waiting = pending(check_runs, ignore)
+        if waiting and not failures:
+            # Not a failure and not a pass: the item stays UNCHECKED until CI finishes.
+            skipped_reason = f"not done yet: {len(waiting)} CI check(s) still running (e.g. '{waiting[0]}')"
     return finish(
         check_id="C3",
         name="CI passes on commit",
