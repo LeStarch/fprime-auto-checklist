@@ -41,8 +41,7 @@ class Requirement:
     def text(self) -> str:
         """Full searchable text of the requirement row."""
         return " ".join(
-            [self.req_id, self.description, self.verification, self.parent, self.design]
-            + list(self.extras.values())
+            [self.req_id, self.description, self.verification, self.parent, self.design] + list(self.extras.values())
         )
 
 
@@ -64,6 +63,20 @@ def _id_column(headers: List[str]) -> Optional[int]:
     return None
 
 
+def _name_id_column(headers: List[str]) -> Optional[int]:
+    """ID column of the older SDD requirement table ``Name | Description | Validation``.
+
+    ``Name`` alone also heads port and command tables, so it only counts beside
+    a description and a verification column.
+    """
+    if _column_index(headers, "description") is None or _column_index(headers, "verification", "validation") is None:
+        return None
+    for i, header in enumerate(headers):
+        if header.strip().strip("*`").lower() == "name":
+            return i
+    return None
+
+
 def _column_index(headers: List[str], *keywords: str) -> Optional[int]:
     for i, header in enumerate(headers):
         lowered = header.lower()
@@ -81,18 +94,24 @@ def _parse_markdown(path: Path) -> List[Requirement]:
         if "|" in line and i + 1 < len(lines) and _DIVIDER_RE.match(lines[i + 1]):
             headers = _split_row(line)
             id_col = _id_column(headers)
+            if id_col is not None and _column_index(headers, "requirement") is None:
+                id_col = None
+            if id_col is None:
+                id_col = _name_id_column(headers)
             # Only treat tables whose first-ish column is a requirement ID.
-            if id_col is not None and _column_index(headers, "requirement") is not None:
+            if id_col is not None:
                 desc_col = _column_index(headers, "description")
-                ver_col = _column_index(headers, "verification")
+                ver_col = _column_index(headers, "verification", "validation")
                 parent_col = _column_index(headers, "parent", "trace")
                 design_col = _column_index(headers, "design")
                 j = i + 2
                 while j < len(lines) and "|" in lines[j]:
                     cells = _split_row(lines[j])
                     if len(cells) > id_col and cells[id_col]:
+
                         def cell(col):
                             return cells[col] if col is not None and col < len(cells) else ""
+
                         reqs.append(
                             Requirement(
                                 req_id=cells[id_col].strip("` "),

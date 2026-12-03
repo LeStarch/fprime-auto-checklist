@@ -153,3 +153,18 @@ def test_ci_status_pending_runs_are_not_failures():
     assert check_ci_status.pending(runs, {"self"}) == ["ut"]
     runs.append({"name": "lint", "status": "completed", "conclusion": "failure"})
     assert len(check_ci_status.evaluate(runs, {"self"})) == 1
+
+
+def test_requirements_table_headed_name_description_validation(tmp_path):
+    from fprime_auto_checklist.checks import _requirements
+
+    sdd = tmp_path / "sdd.md"
+    sdd.write_text(
+        "## Requirements\n\n"
+        "| Name | Description | Validation |\n|---|---|---|\n"
+        "| ARG-001 | The component shall run. | Unit Test |\n\n"
+        "## Ports\n\n| Name | Description |\n|---|---|\n| schedIn | Tick |\n",
+        encoding="utf-8",
+    )
+    reqs = _requirements._parse_markdown(sdd)
+    assert [(r.req_id, r.verification) for r in reqs] == [("ARG-001", "Unit Test")]
