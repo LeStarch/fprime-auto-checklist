@@ -9,11 +9,15 @@ class Drv {
     int m_count = 0;      // flagged: internal
     int m_copy = 0;       // flagged: copies an internal value
     int m_stat = 0;       // ok: stores ::read's result
+    long m_wide = 0;      // flagged: widened copy of the descriptor
+    short m_narrow = 0;   // flagged: narrowed copy of the descriptor
 };
 bool Drv::open(const char* path) {
     int fd = ::open(path, O_RDWR);   // ok
     if (fd < 0) { return false; }
     this->m_fd = fd;
+    this->m_wide = fd;
+    this->m_narrow = static_cast<short>(fd);
     int internal = 3;                // flagged
     this->m_copy = internal;
     long fuel = (path != nullptr) ? 1 : 2; // flagged

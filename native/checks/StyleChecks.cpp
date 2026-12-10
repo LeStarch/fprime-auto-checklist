@@ -558,8 +558,10 @@ private:
             Ext = true;
         // A variable that stores a copy of an externally dictated one (`m_fd = fd`, `plainLen = len`).
         for (const Expr *A : assignedExprs(V))
-          if (const ValueDecl *From = variable(accessedDecl(A->IgnoreParenCasts())); From && External.count(key(From)))
-            Ext = true;
+          if (const ValueDecl *From = variable(accessedDecl(A->IgnoreParenCasts()));
+              From && External.count(key(From)) &&
+              Ctx.hasSameUnqualifiedType(V->getType().getNonReferenceType(), From->getType().getNonReferenceType()))
+            Ext = true; // same type only: a widened or narrowed copy is the repository's own choice
         if (!Ext)
           for (const CallExpr *C : Calls) {
             const FunctionDecl *Callee = C->getDirectCallee();

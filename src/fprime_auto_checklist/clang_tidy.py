@@ -297,12 +297,21 @@ def _module_files(module: Path) -> List[Path]:
     return sorted(p for p in module.rglob("*") if p.suffix in suffixes and p.is_file())
 
 
-def included_files(compile_commands: Path, sources: Sequence[Path], log: Optional[Path] = None) -> List[Path]:
+def included_files(
+    compile_commands: Path,
+    sources: Sequence[Path],
+    log: Optional[Path] = None,
+    failures: Optional[List[Path]] = None,
+    fallback_compiler: Optional[str] = None,
+) -> List[Path]:
     """Every file the translation units read (``-M`` on each compile command), as the compiler names it.
 
-    Paths are absolute and lexically normalized but not resolved: clang looks a file up in
-    the VFS overlay under the name it was asked for, so a symlinked path must stay as is.
-    A translation unit whose dependency run fails contributes nothing (noted in ``log``).
+    Paths are absolute, exactly as the compiler printed them (not normalized, not resolved):
+    ``nolint_overlay`` needs the spelling to find both the file and the name clang looks up.
+    When the compile command's own compiler cannot run the scan (e.g. a cross compiler that
+    is not installed), ``fallback_compiler`` (the clang beside clang-tidy) is tried.  A
+    translation unit whose scan still fails is appended to ``failures``: a NOLINT in one of
+    its headers may have hidden a finding, so its result cannot be trusted.
     """
     wanted = {s.resolve() for s in sources}
     found: Dict[str, None] = {}
@@ -337,20 +346,30 @@ def included_files(compile_commands: Path, sources: Sequence[Path], log: Optiona
 
     def one(job):
         file, directory, cmd = job
-        try:
-            proc = subprocess.run(cmd, cwd=str(directory), capture_output=True, text=True, check=False)
-        except OSError as exc:
-            return job, None, str(exc)
-        return job, proc.stdout if proc.returncode == 0 else None, proc.stderr
+        errors = []
+        for compiler in [cmd[0]] + ([fallback_compiler] if fallback_compiler else []):
+            try:
+                proc = subprocess.run(
+                    [compiler] + cmd[1:], cwd=str(directory), capture_output=True, text=True, check=False
+                )
+            except OSError as exc:
+                errors.append(str(exc))
+                continue
+            if proc.returncode == 0:
+                return job, proc.stdout, ""
+            errors.append(proc.stderr)
+        return job, None, "\n".join(errors)
 
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
         for (file, directory, cmd), out, err in pool.map(one, jobs):
-            found[os.path.normpath(str(file))] = None
+            found[str(file)] = None
             if out is None:
                 notes.append(f"include scan failed for {file}: {' '.join(cmd)}\n{err}")
+                if failures is not None:
+                    failures.append(file)
                 continue
             for name in shlex.split(out.replace("\\\n", " ").split(":", 1)[-1]):
-                found[os.path.normpath(os.path.join(str(directory), name))] = None
+                found[os.path.join(str(directory), name)] = None
     if log is not None and notes:
         with log.open("a", encoding="utf-8") as fh:
             fh.write("\n".join(notes) + "\n")
@@ -374,10 +393,13 @@ def nolint_overlay(module: Path, work_dir: Path, files: Iterable[Path] = ()) -> 
     copies: Dict[str, str] = {}
     names: Dict[str, None] = {}
     for path in list(_module_files(module)) + list(_module_files(module.resolve())) + list(files):
-        names[os.path.normpath(os.path.abspath(str(path)))] = None
-    for name in names:
+        names[os.path.join(os.getcwd(), str(path))] = None  # absolute, ".." kept as spelled
+    for raw in names:
+        # The file is the one the OS reaches through the spelling (symlinks first, then "..");
+        # clang looks it up in the overlay under the lexically normalized spelling.
+        name = os.path.normpath(raw)
         try:
-            real = os.path.realpath(name)
+            real = os.path.realpath(raw)
             if real not in copies:
                 data = Path(real).read_bytes()
                 if b"NOLINT" not in data:
@@ -458,8 +480,12 @@ def comment_spans(text: str) -> Dict[int, List[Tuple[int, int, str]]]:
             i = end
         elif c in "\"'":
             if c == "'" and i and text[i - 1].isalnum() and i + 1 < n and text[i + 1].isalnum():
-                i += 1  # digit separator (1'000)
-                continue
+                k = i
+                while k and (text[k - 1].isalnum() or text[k - 1] in "_'."):
+                    k -= 1
+                if text[k].isdigit():  # digit separator (1'000), not a prefixed literal (L'a')
+                    i += 1
+                    continue
             j = i + 1
             while j < n and text[j] != c and text[j] != "\n":
                 j += 2 if text[j] == "\\" else 1
@@ -747,6 +773,17 @@ def tidy_version(clang_tidy: str) -> str:
     return m.group(1) if m else out.strip().splitlines()[0] if out.strip() else ""
 
 
+def _clang_beside(clang_tidy: str) -> Optional[str]:
+    """The clang++ that ships with this clang-tidy (same directory, same version suffix), if any."""
+    resolved = shutil.which(clang_tidy) or clang_tidy
+    for path in (Path(resolved), Path(os.path.realpath(resolved))):
+        suffix = path.name[len("clang-tidy"):] if path.name.startswith("clang-tidy") else ""
+        for name in (f"clang++{suffix}", "clang++", f"clang{suffix}"):
+            if (path.parent / name).exists():
+                return str(path.parent / name)
+    return shutil.which("clang++")
+
+
 def analyze(
     project: Path,
     module: Path,
@@ -769,6 +806,7 @@ def analyze(
     module_abs = module.resolve()
     header_filter = "^" + re.escape(str(module_abs)) + "/"
     failed: List[Path] = []
+    scan_failed: List[Path] = []
     all_diags = run(
         tidy,
         plugin_path,
@@ -779,8 +817,15 @@ def analyze(
         checks=checks_argument(rule_list),
         jobs=jobs,
         failures=failed,
-        overlay=nolint_overlay(module, work_dir, included_files(compdb, sources, work_dir / "include-scan.log")),
+        overlay=nolint_overlay(
+            module,
+            work_dir,
+            included_files(
+                compdb, sources, work_dir / "include-scan.log", failures=scan_failed, fallback_compiler=_clang_beside(tidy)
+            ),
+        ),
     )
+    failed = list(dict.fromkeys(failed + [f for f in scan_failed if f not in failed]))
     diags, suppressed, issues = apply_suppressions(
         all_diags, module_abs, check_to_rule(rule_list), report_unused=not failed
     )

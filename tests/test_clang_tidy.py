@@ -494,3 +494,60 @@ def test_comment_spans_skip_literals():
     spans = ct.comment_spans(text)
     got = {n: [(text.split("\n")[n - 1][s:e], k) for s, e, k in v] for n, v in spans.items()}
     assert got == {1: [("// one", "line")], 2: [("/* two", "block")], 3: [(" three */", "block"), ("// four", "line")]}
+
+
+def test_comment_spans_prefixed_character_literal():
+    text = 'g(L\'a\', \'"\', "// NOLINTNEXTLINE(fprime-magic-numbers): value fixed by the standard"); // real\n'
+    spans = ct.comment_spans(text)
+    assert [(text[s:e], k) for s, e, k in spans[1]] == [("// real", "line")]
+
+
+def test_header_reached_through_symlink_and_dotdot(tmp_path):
+    # Mod/link -> ../Far/Deep, so "Mod/link/../M.hpp" is Far/M.hpp, not Mod/M.hpp
+    files = {"Mod/A.cpp": '#include "Mod/link/../M.hpp"\nlong f(long x, long y) {\n    long a = ADD(x, y);\n    return a;\n}\n'}
+
+    def run(root, header):
+        (root / "Far" / "Deep").mkdir(parents=True)
+        (root / "Mod").mkdir()
+        (root / "Mod" / "link").symlink_to(root / "Far" / "Deep")
+        return _analyze(root, {**files, "Far/M.hpp": header})
+
+    baseline, _ = run(tmp_path / "a", "#define ADD(a, b) ((a) + (b))\n")
+    found, suppressed = run(tmp_path / "b", "#define ADD(a, b) ((a) + (b)) // NOLINT\n")
+    assert baseline and found == baseline and suppressed == []
+
+
+def test_include_scan_falls_back_to_clang_and_reports_a_scan_it_cannot_do(tmp_path):
+    src = tmp_path / "A.cpp"
+    (tmp_path / "H.hpp").write_text("int h;\n")
+    src.write_text('#include "H.hpp"\n')
+    compdb = tmp_path / "compile_commands.json"
+    compdb.write_text(json.dumps([{"directory": str(tmp_path), "command": f"no-such-cross-g++ -c {src}", "file": str(src)}]))
+    failures = []
+    assert ct.included_files(compdb, [src], failures=failures) == [src] and failures == [src]
+    clang = ct._clang_beside("clang-tidy")
+    if clang is None:
+        pytest.skip("no clang++")
+    failures = []
+    names = {f.name for f in ct.included_files(compdb, [src], failures=failures, fallback_compiler=clang)}
+    assert names == {"A.cpp", "H.hpp"} and failures == []
+
+
+def test_failed_include_scan_is_a_sarif_notification(tmp_path, monkeypatch):
+    monkeypatch.setattr(ct, "_clang_beside", lambda tidy: None)
+    try:
+        plugin = ct.find_plugin(None)
+        ct.find_clang_tidy(None, plugin)
+    except ct.ClangTidyError:
+        pytest.skip("fprime clang-tidy plugin not built")
+    module = tmp_path / "Mod"
+    module.mkdir()
+    src = module / "A.cpp"
+    src.write_text("long f(long x) { return x + 1234; }\n")
+    compdb = tmp_path / "compile_commands.json"
+    compdb.write_text(json.dumps([{"directory": str(tmp_path), "command": f"no-such-cross-g++ -c {src}", "file": str(src)}]))
+    work = tmp_path / "work"
+    work.mkdir()
+    sarif = json.loads(ct.analyze(tmp_path, module, work, compile_commands=compdb).read_text())
+    notes = sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+    assert len(notes) == 1 and "A.cpp" in notes[0]["message"]["text"]

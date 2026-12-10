@@ -169,7 +169,9 @@ predicate externalApiDeclaration(Declaration d) {
   // member `m_fd = fd` where `fd` came from `::open`, `plainLen = len` where
   // `len` was filled in by the external call)
   exists(Variable v, Variable v2 | v = d and externalApiDeclaration(v2) |
-    getAnAssignedExpr(v) = v2.getAnAccess()
+    getAnAssignedExpr(v) = v2.getAnAccess() and
+    // same type only: a widened or narrowed copy is the repository's own choice
+    v.getUnspecifiedType().stripTopLevelSpecifiers() = v2.getUnspecifiedType().stripTopLevelSpecifiers()
   )
   or
   exists(Variable v, ComparisonOperation cmp | v = d and cmp.getAnOperand() = v.getAnAccess() |
