@@ -121,3 +121,18 @@ def test_status_cell_stamps_round_trip(tmp_path):
     assert rows["1.4"].kind == results.BY_REVIEW and rows["1.4"].commit == "111111111111"
     assert rows["2.12"].kind == results.OVERRIDE and rows["2.12"].notes == ["D4 false positive."]
     assert doc.commit == "222222222222" and doc.component == "X" and doc.module_rel == "Svc/X"
+
+
+def test_note_with_a_pipe_round_trips(tmp_path):
+    """A literal pipe in a note is rendered escaped; the row must still parse, with the pipe restored."""
+    verdicts = _fresh()
+    by_id = {v.item.id: v for v in verdicts}
+    by_id["5.4"].status, by_id["5.4"].kind = results.NO, results.BY_REVIEW
+    by_id["5.4"].notes = ["SDD table header `| Name | Description |` has no port column."]
+    path = tmp_path / "cl.md"
+    path.write_text(render.render_markdown(verdicts, component="X", module_rel="Svc/X", commit="2222222222222222",
+                                           codeql=results.CodeqlEvidence(ran=False, reason="skipped")))
+    row = {v.item.id: v for v in carry.parse_document(path).verdicts}["5.4"]
+    assert row.status == results.NO
+    assert row.notes == ["SDD table header `| Name | Description |` has no port column."]
+    assert len(carry.parse_document(path).verdicts) == len(verdicts)

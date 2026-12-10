@@ -51,15 +51,19 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 #: matches, so a verification matrix with a "Requirements" column is not
 #: mistaken for a requirements table.
 _ID_HEADERS = {"id", "req id", "req. id", "req-id", "requirement id", "requirement", "req"}
+#: Under a "Requirements" heading the ID column is also commonly headed "Name"
+#: (``| Name | Description | Validation |``, the form most core F´ SDDs use).
+_ID_HEADERS_IN_SECTION = _ID_HEADERS | {"name"}
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
 
 
 def _split_row(line: str) -> List[str]:
     return [_HTML_TAG_RE.sub("", cell).strip() for cell in line.strip().strip("|").split("|")]
 
 
-def _id_column(headers: List[str]) -> Optional[int]:
+def _id_column(headers: List[str], names=_ID_HEADERS) -> Optional[int]:
     for i, header in enumerate(headers):
-        if header.strip().strip("*`").lower() in _ID_HEADERS:
+        if header.strip().strip("*`").lower() in names:
             return i
     return None
 
@@ -76,21 +80,33 @@ def _parse_markdown(path: Path) -> List[Requirement]:
     reqs: List[Requirement] = []
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     i = 0
+    in_req_section = False
     while i < len(lines):
         line = lines[i]
+        heading = _HEADING_RE.match(line)
+        if heading:
+            in_req_section = "requirement" in heading.group(1).lower()
         if "|" in line and i + 1 < len(lines) and _DIVIDER_RE.match(lines[i + 1]):
             headers = _split_row(line)
-            id_col = _id_column(headers)
-            # Only treat tables whose first-ish column is a requirement ID.
-            if id_col is not None and _column_index(headers, "requirement") is not None:
-                desc_col = _column_index(headers, "description")
-                ver_col = _column_index(headers, "verification")
+            desc_col = _column_index(headers, "description")
+            # Only treat tables whose first-ish column is a requirement ID: either a header
+            # names requirements, or the table sits under a "Requirements" heading and has
+            # a description column.
+            if in_req_section and desc_col is not None:
+                id_col = _id_column(headers, _ID_HEADERS_IN_SECTION)
+                named = True
+            else:
+                id_col = _id_column(headers)
+                named = _column_index(headers, "requirement") is not None
+            if id_col is not None and named:
+                ver_col = _column_index(headers, "verification", "validation")
                 parent_col = _column_index(headers, "parent", "trace")
                 design_col = _column_index(headers, "design")
                 j = i + 2
                 while j < len(lines) and "|" in lines[j]:
                     cells = _split_row(lines[j])
-                    if len(cells) > id_col and cells[id_col]:
+                    # A repeated divider row (an empty placeholder table) is not a requirement.
+                    if len(cells) > id_col and cells[id_col] and not re.fullmatch(r":?-+:?", cells[id_col]):
                         def cell(col):
                             return cells[col] if col is not None and col < len(cells) else ""
                         reqs.append(

@@ -23,7 +23,8 @@ from .stages import Decision, decisions_from_json
 
 _HEADER_COMMIT_RE = re.compile(r"_Pre-filled by fprime-auto-checklist [^`]*`[^`]*` at `([0-9a-f]{7,40})`")
 _FINGERPRINTS_RE = re.compile(r"_Section fingerprints[^:]*:\s*((?:\d=[0-9a-f]+\s*)+)_")
-_ROW_RE = re.compile(r"^\|\s*(\d+\.\d+)\s*\|(.*)\|\s*([^|]*?)\s*\|\s*(.*?)\s*\|\s*$")
+# Cells are split on unescaped pipes only: the renderer writes a literal pipe in a note as "\\|".
+_ROW_RE = re.compile(r"^\|\s*(\d+\.\d+)\s*\|((?:[^|\\]|\\.)*)\|\s*((?:[^|\\]|\\.)*?)\s*\|\s*(.*?)\s*\|\s*$")
 # The status is the LEADING token of the cell (after an optional emoji); "by review" also contains REVIEW.
 _STATUS_RE = re.compile(r"^\W*(UNCHECKED|REVIEW|N/A|YES|NO)\b", re.IGNORECASE)
 _STAMP_RE = re.compile(r"@([0-9a-fA-F]{7,40})\b(.*)$")
@@ -100,7 +101,7 @@ def parse_previous(path: Path, json_path: Optional[Path] = None) -> PreviousChec
         status = _status_of(match.group(3))
         if status is None:
             continue
-        notes = [n.strip() for n in re.split(r"<br\s*/?>", match.group(4)) if n.strip()]
+        notes = [n.strip() for n in re.split(r"<br\s*/?>", match.group(4).replace("\\|", "|")) if n.strip()]
         previous.rows[match.group(1)] = (status, notes)
         previous.stamps[match.group(1)] = parse_stamp(match.group(3))
     return previous
