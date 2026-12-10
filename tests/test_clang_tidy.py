@@ -572,3 +572,20 @@ def test_header_chosen_by_ifdef_clang_is_scanned(tmp_path):
 def test_comment_spans_after_string_with_backslash_newline():
     text = 'const char* s = "ab\\\ncd";\n// real\n'
     assert ct.comment_spans(text) == {3: [(0, 7, "line")]}
+
+
+def test_include_scan_defines_clang_analyzer_and_needs_clang(tmp_path):
+    src = tmp_path / "A.cpp"
+    (tmp_path / "H.hpp").write_text("int h;\n")
+    src.write_text('#ifdef __clang_analyzer__\n#include "H.hpp"\n#endif\n')
+    compdb = tmp_path / "compile_commands.json"
+    compdb.write_text(json.dumps([{"directory": str(tmp_path), "command": f"c++ -c {src}", "file": str(src)}]))
+    failures = []
+    ct.included_files(compdb, [src], failures=failures)
+    assert failures == [src]  # no clang: the build compiler's list alone is not trusted
+    clang = ct._clang_beside("clang-tidy")
+    if clang is None:
+        pytest.skip("no clang++")
+    failures = []
+    names = {f.name for f in ct.included_files(compdb, [src], failures=failures, fallback_compiler=clang)}
+    assert "H.hpp" in names and failures == []

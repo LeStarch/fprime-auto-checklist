@@ -310,7 +310,7 @@ def included_files(
     ``nolint_overlay`` needs the spelling to find both the file and the name clang looks up.
     Each translation unit is scanned with the compile command's own compiler and with
     ``fallback_compiler`` (the clang beside clang-tidy), and the two lists are joined.  A
-    translation unit that clang cannot scan (or, with no clang, the own compiler cannot) is
+    translation unit that clang cannot scan, or every one when no clang is found, is
     appended to ``failures``: a NOLINT in one of its headers may have hidden a finding, so
     its result cannot be trusted.
     """
@@ -350,11 +350,13 @@ def included_files(
         # command's compiler selects (``#ifdef __clang__``), so both are scanned and the lists joined.
         file, directory, cmd = job
         outputs, errors = [], []
-        compilers = [cmd[0]] + ([fallback_compiler] if fallback_compiler and fallback_compiler != cmd[0] else [])
+        compilers = [cmd[0]] + ([fallback_compiler] if fallback_compiler else [])
         for compiler in compilers:
+            # clang-tidy defines __clang_analyzer__; the scan that stands for it must too
+            extra = ["-D__clang_analyzer__"] if compiler == fallback_compiler else []
             try:
                 proc = subprocess.run(
-                    [compiler] + cmd[1:], cwd=str(directory), capture_output=True, text=True, check=False
+                    [compiler] + cmd[1:] + extra, cwd=str(directory), capture_output=True, text=True, check=False
                 )
             except OSError as exc:
                 errors.append(f"{compiler}: {exc}")
@@ -364,7 +366,7 @@ def included_files(
             else:
                 errors.append(f"{compiler}: {proc.stderr}")
         # The scan with clang is the one that matches clang-tidy: without it the result is not trusted.
-        trusted = bool(outputs) and (len(compilers) == 1 or not errors or not errors[-1].startswith(f"{compilers[-1]}:"))
+        trusted = fallback_compiler is not None and not (errors and errors[-1].startswith(f"{fallback_compiler}:"))
         return job, outputs, "\n".join(errors), trusted
 
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
@@ -763,8 +765,8 @@ def to_sarif(
                                 "level": "warning",
                                 "descriptor": {"id": "translation-unit-failed"},
                                 "message": {
-                                    "text": f"clang-tidy could not parse {_rel(Path(f), project)}; "
-                                    "its findings are missing"
+                                    "text": f"{_rel(Path(f), project)} was not analyzed completely (clang-tidy could not parse "
+                                    "it, or its included files could not be listed); findings may be missing"
                                 },
                             }
                             for f in failed_sources
