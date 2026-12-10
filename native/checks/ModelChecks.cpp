@@ -400,27 +400,27 @@ private:
 
   void judge(const CXXMethodDecl *H, const ClassModel &Model, ASTContext &Context) {
     const ParmVarDecl *OpParam = H->getParamDecl(0), *SeqParam = H->getParamDecl(1);
-    // Fields that hold the deferred (opCode, cmdSeq) pair for this handler.
+    // Fields this handler saves opCode and cmdSeq into.  The saved pair answers the command later;
+    // the response itself is commonly sent from another translation unit, so no reader is required.
     std::set<const FieldDecl *> DeferredOp, DeferredSeq;
-    for (auto [FOp, FSeq] : Model.DeferredReads) {
-      bool StoresOp = false, StoresSeq = false;
-      llvm::SmallVector<const Stmt *, 8> Nodes;
-      collect<Stmt>(H->getBody(), Nodes);
-      for (const Stmt *N : Nodes) {
-        if (storesParamToField(N, OpParam, FOp, Model))
-          StoresOp = true;
-        if (storesParamToField(N, SeqParam, FSeq, Model))
-          StoresSeq = true;
-      }
-      if (StoresOp && StoresSeq) {
-        DeferredOp.insert(FOp);
-        DeferredSeq.insert(FSeq);
-      }
+    llvm::SmallVector<const Stmt *, 8> Nodes;
+    collect<Stmt>(H->getBody(), Nodes);
+    for (const Stmt *N : Nodes) {
+      if (const FieldDecl *F = storedField(N, OpParam, Model))
+        DeferredOp.insert(F);
+      if (const FieldDecl *F = storedField(N, SeqParam, Model))
+        DeferredSeq.insert(F);
+    }
+    if (DeferredOp.empty() || DeferredSeq.empty()) {
+      DeferredOp.clear();
+      DeferredSeq.clear();
     }
     auto IsAction = [&](const Stmt *S, bool Op) {
       if (const auto *C = dyn_cast<CallExpr>(S))
         if (isDirectResponse(C, OpParam, SeqParam, Model))
           return true;
+      if (handsOff(S, OpParam, SeqParam))
+        return true;
       const auto &Fields = Op ? DeferredOp : DeferredSeq;
       for (const FieldDecl *F : Fields)
         if (storesParamToField(S, Op ? OpParam : SeqParam, F, Model))
@@ -430,7 +430,7 @@ private:
     if (pathWithoutAction(H, Context, [&](const Stmt *S) { return IsAction(S, true); }) ||
         pathWithoutAction(H, Context, [&](const Stmt *S) { return IsAction(S, false); }))
       diag(H->getLocation(), "Command handler %0 has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into "
-                             "member variables read by a deferred cmdResponse_out call.")
+                             "member variables or a request for a deferred response.")
           << H->getName();
   }
 
@@ -466,6 +466,27 @@ private:
     for (auto [OpE, SeqE] : responseArgs(C, M))
       if (paramOf(OpE) == Op && paramOf(SeqE) == Seq)
         return true;
+    return false;
+  }
+
+  // opCode and cmdSeq are handed together to a constructor or to a function whose body this
+  // translation unit does not hold (a request record that is queued or sent on for a later
+  // response).  A callee with a visible body is judged by what it does, through the class model.
+  static bool handsOff(const Stmt *S, const ParmVarDecl *Op, const ParmVarDecl *Seq) {
+    auto Both = [&](llvm::iterator_range<CallExpr::const_arg_iterator> Args) {
+      bool HasOp = false, HasSeq = false;
+      for (const Expr *A : Args) {
+        HasOp |= paramOf(A) == Op;
+        HasSeq |= paramOf(A) == Seq;
+      }
+      return HasOp && HasSeq;
+    };
+    if (const auto *C = dyn_cast<CallExpr>(S)) {
+      const FunctionDecl *F = C->getDirectCallee();
+      return F && !F->hasBody() && Both(C->arguments());
+    }
+    if (const auto *C = dyn_cast<CXXConstructExpr>(S))
+      return Both(C->arguments());
     return false;
   }
 
@@ -527,6 +548,20 @@ private:
     return M;
   }
 
+  // FW_ASSERT(false, ...) / FW_ASSERT(0, ...): the unreachable-code idiom.  Execution does not
+  // continue past it, so a path through it owes no command response.
+  static bool isUnreachableAssert(const Stmt *S) {
+    const auto *C = dyn_cast<ConditionalOperator>(S);
+    if (!C || !C->getBeginLoc().isMacroID() || !isa<CallExpr>(C->getFalseExpr()->IgnoreParenCasts()))
+      return false;
+    const Expr *Cond = C->getCond()->IgnoreParenImpCasts();
+    if (const auto *B = dyn_cast<CXXBoolLiteralExpr>(Cond))
+      return !B->getValue();
+    if (const auto *I = dyn_cast<IntegerLiteral>(Cond))
+      return I->getValue() == 0;
+    return false;
+  }
+
   // Is there a path from entry to exit along which no element satisfies IsAction?
   template <typename Pred> static bool pathWithoutAction(const FunctionDecl *H, ASTContext &Ctx, Pred IsAction) {
     CFG::BuildOptions Options;
@@ -544,7 +579,7 @@ private:
         return true;
       bool Acted = false;
       for (const CFGElement &E : *B)
-        if (auto CS = E.getAs<CFGStmt>(); CS && IsAction(CS->getStmt()))
+        if (auto CS = E.getAs<CFGStmt>(); CS && (IsAction(CS->getStmt()) || isUnreachableAssert(CS->getStmt())))
           Acted = true;
       if (Acted)
         continue;

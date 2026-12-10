@@ -16,9 +16,9 @@ class Component {
         this->cmdResponse_out(opCode, cmdSeq, Fw::OK);
     }
 
-    // Violation: opCode and cmdSeq are saved, but no cmdResponse_out call
-    // ever reads the saved members, so the response is never deferred.
-    void SAVED_UNREAD_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+    // Compliant: opCode and cmdSeq are saved into members; the deferred
+    // response is sent from code this translation unit does not contain.
+    void SAVED_ELSEWHERE_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
         this->m_lostOpCode = opCode;
         this->m_lostCmdSeq = cmdSeq;
     }
@@ -70,7 +70,35 @@ class Component {
         this->cmdResponse_out(this->m_opCode, this->m_cmdSeq, Fw::OK);
     }
 
+    // Violation: only opCode is saved, so no later response can be sent.
+    void SAVED_HALF_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { this->m_lostOpCode = opCode; }
+
+    // Compliant: opCode and cmdSeq are handed together to a request record
+    // that is sent on for a later response.
+    void HANDED_OFF_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { this->sendSignal(Request(opCode, cmdSeq)); }
+
+    // Compliant: responds inline or queues the pair for a later response.
+    void QUEUED_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        if (this->m_busy) {
+            this->enqueue(opCode, cmdSeq);
+        } else {
+            this->cmdResponse_out(opCode, cmdSeq, Fw::OK);
+        }
+    }
+
+    // Violation: the pair is handed off on one branch only.
+    void HANDED_OFF_SOMETIMES_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        if (this->m_busy) {
+            this->sendSignal(Request(opCode, cmdSeq));
+        }
+    }
+
   private:
+    struct Request {
+        Request(FwOpcodeType opCode, U32 cmdSeq);
+    };
+    void sendSignal(const Request& request);
+    void enqueue(FwOpcodeType opCode, U32 cmdSeq);
     void cmdResponse_out(FwOpcodeType opCode, U32 cmdSeq, Fw::CmdResponse response);
 
     bool m_busy = false;

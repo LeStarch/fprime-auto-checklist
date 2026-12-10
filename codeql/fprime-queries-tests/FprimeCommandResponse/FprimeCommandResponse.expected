@@ -1,2 +1,3 @@
-| test.cpp:12:10:12:31 | NO_RESPONSE_cmdHandler | Command handler NO_RESPONSE_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables read by a deferred cmdResponse_out call. |
-| test.cpp:21:10:21:32 | SAVED_UNREAD_cmdHandler | Command handler SAVED_UNREAD_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables read by a deferred cmdResponse_out call. |
+| test.cpp:12:10:12:31 | NO_RESPONSE_cmdHandler | Command handler NO_RESPONSE_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:74:10:74:30 | SAVED_HALF_cmdHandler | Command handler SAVED_HALF_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:90:10:90:40 | HANDED_OFF_SOMETIMES_cmdHandler | Command handler HANDED_OFF_SOMETIMES_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |

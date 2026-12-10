@@ -1,7 +1,8 @@
 typedef unsigned int U32;
 typedef unsigned int FwOpcodeType;
 namespace Fw { struct CmdResponse { enum T { OK, EXECUTION_ERROR, VALIDATION_ERROR }; }; }
-void sink(U32);
+void sink(U32); void swAssert();
+#define FW_ASSERT(cond) ((cond) ? (void)0 : swAssert())
 struct Comp {
   FwOpcodeType m_op; U32 m_seq; FwOpcodeType m_op2; U32 m_seq2; U32 m_other; bool m_busy;
   void cmdResponse_out(FwOpcodeType op, U32 seq, Fw::CmdResponse::T r);
@@ -43,4 +44,20 @@ struct Comp {
   void AB_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_op = opCode; m_seq = cmdSeq; cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); }
   void AC_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, bool arg) { if (arg) { m_op = opCode; } m_seq = cmdSeq; }
   void AD_cmdHandler(const FwOpcodeType opCode, const U32 cmdSeq) { sink(1); }
+  void AE_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { external(opCode, cmdSeq); }
+  void AF_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { external(opCode, 0); }
+  void AG_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Req r(opCode, cmdSeq); send(r); }
+  void AH_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { send(Req(opCode, cmdSeq)); }
+  void AI_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { external(opCode, opCode); }
+  void AJ_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { drop(opCode, cmdSeq); }
+  void AK_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, bool arg) { if (arg) { external(opCode, cmdSeq); } }
+  void AL_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { external(opCode, 1); external(2, cmdSeq); }
+  void AM_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 arg) { switch (arg) { case 0: cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); break; default: FW_ASSERT(false); } }
+  void AN_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 arg) { if (arg) { cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } else { FW_ASSERT(0); } }
+  void AO_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 arg) { if (arg) { cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } else { FW_ASSERT(arg); } }
+  void AP_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 arg) { FW_ASSERT(arg < 3); }
+  struct Req { Req(FwOpcodeType op, U32 seq); };
+  void send(const Req& r);
+  void external(FwOpcodeType op, U32 seq);
+  void drop(FwOpcodeType op, U32 seq) { sink(1); }
 };

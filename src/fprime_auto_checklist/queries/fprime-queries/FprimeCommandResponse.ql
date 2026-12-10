@@ -2,9 +2,11 @@
  * @name Command handler missing command response
  * @description Every path through a command handler
  *              (`*_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, ...)`) must
- *              either call `cmdResponse_out` directly, or store both `opCode`
- *              and `cmdSeq` into member variables that are later passed to a
- *              `cmdResponse_out` call (the deferred command response pattern).
+ *              either call `cmdResponse_out` directly, or keep both `opCode`
+ *              and `cmdSeq` for a deferred response: store them into member
+ *              variables, or hand them together to a constructor or to a
+ *              function defined elsewhere (a request record that is queued
+ *              or sent on).
  *              A handler with a path that does neither may leave the ground
  *              system waiting forever for a command completion.
  * @kind problem
@@ -82,6 +84,16 @@ predicate directResponse(CmdHandler h, ControlFlowNode node) {
       responseCall(call, h.getOpCodeParameter().getAnAccess(), h.getCmdSeqParameter().getAnAccess())
     )
   )
+  or
+  // opCode and cmdSeq handed together to a constructor, or to a function whose
+  // body is not in the database: a request record that is queued or sent on
+  // for a later response. A callee with a body is judged by what it does.
+  exists(Call call | call = node |
+    call.getEnclosingFunction() = h and
+    (call instanceof ConstructorCall or not call.getTarget().hasDefinition()) and
+    call.getAnArgument() = h.getOpCodeParameter().getAnAccess() and
+    call.getAnArgument() = h.getCmdSeqParameter().getAnAccess()
+  )
 }
 
 /**
@@ -116,26 +128,14 @@ predicate memberStore(CmdHandler h, Parameter p, Field f, ControlFlowNode node) 
 }
 
 /**
- * Holds if some response call reads member variables `fOp` and `fSeq` as its
- * opcode and sequence arguments, completing a deferred command response.
- */
-predicate deferredResponseRead(Field fOp, Field fSeq) {
-  exists(Expr opExpr, Expr seqExpr |
-    responseCall(_, opExpr, seqExpr) and
-    opExpr.(FieldAccess).getTarget() = fOp and
-    seqExpr.(FieldAccess).getTarget() = fSeq
-  )
-}
-
-/**
  * Holds if `h` contains stores of its opcode parameter into `fOp` and its
- * sequence parameter into `fSeq`, and some `cmdResponse_out` call later reads
- * both: the deferred command response pattern.
+ * sequence parameter into `fSeq`: the deferred command response pattern. The
+ * call that later reads them is not required, since it commonly lives in
+ * another translation unit.
  */
 predicate deferredPair(CmdHandler h, Field fOp, Field fSeq) {
   memberStore(h, h.getOpCodeParameter(), fOp, _) and
-  memberStore(h, h.getCmdSeqParameter(), fSeq, _) and
-  deferredResponseRead(fOp, fSeq)
+  memberStore(h, h.getCmdSeqParameter(), fSeq, _)
 }
 
 /** Holds if `node` stores the opcode parameter of `h` for a deferred response. */
@@ -149,6 +149,19 @@ predicate deferredCmdSeqStore(CmdHandler h, ControlFlowNode node) {
 }
 
 /**
+ * Holds if `node` is `FW_ASSERT(false, ...)` or `FW_ASSERT(0, ...)`: the
+ * unreachable-code idiom. Execution does not continue past it, so a path
+ * through it owes no command response.
+ */
+predicate unreachableAssert(ControlFlowNode node) {
+  exists(ConditionalExpr c | c = node |
+    c.isInMacroExpansion() and
+    c.getCondition().(Literal).getValue() = "0" and
+    c.getElse() instanceof Call
+  )
+}
+
+/**
  * Control-flow nodes of `h` reachable from its entry without passing through
  * a direct `cmdResponse_out` call or a deferred-response store of the opcode
  * parameter.
@@ -159,6 +172,7 @@ predicate flowMissingOpCodeAction(CmdHandler h, ControlFlowNode n) {
   exists(ControlFlowNode mid |
     flowMissingOpCodeAction(h, mid) and
     not directResponse(h, mid) and
+    not unreachableAssert(mid) and
     not deferredOpCodeStore(h, mid) and
     n = mid.getASuccessor()
   )
@@ -175,6 +189,7 @@ predicate flowMissingCmdSeqAction(CmdHandler h, ControlFlowNode n) {
   exists(ControlFlowNode mid |
     flowMissingCmdSeqAction(h, mid) and
     not directResponse(h, mid) and
+    not unreachableAssert(mid) and
     not deferredCmdSeqStore(h, mid) and
     n = mid.getASuccessor()
   )
@@ -196,4 +211,4 @@ where hasUnrespondedPath(h)
 select h,
   "Command handler " + h.getName() +
     " has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq" +
-    " into member variables read by a deferred cmdResponse_out call."
+    " into member variables or a request for a deferred response."

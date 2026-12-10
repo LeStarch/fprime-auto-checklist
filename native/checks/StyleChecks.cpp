@@ -414,7 +414,7 @@ private:
     llvm::SmallVector<const CallExpr *, 256> Calls;
     llvm::SmallVector<const BinaryOperator *, 256> Ops;
     llvm::SmallVector<const ReturnStmt *, 128> Returns;
-    llvm::SmallVector<const VarDecl *, 256> Vars;
+    llvm::SmallVector<const ValueDecl *, 256> Vars; // variables, parameters and data members
     std::set<const Decl *> External;
 
     // Parameters are one entity across declaration and definition.
@@ -437,6 +437,8 @@ private:
         gatherVars(FD->getBody());
         for (const ParmVarDecl *P : FD->parameters())
           Vars.push_back(P);
+      } else if (const auto *Field = dyn_cast<FieldDecl>(D)) {
+        Vars.push_back(Field); // CodeQL's MemberVariable is a Variable
       } else if (const auto *VD = dyn_cast<VarDecl>(D); VD && !isa<ParmVarDecl>(VD)) {
         Vars.push_back(VD);
         if (VD->getInit())
@@ -457,7 +459,7 @@ private:
     bool externalValue(const Expr *E) const {
       if (!E)
         return false;
-      E = E->IgnoreParenImpCasts();
+      E = E->IgnoreParenCasts();
       if (const auto *C = dyn_cast<CallExpr>(E))
         return isExternalFunction(C->getDirectCallee());
       if (E->getBeginLoc().isMacroID() &&
@@ -468,40 +470,48 @@ private:
         return SM.isInSystemHeader(ME->getMemberDecl()->getLocation());
       return false;
     }
-    llvm::SmallVector<const Expr *, 4> assignedExprs(const VarDecl *V) const {
+    static const ValueDecl *variable(const ValueDecl *D) {
+      return D && (isa<VarDecl>(D) || isa<FieldDecl>(D)) ? D : nullptr;
+    }
+    static const Expr *initOf(const ValueDecl *D) {
+      if (const auto *V = dyn_cast<VarDecl>(D))
+        return V->getInit();
+      return cast<FieldDecl>(D)->getInClassInitializer();
+    }
+    llvm::SmallVector<const Expr *, 4> assignedExprs(const ValueDecl *V) const {
       llvm::SmallVector<const Expr *, 4> Out;
-      if (V->getInit())
-        Out.push_back(V->getInit());
+      if (initOf(V))
+        Out.push_back(initOf(V));
       for (const BinaryOperator *B : Ops)
-        if (B->getOpcode() == BO_Assign && accessedDecl(B->getLHS()->IgnoreParenImpCasts()) == V)
+        if (B->getOpcode() == BO_Assign && accessedDecl(B->getLHS()->IgnoreParenCasts()) == V)
           Out.push_back(B->getRHS());
       return Out;
     }
     bool carriesExternal(const Expr *E) const {
       if (externalValue(E))
         return true;
-      if (const auto *V = dyn_cast_or_null<VarDecl>(accessedDecl(E->IgnoreParenImpCasts())))
+      if (const ValueDecl *V = variable(accessedDecl(E->IgnoreParenCasts())))
         for (const Expr *A : assignedExprs(V))
           if (externalValue(A))
             return true;
       return false;
     }
     static const Expr *stripAddrOf(const Expr *E) {
-      E = E->IgnoreParenImpCasts();
+      E = E->IgnoreParenCasts();
       if (const auto *U = dyn_cast<UnaryOperator>(E); U && U->getOpcode() == UO_AddrOf)
-        return U->getSubExpr()->IgnoreParenImpCasts();
+        return U->getSubExpr()->IgnoreParenCasts();
       return E;
     }
     void seed() {
-      for (const VarDecl *V : Vars) {
+      for (const ValueDecl *V : Vars) {
         for (const Expr *A : assignedExprs(V))
-          if (externalValue(A) || (V->getInit() == A && A->getBeginLoc().isMacroID() &&
+          if (externalValue(A) || (initOf(V) == A && A->getBeginLoc().isMacroID() &&
                                    SM.isInSystemHeader(SM.getSpellingLoc(A->getBeginLoc()))))
             External.insert(key(V));
         for (const BinaryOperator *B : Ops)
           if (B->isComparisonOp()) {
-            bool Mine = accessedDecl(B->getLHS()->IgnoreParenImpCasts()) == V ||
-                        accessedDecl(B->getRHS()->IgnoreParenImpCasts()) == V;
+            bool Mine = accessedDecl(B->getLHS()->IgnoreParenCasts()) == V ||
+                        accessedDecl(B->getRHS()->IgnoreParenCasts()) == V;
             if (Mine && (carriesExternal(B->getLHS()) || carriesExternal(B->getRHS())))
               External.insert(key(V));
           }
@@ -512,7 +522,7 @@ private:
           continue;
         if (isExternalFunction(Callee))
           for (const Expr *Arg : C->arguments())
-            if (const auto *V = dyn_cast_or_null<VarDecl>(accessedDecl(stripAddrOf(Arg))))
+            if (const ValueDecl *V = variable(accessedDecl(stripAddrOf(Arg))))
               External.insert(key(V));
         for (unsigned I = 0; I < C->getNumArgs() && I < Callee->getNumParams(); ++I)
           if (carriesExternal(C->getArg(I)))
@@ -525,26 +535,30 @@ private:
     }
     bool propagate() {
       size_t Before = External.size();
-      for (const VarDecl *V : Vars) {
+      for (const ValueDecl *V : Vars) {
         if (External.count(key(V)))
           continue;
         bool Ext = false;
         for (const BinaryOperator *B : Ops) {
-          if (B->getOpcode() == BO_Assign && accessedDecl(B->getRHS()->IgnoreParenImpCasts()) == V)
-            if (const auto *V2 = dyn_cast_or_null<VarDecl>(accessedDecl(B->getLHS()->IgnoreParenImpCasts()));
+          if (B->getOpcode() == BO_Assign && accessedDecl(B->getRHS()->IgnoreParenCasts()) == V)
+            if (const ValueDecl *V2 = variable(accessedDecl(B->getLHS()->IgnoreParenCasts()));
                 V2 && External.count(key(V2)))
               Ext = true;
           if (B->isComparisonOp()) {
-            const ValueDecl *L = accessedDecl(B->getLHS()->IgnoreParenImpCasts());
-            const ValueDecl *Rr = accessedDecl(B->getRHS()->IgnoreParenImpCasts());
+            const ValueDecl *L = accessedDecl(B->getLHS()->IgnoreParenCasts());
+            const ValueDecl *Rr = accessedDecl(B->getRHS()->IgnoreParenCasts());
             const ValueDecl *Other = L == V ? Rr : Rr == V ? L : nullptr;
-            if (Other && Other != V && isa<VarDecl>(Other) && External.count(key(cast<VarDecl>(Other))))
+            if (Other && Other != V && variable(Other) && External.count(key(Other)))
               Ext = true;
           }
         }
-        for (const VarDecl *V2 : Vars)
-          if (V2 != V && External.count(key(V2)) && V2->getInit() &&
-              accessedDecl(V2->getInit()->IgnoreParenImpCasts()) == V)
+        for (const ValueDecl *V2 : Vars)
+          if (V2 != V && External.count(key(V2)) && initOf(V2) &&
+              accessedDecl(initOf(V2)->IgnoreParenCasts()) == V)
+            Ext = true;
+        // A variable that stores a copy of an externally dictated one (`m_fd = fd`, `plainLen = len`).
+        for (const Expr *A : assignedExprs(V))
+          if (const ValueDecl *From = variable(accessedDecl(A->IgnoreParenCasts())); From && External.count(key(From)))
             Ext = true;
         if (!Ext)
           for (const CallExpr *C : Calls) {

@@ -165,6 +165,13 @@ predicate externalApiDeclaration(Declaration d) {
     getAnAssignedExpr(v2) = v.getAnAccess()
   )
   or
+  // a variable that stores a copy of an externally dictated one (e.g. the
+  // member `m_fd = fd` where `fd` came from `::open`, `plainLen = len` where
+  // `len` was filled in by the external call)
+  exists(Variable v, Variable v2 | v = d and externalApiDeclaration(v2) |
+    getAnAssignedExpr(v) = v2.getAnAccess()
+  )
+  or
   exists(Variable v, ComparisonOperation cmp | v = d and cmp.getAnOperand() = v.getAnAccess() |
     carriesExternalValue(cmp.getAnOperand())
     or

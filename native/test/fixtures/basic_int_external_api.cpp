@@ -1,0 +1,29 @@
+#include <fcntl.h>
+#include <unistd.h>
+typedef unsigned int U32;
+class Drv {
+  public:
+    bool open(const char* path);
+    void poll();
+    int m_fd = -1;        // ok: stores the POSIX descriptor
+    int m_count = 0;      // flagged: internal
+    int m_copy = 0;       // flagged: copies an internal value
+    int m_stat = 0;       // ok: stores ::read's result
+};
+bool Drv::open(const char* path) {
+    int fd = ::open(path, O_RDWR);   // ok
+    if (fd < 0) { return false; }
+    this->m_fd = fd;
+    int internal = 3;                // flagged
+    this->m_copy = internal;
+    long fuel = (path != nullptr) ? 1 : 2; // flagged
+    (void)fuel;
+    return true;
+}
+void Drv::poll() {
+    unsigned char b = 0;             // ok: filled in by ::read
+    int stat = 0;                    // ok: receives ::read's result
+    stat = static_cast<int>(::read(this->m_fd, &b, 1));
+    this->m_stat = stat;
+    this->m_count++;
+}
