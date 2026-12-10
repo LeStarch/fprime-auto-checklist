@@ -162,6 +162,13 @@ parameter is a pointer that must be checked before use.  On nasa/fprime the two 
 cross-translation-unit deferred command responses, and CodeQL's reporting of
 template-instantiation literals at the template's line (`magic-numbers`).
 
+`command-response` accepts a handler that responds on every path, stores the
+opcode and sequence number in two members, or passes a record built from both
+to a call or stores it in a member.  It shows that the pair leaves the handler,
+not that a response is later sent: a callee that drops the record, or members
+that are never read back, are not detected.  A pair stored in an array slot
+(`m_slots[i].m_op = opCode`) or passed by pointer is reported although it is kept.
+
 ## CodeQL licensing
 
 The CodeQL CLI is distributed under the
