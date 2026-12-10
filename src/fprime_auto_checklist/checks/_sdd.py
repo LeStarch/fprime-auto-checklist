@@ -134,6 +134,24 @@ def load_sdd(module_dir: Path) -> Optional[Sdd]:
     return sdd
 
 
+DESCRIPTION_HEADERS = ("description", "purpose", "use", "role", "summary", "meaning")
+
+
+def described_ports(sdd: Sdd) -> Dict[str, int]:
+    """Port name -> line of the SDD table that gives it a non-empty description cell."""
+    described: Dict[str, int] = {}
+    for table in sdd.tables_with("port", "name"):
+        name_col = table.column("port", "name")
+        desc_col = table.column(*DESCRIPTION_HEADERS)
+        if desc_col is None or desc_col == name_col:
+            continue
+        for row in table.rows:
+            if max(name_col, desc_col) < len(row) and row[desc_col].strip(" -"):
+                for name in split_names(row[name_col]):
+                    described.setdefault(name, table.line)
+    return described
+
+
 @dataclass
 class TypedPort:
     name: str

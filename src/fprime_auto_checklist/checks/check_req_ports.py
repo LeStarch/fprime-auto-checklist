@@ -15,25 +15,17 @@ from typing import Dict, List
 
 from ._req_item_check import run_item_check
 from ._requirements import Requirement, requirements_referencing
-from ._sdd import load_sdd, split_names
+from ._sdd import described_ports, load_sdd
 
 _COMPANION_RE = re.compile(r"^(?P<base>.+?)(Complete|Completed|Done|Callback|Response|Return)$")
-_DESCRIPTION_HEADERS = ("description", "purpose", "use", "role", "summary", "meaning")
 
 
 def port_coverage(module: Path, ports: List[str], reqs: List[Requirement]) -> Dict[str, str]:
     covered: Dict[str, str] = {}
     sdd = load_sdd(module)
     if sdd is not None:
-        for table in sdd.tables_with("port", "name"):
-            name_col = table.column("port", "name")
-            desc_col = table.column(*_DESCRIPTION_HEADERS)
-            if desc_col is None or desc_col == name_col:
-                continue
-            for row in table.rows:
-                if max(name_col, desc_col) < len(row) and row[desc_col].strip():
-                    for name in split_names(row[name_col]):
-                        covered.setdefault(name, f"described in the SDD port table (line {table.line})")
+        for name, line in described_ports(sdd).items():
+            covered.setdefault(name, f"described in the SDD port table (line {line})")
     names = set(ports)
     for port in ports:
         match = _COMPANION_RE.match(port)

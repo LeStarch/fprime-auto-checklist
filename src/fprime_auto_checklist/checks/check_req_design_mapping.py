@@ -2,9 +2,10 @@
 """D5 -- Requirements mapped to design artifacts.
 
 Verifies every component requirement is traced to at least one design
-artifact: either the requirement row carries a non-empty Design column, or
-the requirement ID is referenced elsewhere in the module documentation
-(e.g. a design section or trace matrix).  Exits non-zero listing any
+artifact: the requirement ID is referenced outside its own requirement row
+(the Requirements column of a design table -- ports, commands, telemetry,
+events, parameters, data products -- a design section or a trace matrix), or
+the requirement row carries a non-empty Design column.  Exits non-zero listing any
 requirement with no design mapping.
 """
 
@@ -46,7 +47,7 @@ def main(argv=None) -> int:
             if mentions <= 1:
                 failures.append(
                     f"requirement '{req.req_id}' ({req.source}) is not mapped to any "
-                    f"design artifact (add a Design column entry or reference it in a design section)"
+                    f"design artifact (list it in the Requirements column of a design table -- ports, commands, telemetry, events, parameters, data products -- or reference it in a design section)"
                 )
 
     return finish(

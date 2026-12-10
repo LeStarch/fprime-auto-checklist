@@ -2,7 +2,8 @@
 """D3 -- State machine actions defined.
 
 Parses the FPP state machine definitions for all declared actions and
-verifies each has an ``action_<name>`` implementation in the component.
+verifies each has an ``action_<name>`` implementation in the component
+(the generated name is ``<Machine>_action_<name>``).
 Exits non-zero listing any action without an implementation.
 """
 
@@ -38,7 +39,7 @@ def main(argv=None) -> int:
     failures = []
     if skipped_reason is None:
         for machine, action in actions:
-            if not re.search(rf"\baction_{re.escape(action)}\s*\(", text):
+            if not re.search(rf"(?<![A-Za-z0-9])action_{re.escape(action)}\s*\(", text):
                 failures.append(
                     f"state machine '{machine}' action '{action}' has no "
                     f"'action_{action}' implementation"

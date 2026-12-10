@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""D10 -- Every input port's behaviour is described in SDD prose.
+"""D10 -- Every input port's behaviour is described in the SDD.
 
-Each typed input port name must appear in the SDD outside of tables (in a
-paragraph, list item, or heading) so that the handler's behaviour is
-documented, not merely listed.
+Each typed input port must either appear in the SDD outside of tables (in a
+paragraph, list item, or heading) or be a row of a port table whose
+description column is filled, so that the handler's behaviour is documented,
+not merely listed.
 """
 
 import re
 import sys
 
 from ._report import finish, make_parser
-from ._sdd import load_sdd, typed_ports
+from ._sdd import described_ports, load_sdd, typed_ports
 
 
 def main(argv=None) -> int:
@@ -26,9 +27,13 @@ def main(argv=None) -> int:
         failures.append("no docs/sdd.md found")
     else:
         prose = sdd.prose
+        described = described_ports(sdd)
         for port in inputs:
-            if not re.search(rf"\b{re.escape(port.name)}\b", prose):
-                failures.append(f"input port '{port.name}' is not described in SDD prose (only in a table, or absent)")
+            if port.name not in described and not re.search(rf"\b{re.escape(port.name)}\b", prose):
+                failures.append(
+                    f"input port '{port.name}' is not described in the SDD "
+                    f"(no prose mention and no port-table row with a description)"
+                )
     return finish(
         check_id="D10",
         name="Input port behaviour documented",

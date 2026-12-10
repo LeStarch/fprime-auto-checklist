@@ -137,7 +137,20 @@ def fpp_dependencies(project: Path, module: Path, log: io.StringIO) -> Optional[
         log.write(f"fpp-depend failed: {proc.stderr.strip()}\n")
         return None
     own = {f.resolve() for f in top_level}
-    return [Path(line) for line in proc.stdout.splitlines() if line.strip() and Path(line).resolve() not in own]
+    deps = [Path(line) for line in proc.stdout.splitlines() if line.strip() and Path(line).resolve() not in own]
+    return [d for d in deps if not _is_cache_copy(d, top_level)]
+
+
+def _is_cache_copy(dep: Path, own: List[Path]) -> bool:
+    """A build cache holds a copy of each configuration module's FPP; the copy of
+    one of the module's own files would define every symbol in it twice."""
+    if not any(part.startswith("build-") for part in dep.parts):
+        return False
+    try:
+        content = dep.read_bytes()
+    except OSError:
+        return False
+    return any(f.name == dep.name and f.read_bytes() == content for f in own)
 
 
 def _load_records(records_file: Path) -> Dict[str, dict]:
