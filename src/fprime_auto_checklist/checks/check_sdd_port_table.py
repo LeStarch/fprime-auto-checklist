@@ -36,6 +36,8 @@ def _type_column(headers, name_col):
     return (qualified or candidates or [None])[0]
 
 
+_IDENT_RE = re.compile(r"^[A-Za-z_]\w*$")
+_PORT_NAME_RE = re.compile(r"\bport\s+(\w+)")
 _TAG_RE = re.compile(r"<[^>]*>")
 _LEADING_NAME_RE = re.compile(r"^`?([A-Za-z_]\w*)`?\s*(?:\[[^\]]*\]`?|`.*)$")
 
@@ -43,6 +45,8 @@ _LEADING_NAME_RE = re.compile(r"^`?([A-Za-z_]\w*)`?\s*(?:\[[^\]]*\]`?|`.*)$")
 def _clean_name(cell: str) -> str:
     """Port name from a cell that decorates it: HTML anchors, ``name[]``, ``name` on ...``."""
     text = _TAG_RE.sub("", cell).strip()
+    if all(_IDENT_RE.match(n) for n in split_names(text)):
+        return text
     match = _LEADING_NAME_RE.match(text)
     return match.group(1) if match else text
 
@@ -74,8 +78,16 @@ def main(argv=None) -> int:
             failures.append("no port table in SDD (table with Port and Kind/Type columns)")
         else:
             documented = {}
+            fpp_text = "".join(load_module_model(args.module).port_texts)
+            model_names = set(_PORT_NAME_RE.findall(fpp_text))
             for table in tables:
                 name_col = _name_column(table.headers)
+                # A "Name | Type" table of channels or parameters is not a port table.
+                if not model_names & {
+                    n for row in table.rows if name_col is not None and name_col < len(row)
+                    for n in split_names(_clean_name(row[name_col]))
+                }:
+                    continue
                 kind_cols = [i for i, h in enumerate(table.headers) if "kind" in h.lower() or "direction" in h.lower()]
                 type_col = _type_column(table.headers, name_col)
                 if type_col is not None:
@@ -110,7 +122,6 @@ def main(argv=None) -> int:
                     failures.append(f"port '{name}' is documented with type '{ptype}' but FPP declares {port.type}")
             # Special ports (product get/send, time, telemetry, internal ports, ...)
             # are not typed ports but do legitimately appear in SDD port tables.
-            fpp_text = "".join(load_module_model(args.module).port_texts)
             for name in sorted(set(documented) - set(fpp_names)):
                 if re.search(rf"\b{re.escape(name)}\b", fpp_text):
                     continue

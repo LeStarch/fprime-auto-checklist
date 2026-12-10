@@ -87,3 +87,15 @@ def test_wrong_kind_type_and_unknown_name_fail(tmp_path: Path, capsys) -> None:
     assert "port 'pingIn' is documented with type 'Svc.Sched'" in out
     assert "lists 'bogus'" in out
     assert "SpiReadWrite" not in out and "tickOut" not in out
+
+
+def test_shared_row_and_channel_table(tmp_path: Path, capsys) -> None:
+    sdd = (
+        "| Name | Kind | Type |\n|---|---|---|\n"
+        "| `pingIn` / `tickOut` | async input / output | `Svc.Ping` |\n"
+        "| SpiReadWrite | guarded input | Drv.SpiReadWrite |\n\n"
+        "| Name | Type | Description |\n|---|---|---|\n"
+        "| `NumThings` | `U32` | a channel |\n"
+    )
+    out = _run(_repo(tmp_path, _FPP, sdd), capsys)
+    assert "NumThings" not in out and "missing" not in out, out
