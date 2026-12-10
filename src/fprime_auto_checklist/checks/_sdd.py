@@ -144,8 +144,7 @@ class TypedPort:
 
 def typed_ports(module_dir: Path) -> List[TypedPort]:
     ports: List[TypedPort] = []
-    for path in load_module_model(module_dir).fpp_files:
-        text = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
+    for text in load_module_model(module_dir).port_texts:
         for in_kind, out_kind, name, ptype in _TYPED_PORT_RE.findall(text):
             if out_kind:
                 ports.append(TypedPort(name, "output", "output", ptype))
