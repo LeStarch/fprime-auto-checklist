@@ -175,6 +175,7 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
     """Keep findings located in the module's own (non-generated) files."""
     module_prefix = module_rel.strip("/").rstrip("/") + "/"
     findings: Dict[str, List[Finding]] = {}
+    suppressed: Dict[str, List[Finding]] = {}
     autocode = 0
     rules_run: List[str] = []
     for run in sarif.get("runs", []):
@@ -194,10 +195,17 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
                 if uri.startswith(module_prefix) or uri.startswith("/" + module_prefix):
                     line = int(((phys.get("region") or {}).get("startLine")) or 0)
                     message = ((result.get("message") or {}).get("text")) or ""
-                    findings.setdefault(rule, []).append(Finding(rule, uri, line, "; ".join(message.split("\n"))))
+                    text = "; ".join(message.split("\n"))
+                    marks = result.get("suppressions") or []
+                    if marks:
+                        reason = "; ".join(str(m.get("justification") or "no reason given") for m in marks)
+                        suppressed.setdefault(rule, []).append(Finding(rule, uri, line, text, reason))
+                    else:
+                        findings.setdefault(rule, []).append(Finding(rule, uri, line, text))
                 break
     for rule in rules:
         findings.setdefault(rule, [])
     return CodeqlEvidence(
-        ran=True, tool=tool, findings=findings, rules_run=sorted(set(rules_run)), autocode_findings=autocode
+        ran=True, tool=tool, findings=findings, rules_run=sorted(set(rules_run)), autocode_findings=autocode,
+        suppressed=suppressed,
     )

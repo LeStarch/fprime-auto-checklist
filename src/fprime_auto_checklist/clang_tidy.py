@@ -20,9 +20,10 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .codeql import QUERIES_DIR
 
@@ -46,6 +47,20 @@ STOCK_RULE_META = {
         "description": "Reading from a local variable that has not been assigned to will typically yield garbage.",
     }
 }
+
+# Suppressions.  clang-tidy drops a diagnostic silently when the source carries a NOLINT
+# comment, so the tool hides every NOLINT from clang-tidy (see ``nolint_overlay``) and
+# applies the one accepted form itself: ``// NOLINTNEXTLINE(<check>[,<check>]): <reason>``
+# on the line directly above the finding.  Suppressed findings stay in the SARIF (with a
+# ``suppressions`` entry) and in the checklist notes; any other NOLINT that would cover a
+# check the tool runs is reported under SUPPRESSION_RULE.
+SUPPRESSION_CHECK = "fprime-suppression-format"
+SUPPRESSION_RULE = "cpp/fprime/suppression-format"
+SUPPRESSION_RULE_NAME = "Suppression comment is malformed or unused"
+_NOLINT_HIDDEN = b"NOL1NT"  # same length as NOLINT: line and column numbers are unchanged
+_NOLINT = re.compile(r"NOLINT(?P<kind>NEXTLINE|BEGIN|END)?(?P<args>\((?P<names>[^)]*)\))?(?P<rest>.*)$")
+_REASON = re.compile(r"^\s*:\s*(?P<reason>.*?)\s*(?:\*/\s*)?$")
+MIN_REASON_CHARS = 10
 
 _DIAG = re.compile(
     r"^(?P<file>.+?):(?P<line>\d+):(?P<col>\d+): (?P<level>warning|error): (?P<msg>.*?) \[(?P<checks>[\w.,-]+)\]$"
@@ -74,6 +89,14 @@ class Diagnostic:
     column: int
     level: str
     message: str
+
+
+@dataclass(frozen=True)
+class Suppressed:
+    """A finding suppressed in source by a valid ``NOLINTNEXTLINE(check): reason``."""
+
+    diagnostic: Diagnostic
+    reason: str
 
 
 def rules(queries_dir: Path = QUERIES_DIR) -> List[Rule]:
@@ -209,6 +232,7 @@ def run(
     checks: str,
     jobs: Optional[int] = None,
     failures: Optional[List[Path]] = None,
+    overlay: Optional[Path] = None,
 ) -> List[Diagnostic]:
     """Run clang-tidy once per translation unit (in parallel) and collect the diagnostics.
 
@@ -218,6 +242,14 @@ def run(
     if not sources:
         return []
     build_dir = compile_commands.parent
+    directories: Dict[Path, Path] = {}
+    try:
+        for entry in json.loads(compile_commands.read_text(encoding="utf-8")):
+            directory = Path(entry.get("directory", "."))
+            file = Path(entry["file"])
+            directories[(file if file.is_absolute() else directory / file).resolve()] = directory
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
 
     def one(source: Path):
         cmd = [
@@ -229,8 +261,10 @@ def run(
             "-p",
             str(build_dir),
             "--quiet",
-            str(source),
         ]
+        if overlay is not None:
+            cmd.append(f"--vfsoverlay={overlay}")
+        cmd.append(str(source))
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         return source, cmd, proc
 
@@ -243,7 +277,11 @@ def run(
             fh.write("$ " + " ".join(cmd) + f"\n[exit {proc.returncode}]\n{proc.stdout}\n{proc.stderr}\n")
             if proc.returncode not in (0, 1) or "error:" in proc.stderr:
                 failed.append(source)
-            diags.extend(parse_diagnostics(proc.stdout))
+            for d in parse_diagnostics(proc.stdout):
+                # clang-tidy prints a path relative to the compile command's directory as given there
+                if not Path(d.file).is_absolute():
+                    d = replace(d, file=str(directories.get(source, build_dir) / d.file))
+                diags.append(d)
         if failed:
             fh.write("failed translation units: " + ", ".join(str(f) for f in failed) + "\n")
     if len(failed) == len(sources):
@@ -251,6 +289,162 @@ def run(
     if failures is not None:
         failures.extend(failed)
     return diags
+
+
+def _module_files(module: Path) -> List[Path]:
+    suffixes = SOURCE_SUFFIXES + (".hpp", ".h", ".hh", ".hxx", ".inc", ".ipp", ".tpp")
+    return sorted(p for p in module.rglob("*") if p.suffix in suffixes and p.is_file())
+
+
+def nolint_overlay(module: Path, work_dir: Path) -> Optional[Path]:
+    """A clang VFS overlay in which no module file carries a NOLINT comment.
+
+    Each module file containing ``NOLINT`` is copied with the marker defaced (same length,
+    so locations are unchanged) and mapped over the original, which is not modified.
+    clang-tidy then reports every finding and ``apply_suppressions`` decides which stand.
+    Returns None when the module has no NOLINT at all.
+    """
+    module = module.resolve()
+    out_dir = work_dir / "nolint-overlay"
+    by_dir: Dict[str, List[dict]] = {}
+    count = 0
+    for path in _module_files(module):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if b"NOLINT" not in data:
+            continue
+        out_dir.mkdir(parents=True, exist_ok=True)
+        copy = out_dir / f"{count}-{path.name}"
+        copy.write_bytes(data.replace(b"NOLINT", _NOLINT_HIDDEN))
+        by_dir.setdefault(str(path.parent), []).append(
+            {"name": path.name, "type": "file", "external-contents": str(copy.resolve())}
+        )
+        count += 1
+    if not by_dir:
+        return None
+    overlay = out_dir / "overlay.yaml"
+    doc = {
+        "version": 0,
+        "use-external-names": False,
+        "roots": [{"name": d, "type": "directory", "contents": c} for d, c in sorted(by_dir.items())],
+    }
+    overlay.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+    return overlay
+
+
+def _covers(names: Optional[List[str]], check: str) -> bool:
+    """Whether a NOLINT with this check list (None: no list, i.e. everything) would cover ``check``."""
+    if names is None:
+        return True
+    covered = False
+    for name in names:
+        if name.startswith("-"):
+            if fnmatchcase(check, name[1:]):
+                covered = False
+        elif fnmatchcase(check, name):
+            covered = True
+    return covered
+
+
+def apply_suppressions(
+    diags: Iterable[Diagnostic],
+    module: Path,
+    tool_checks: Iterable[str],
+    report_unused: bool = True,
+) -> Tuple[List[Diagnostic], List[Suppressed], List[Diagnostic]]:
+    """Split diagnostics into (standing, suppressed) and list the suppression comments that are wrong.
+
+    A diagnostic is suppressed only by ``NOLINTNEXTLINE(<its exact check name>): <reason>``
+    on the line directly above it.  Reported under SUPPRESSION_CHECK (third list):
+
+    * any other NOLINT form (``NOLINT``, ``NOLINTBEGIN``/``END``, no check list, a glob)
+      that would cover a check the tool runs: it suppresses nothing;
+    * a ``NOLINTNEXTLINE`` naming a tool check without a reason: it suppresses nothing;
+    * a valid ``NOLINTNEXTLINE`` with no such finding on the next line (unused), unless
+      ``report_unused`` is False (some translation unit failed, so findings are missing).
+
+    NOLINT comments that only concern checks the tool does not run are ignored.
+    """
+    tool = sorted(set(tool_checks))
+    module = module.resolve()
+    diags = list(diags)
+    # directives[file][line of the comment] = {check: reason}
+    directives: Dict[str, Dict[int, Dict[str, str]]] = {}
+    issues: List[Diagnostic] = []
+
+    def issue(path: Path, line: int, col: int, text: str) -> None:
+        issues.append(Diagnostic(SUPPRESSION_CHECK, str(path), line, col, "warning", text))
+
+    for path in _module_files(module):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "NOLINT" not in text:
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            for m in re.finditer(r"NOLINT", line):
+                d = _NOLINT.match(line, m.start())
+                if d is None or (m.start() and line[m.start() - 1].isalnum()):
+                    continue
+                kind = d.group("kind") or ""
+                names = (
+                    [n.strip() for n in d.group("names").split(",") if n.strip()]
+                    if d.group("args") is not None
+                    else None
+                )
+                covered = [c for c in tool if _covers(names, c)]
+                if not covered:
+                    continue
+                col = m.start() + 1
+                exact = [n for n in (names or []) if n in tool]
+                if kind != "NEXTLINE":
+                    issue(path, number, col, f"NOLINT{kind} is not an accepted suppression for "
+                          f"{_some(covered)}; use `// NOLINTNEXTLINE(<check>): <reason>` on the line above the finding.")
+                    continue
+                if names is None or len(exact) != len(covered):
+                    issue(path, number, col, "NOLINTNEXTLINE must name each suppressed check exactly "
+                          f"(no empty list, no glob); as written it would cover {_some(covered)}.")
+                    continue
+                r = _REASON.match(d.group("rest"))
+                reason = r.group("reason") if r else ""
+                if len(reason) < MIN_REASON_CHARS:
+                    issue(path, number, col, f"NOLINTNEXTLINE({', '.join(exact)}) has no reason; "
+                          "write `// NOLINTNEXTLINE(<check>): <reason>`.")
+                    continue
+                slot = directives.setdefault(str(path), {}).setdefault(number, {})
+                for name in exact:
+                    slot[name] = reason
+                break  # one directive per line
+
+    standing: List[Diagnostic] = []
+    suppressed: List[Suppressed] = []
+    used: Set[Tuple[str, int, str]] = set()
+    for d in diags:
+        try:
+            key = str(Path(d.file).resolve())
+        except OSError:
+            key = d.file
+        reason = directives.get(key, {}).get(d.line - 1, {}).get(d.check)
+        if reason is None:
+            standing.append(d)
+        else:
+            suppressed.append(Suppressed(d, reason))
+            used.add((key, d.line - 1, d.check))
+    if report_unused:
+        for file, lines in sorted(directives.items()):
+            for number, checks in sorted(lines.items()):
+                for name in sorted(checks):
+                    if (file, number, name) not in used:
+                        issue(Path(file), number, 1, f"Unused suppression: NOLINTNEXTLINE({name}) "
+                              f"but {name} reports nothing on the next line; remove it.")
+    return standing, suppressed, issues
+
+
+def _some(checks: Sequence[str]) -> str:
+    return checks[0] if len(checks) == 1 else f"{checks[0]} and {len(checks) - 1} other checks the tool runs"
 
 
 def _rel(path: Path, project: Path) -> str:
@@ -281,19 +475,24 @@ def to_sarif(
     tool_version: str = "",
     tidy_version: str = "",
     failed_sources: Sequence[Path] = (),
+    suppressed: Sequence[Suppressed] = (),
 ) -> dict:
     """SARIF 2.1.0 with one result per unique diagnostic, CodeQL rule ids and partial fingerprints.
 
     Repeated header diagnostics (one per translation unit) collapse to a single result.
     Translation units that failed to parse are recorded as invocation notifications.
+    Findings suppressed in source are results with a SARIF ``suppressions`` entry
+    (``kind: inSource``, the reason as ``justification``); consumers must not count them.
     """
     mapping = check_to_rule(rule_list)
+    mapping[SUPPRESSION_CHECK] = SUPPRESSION_RULE
     by_id = {r.id: r for r in rule_list}
     project = project.resolve()
     results: List[dict] = []
     seen = set()
     used_rules = set()
-    for d in diags:
+    entries = [(d, None) for d in diags] + [(s.diagnostic, s.reason) for s in suppressed]
+    for d, reason in entries:
         rule_id = mapping.get(d.check)
         if rule_id is None:
             continue
@@ -302,13 +501,14 @@ def to_sarif(
             uri = path.resolve().relative_to(project).as_posix()
         except ValueError:
             uri = path.as_posix()
-        key = (rule_id, uri, d.line, d.column, d.message)
+        key = (rule_id, uri, d.line, d.column, d.message, reason)
         if key in seen:
             continue
         seen.add(key)
         used_rules.add(rule_id)
         results.append(
             {
+                **({"suppressions": [{"kind": "inSource", "justification": reason}]} if reason is not None else {}),
                 "ruleId": rule_id,
                 "level": _LEVELS.get(by_id[rule_id].severity, "warning") if rule_id in by_id else "warning",
                 "message": {"text": d.message},
@@ -343,6 +543,19 @@ def to_sarif(
         }
         for r in rule_list
     ]
+    rules_json.append(
+        {
+            "id": SUPPRESSION_RULE,
+            "name": SUPPRESSION_RULE_NAME,
+            "shortDescription": {"text": SUPPRESSION_RULE_NAME},
+            "fullDescription": {
+                "text": "A finding may be suppressed only by `// NOLINTNEXTLINE(<check>): <reason>` on the line "
+                "above it; other NOLINT forms, a missing check name or reason, and unused suppressions are reported."
+            },
+            "defaultConfiguration": {"level": "warning"},
+            "properties": {"clangTidyCheck": SUPPRESSION_CHECK},
+        }
+    )
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -412,7 +625,7 @@ def analyze(
     module_abs = module.resolve()
     header_filter = "^" + re.escape(str(module_abs)) + "/"
     failed: List[Path] = []
-    diags = run(
+    all_diags = run(
         tidy,
         plugin_path,
         compdb,
@@ -422,7 +635,12 @@ def analyze(
         checks=checks_argument(rule_list),
         jobs=jobs,
         failures=failed,
+        overlay=nolint_overlay(module_abs, work_dir),
     )
+    diags, suppressed, issues = apply_suppressions(
+        all_diags, module_abs, check_to_rule(rule_list), report_unused=not failed
+    )
+    diags = diags + issues
     if failed:
         print(
             f"clang-tidy: {len(failed)}/{len(sources)} translation units failed to parse "
@@ -430,7 +648,13 @@ def analyze(
             file=sys.stderr,
         )
     sarif = to_sarif(
-        diags, project, rule_list, tool_version=tool_version, tidy_version=tidy_version(tidy), failed_sources=failed
+        diags,
+        project,
+        rule_list,
+        tool_version=tool_version,
+        tidy_version=tidy_version(tidy),
+        failed_sources=failed,
+        suppressed=suppressed,
     )
     out = work_dir / "checklist.sarif"
     out.write_text(json.dumps(sarif, indent=2), encoding="utf-8")

@@ -1,6 +1,7 @@
 """clang-tidy backend: rule mapping, diagnostic parsing and SARIF conversion (no clang-tidy needed)."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -161,3 +162,233 @@ def test_run_records_failed_translation_units(tmp_path):
             checks="-*",
             jobs=1,
         )
+
+
+# --- in-source suppressions -------------------------------------------------------------
+
+TOOL_CHECKS = ["fprime-magic-numbers", "fprime-loop-bounds", "clang-analyzer-core.uninitialized.Assign"]
+
+
+def _module(tmp_path, text, name="A.cpp"):
+    module = tmp_path / "Mod"
+    module.mkdir(exist_ok=True)
+    (module / name).write_text(text, encoding="utf-8")
+    return module
+
+
+def _apply(module, findings, **kw):
+    """findings: (check, line) in A.cpp -> (standing lines, {line: reason}, [(line, message)])."""
+    diags = [_diag(c, str(module / "A.cpp"), line) for c, line in findings]
+    standing, suppressed, issues = ct.apply_suppressions(diags, module, TOOL_CHECKS, **kw)
+    return (
+        [(d.check, d.line) for d in standing],
+        {(s.diagnostic.check, s.diagnostic.line): s.reason for s in suppressed},
+        [(d.line, d.message) for d in issues],
+    )
+
+
+def test_nextline_with_check_and_reason_suppresses_only_that_finding(tmp_path):
+    module = _module(
+        tmp_path,
+        "// NOLINTNEXTLINE(fprime-magic-numbers): value fixed by CCSDS 133.0-B-2\n"
+        "int a = 1234;\n"
+        "int b = 1234;\n",
+    )
+    standing, suppressed, issues = _apply(
+        module, [("fprime-magic-numbers", 2), ("fprime-loop-bounds", 2), ("fprime-magic-numbers", 3)]
+    )
+    assert suppressed == {("fprime-magic-numbers", 2): "value fixed by CCSDS 133.0-B-2"}
+    assert standing == [("fprime-loop-bounds", 2), ("fprime-magic-numbers", 3)]
+    assert issues == []
+
+
+def test_nextline_may_name_several_checks(tmp_path):
+    module = _module(tmp_path, "// NOLINTNEXTLINE(fprime-magic-numbers, fprime-loop-bounds): bounded by table size\nx;\n")
+    standing, suppressed, issues = _apply(module, [("fprime-magic-numbers", 2), ("fprime-loop-bounds", 2)])
+    assert standing == [] and issues == [] and len(suppressed) == 2
+
+
+@pytest.mark.parametrize(
+    "comment, needle",
+    [
+        ("// NOLINTNEXTLINE(fprime-magic-numbers)", "has no reason"),
+        ("// NOLINTNEXTLINE(fprime-magic-numbers):", "has no reason"),
+        ("// NOLINTNEXTLINE(fprime-magic-numbers): ok", "has no reason"),
+        ("// NOLINTNEXTLINE(fprime-magic-numbers) reason without the colon", "has no reason"),
+        ("// NOLINTNEXTLINE", "name each suppressed check exactly"),
+        ("// NOLINTNEXTLINE: reason but no check named", "name each suppressed check exactly"),
+        ("// NOLINTNEXTLINE(): reason but empty check list", None),
+        ("// NOLINTNEXTLINE(fprime-*): glob instead of a check name", "name each suppressed check exactly"),
+        ("// NOLINTNEXTLINE(*): glob instead of a check name", "name each suppressed check exactly"),
+        ("// NOLINTNEXTLINE(fprime-magic-numbers, fprime-loop-*): one exact, one glob", "name each suppressed"),
+    ],
+)
+def test_malformed_nextline_suppresses_nothing_and_is_reported(tmp_path, comment, needle):
+    module = _module(tmp_path, f"{comment}\nint a = 1234;\n")
+    standing, suppressed, issues = _apply(module, [("fprime-magic-numbers", 2)])
+    assert standing == [("fprime-magic-numbers", 2)]
+    assert suppressed == {}
+    if needle is None:  # an empty list covers no check: clang-tidy ignores it and so does the tool
+        assert issues == []
+    else:
+        assert [line for line, _ in issues] == [1] and needle in issues[0][1]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "int a = 1234; // NOLINT(fprime-magic-numbers): trailing form with a reason",
+        "int a = 1234; // NOLINT",
+        "// NOLINTBEGIN(fprime-magic-numbers): block form with a reason",
+        "// NOLINTEND(fprime-magic-numbers)",
+        "/* NOLINT(fprime-magic-numbers): block comment */ int a = 1234;",
+    ],
+)
+def test_other_nolint_forms_are_rejected(tmp_path, line):
+    module = _module(tmp_path, line + "\nint b = 1234;\n")
+    standing, suppressed, issues = _apply(module, [("fprime-magic-numbers", 1), ("fprime-magic-numbers", 2)])
+    assert len(standing) == 2 and suppressed == {}
+    assert len(issues) == 1 and "not an accepted suppression" in issues[0][1]
+
+
+def test_nolint_for_checks_the_tool_does_not_run_is_ignored(tmp_path):
+    module = _module(
+        tmp_path,
+        "int a = 1; // NOLINT(clang-analyzer-security.ArrayBound)\n"
+        "// NOLINTNEXTLINE(bugprone-foo)\n"
+        "int b = 1234;\n"
+        "// NOLINTNEXTLINE(-fprime-magic-numbers)\n"
+        "int c = 1234;\n",
+    )
+    standing, suppressed, issues = _apply(module, [("fprime-magic-numbers", 3), ("fprime-magic-numbers", 5)])
+    assert len(standing) == 2 and suppressed == {} and issues == []
+
+
+def test_suppression_must_be_on_the_line_directly_above(tmp_path):
+    module = _module(
+        tmp_path,
+        "// NOLINTNEXTLINE(fprime-magic-numbers): two lines above the finding\n\nint a = 1234;\n",
+    )
+    standing, suppressed, issues = _apply(module, [("fprime-magic-numbers", 3)])
+    assert standing == [("fprime-magic-numbers", 3)] and suppressed == {}
+    assert len(issues) == 1 and "Unused suppression" in issues[0][1]
+
+
+def test_unused_suppression_is_reported_unless_findings_are_incomplete(tmp_path):
+    module = _module(tmp_path, "// NOLINTNEXTLINE(fprime-loop-bounds): bounded by the table size\nint a = 1234;\n")
+    standing, suppressed, issues = _apply(module, [("fprime-magic-numbers", 2)])
+    assert standing == [("fprime-magic-numbers", 2)] and suppressed == {}
+    assert len(issues) == 1 and "Unused suppression: NOLINTNEXTLINE(fprime-loop-bounds)" in issues[0][1]
+    assert _apply(module, [("fprime-magic-numbers", 2)], report_unused=False)[2] == []
+
+
+def test_stock_check_needs_its_exact_name(tmp_path):
+    module = _module(
+        tmp_path,
+        "// NOLINTNEXTLINE(clang-analyzer-core.uninitialized.Assign): assigned by the callee through the pointer\nx;\n",
+    )
+    standing, suppressed, issues = _apply(module, [("clang-analyzer-core.uninitialized.Assign", 2)])
+    assert standing == [] and issues == [] and len(suppressed) == 1
+
+
+def test_overlay_hides_every_nolint_without_moving_text_or_touching_sources(tmp_path):
+    text = "int a = 1234; // NOLINT\n// NOLINTNEXTLINE(fprime-magic-numbers): some reason here\nint b = 1234;\n"
+    module = _module(tmp_path, text)
+    _module(tmp_path, "int c;\n", name="B.hpp")
+    work = tmp_path / "work"
+    work.mkdir()
+    overlay = ct.nolint_overlay(module, work)
+    doc = json.loads(overlay.read_text())
+    assert doc["use-external-names"] is False
+    (root,) = doc["roots"]
+    assert root["name"] == str(module.resolve())
+    (entry,) = root["contents"]  # B.hpp has no NOLINT and is not overlaid
+    assert entry["name"] == "A.cpp"
+    copy = Path(entry["external-contents"]).read_text()
+    assert "NOLINT" not in copy and len(copy) == len(text)
+    assert [len(x) for x in copy.splitlines()] == [len(x) for x in text.splitlines()]
+    assert (module / "A.cpp").read_text() == text
+    assert ct.nolint_overlay(_module(tmp_path / "work", "int d;\n"), work) is None
+
+
+def test_sarif_marks_suppressed_results_and_consumers_do_not_count_them(tmp_path):
+    from fprime_auto_checklist import codeql as cq
+    from fprime_auto_checklist import results as rs
+    from fprime_auto_checklist.checklist import Evidence
+    from fprime_auto_checklist.checks import check_static_analysis as i4
+
+    module = _module(
+        tmp_path,
+        "// NOLINTNEXTLINE(fprime-magic-numbers): value fixed by the standard\nint a = 1234;\nint b = 1; // NOLINT\n",
+    )
+    rule_list = ct.rules()
+    diags = [_diag("fprime-magic-numbers", str(module / "A.cpp"), 2)]
+    standing, suppressed, issues = ct.apply_suppressions(diags, module, ct.check_to_rule(rule_list))
+    sarif = ct.to_sarif(standing + issues, tmp_path, rule_list, suppressed=suppressed)
+    by_rule = {r["ruleId"]: r for r in sarif["runs"][0]["results"]}
+    assert by_rule["cpp/fprime/magic-numbers"]["suppressions"] == [
+        {"kind": "inSource", "justification": "value fixed by the standard"}
+    ]
+    assert "suppressions" not in by_rule[ct.SUPPRESSION_RULE]
+    assert ct.SUPPRESSION_RULE in {r["id"] for r in sarif["runs"][0]["tool"]["driver"]["rules"]}
+
+    evidence = cq.scope_findings(sarif, "Mod", ["cpp/fprime/magic-numbers"], tool="clang-tidy")
+    assert evidence.findings["cpp/fprime/magic-numbers"] == []
+    assert [f.reason for f in evidence.suppressed["cpp/fprime/magic-numbers"]] == ["value fixed by the standard"]
+    status, notes = rs._codeql_outcome(Evidence("codeql", "cpp/fprime/magic-numbers"), evidence)
+    assert status == rs.YES
+    assert notes == [
+        "`cpp/fprime/magic-numbers` 1 suppressed in source: Mod/A.cpp:2 (value fixed by the standard)",
+        "`cpp/fprime/magic-numbers` 0 findings",
+    ]
+
+    # I4 (row 3.37): the suppressed finding is not a failure, the malformed NOLINT is
+    path = tmp_path / "x.sarif"
+    path.write_text(json.dumps(sarif))
+    out = tmp_path / "i4.json"
+    code = i4.main(["--module", "Mod", "--sarif", str(path), "--module-path", "Mod", "--json-output", str(out)])
+    record = json.loads(out.read_text())
+    assert code != 0 and len(record["failures"]) == 1 and "suppression-format" in record["failures"][0]
+    assert "1 suppressed in source" in record["detail"]
+
+
+def test_suppression_note_survives_trimming(tmp_path):
+    from fprime_auto_checklist import results as rs
+
+    notes = rs._trim(
+        rs.suppression_note("r", [rs.Finding("r", "A.cpp", 1, "m", "why")]) + [f"finding {i}" for i in range(20)]
+    )
+    assert notes[0] == "`r` 1 suppressed in source: A.cpp:1 (why)"
+
+
+def test_end_to_end_with_the_real_plugin(tmp_path):
+    """clang-tidy must report a finding under a NOLINT (the overlay works) and the tool must then suppress it."""
+    try:
+        plugin = ct.find_plugin(None)
+        ct.find_clang_tidy(None, plugin)
+    except ct.ClangTidyError:
+        pytest.skip("fprime clang-tidy plugin not built")
+    module = _module(
+        tmp_path,
+        "long f(long x) {\n"
+        "    // NOLINTNEXTLINE(fprime-magic-numbers): value fixed by the standard\n"
+        "    long a = x + 1234;\n"
+        "    long b = x + 2345; // NOLINT(fprime-magic-numbers)\n"
+        "    return a + b;\n"
+        "}\n",
+    )
+    source = module / "A.cpp"
+    compdb = tmp_path / "compile_commands.json"
+    compdb.write_text(json.dumps([{"directory": str(tmp_path), "command": f"clang++ -c {source}", "file": str(source)}]))
+    work = tmp_path / "work"
+    work.mkdir()
+    sarif = json.loads(ct.analyze(tmp_path, module, work, compile_commands=compdb).read_text())
+    magic = {
+        r["locations"][0]["physicalLocation"]["region"]["startLine"]: r.get("suppressions")
+        for r in sarif["runs"][0]["results"]
+        if r["ruleId"] == "cpp/fprime/magic-numbers"
+    }
+    assert magic == {3: [{"kind": "inSource", "justification": "value fixed by the standard"}], 4: None}
+    fmt = [r for r in sarif["runs"][0]["results"] if r["ruleId"] == ct.SUPPRESSION_RULE]
+    assert len(fmt) == 1 and fmt[0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 4
+    assert "NOLINT" in source.read_text()  # the source itself is untouched

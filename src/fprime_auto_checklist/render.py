@@ -178,6 +178,7 @@ def render_json(
             "rules_run": codeql.rules_run,
             "autocode_findings": codeql.autocode_findings,
             "findings": {rule: [vars(f) for f in fs] for rule, fs in codeql.findings.items()},
+            "suppressed": {rule: [vars(f) for f in fs] for rule, fs in codeql.suppressed.items()},
         },
     }
     return json.dumps(payload, indent=2, sort_keys=False) + "\n"

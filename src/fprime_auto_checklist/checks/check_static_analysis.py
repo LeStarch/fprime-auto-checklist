@@ -56,6 +56,7 @@ def iter_findings(sarif_doc: dict):
                 artifact = ((phys.get("artifactLocation") or {}).get("uri")) or ""
                 line = ((phys.get("region") or {}).get("startLine")) or 0
                 yield {
+                    "suppressed": bool(result.get("suppressions")),
                     "rule": result.get("ruleId", "<unknown>"),
                     "severity": severity,
                     "file": artifact,
@@ -91,6 +92,7 @@ def main(argv=None) -> int:
     threshold = _ORDER[args.severity_threshold]
 
     total = 0
+    suppressed = 0
     failures = []
     for sarif_path in args.sarif:
         try:
@@ -100,6 +102,9 @@ def main(argv=None) -> int:
             continue
         for finding in iter_findings(doc):
             if not finding["file"].lstrip("/").startswith(prefix):
+                continue
+            if finding["suppressed"]:
+                suppressed += 1
                 continue
             total += 1
             if _ORDER[finding["severity"]] <= threshold:
@@ -114,7 +119,8 @@ def main(argv=None) -> int:
         category="implementation",
         module=args.module,
         failures=failures,
-        detail=f"{total} finding(s) in module; threshold {args.severity_threshold}",
+        detail=f"{total} finding(s) in module; threshold {args.severity_threshold}"
+        + (f"; {suppressed} suppressed in source" if suppressed else ""),
         json_output=args.json_output,
     )
 
