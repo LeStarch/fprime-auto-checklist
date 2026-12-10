@@ -33,12 +33,13 @@ _EVENT_RE = re.compile(r"\bevent\s+(?!port\b)(\w+)")
 _PARAM_RE = re.compile(r"\bparam\s+(\w+)\s*:")
 _PRODUCT_RECORD_RE = re.compile(r"\bproduct\s+record\s+(\w+)")
 _PRODUCT_CONTAINER_RE = re.compile(r"\bproduct\s+container\s+(\w+)")
-_INPUT_PORT_RE = re.compile(r"\b(async|sync|guarded)\s+input\s+port\s+(\w+)\s*:")
-_OUTPUT_PORT_RE = re.compile(r"\boutput\s+port\s+(\w+)\s*:")
+_INPUT_PORT_RE = re.compile(r"\b(async|sync|guarded)\s+input\s+port\s+\$?(\w+)\s*:")
+_OUTPUT_PORT_RE = re.compile(r"\boutput\s+port\s+\$?(\w+)\s*:")
 _STATE_MACHINE_RE = re.compile(r"\bstate\s+machine\s+(\w+)")
 _SM_ACTION_RE = re.compile(r"\baction\s+(\w+)")
-_IMPORT_RE = re.compile(r"^[ \t]*import\s+([\w.]+)", re.MULTILINE)
-_SCOPE_RE = re.compile(r"\b(module|interface)\s+(\w+)\s*\{|[{}]")
+_SCOPE_RE = re.compile(
+    r"\b(module|interface|component|topology)\s+(\w+)\s*\{|[{}]|^[ \t]*import\s+([\w.]+)", re.MULTILINE
+)
 # "product container NAME id X default priority N" -- id clause optional
 _CONTAINER_STMT_RE = re.compile(
     r"\bproduct\s+container\s+(\w+)((?:\s+id\s+\S+)?(?:\s+default\s+priority\s+\S+)?)"
@@ -81,6 +82,8 @@ class FppModel:
     # Bodies of the interfaces the module's components import (`import Drv.Spi`),
     # keyed by qualified name. Their ports are the component's ports too.
     interfaces: Dict[str, str] = field(default_factory=dict)
+    # `import X` statements whose interface definition was not found.
+    unresolved_imports: List[str] = field(default_factory=list)
 
     @property
     def port_texts(self) -> List[str]:
@@ -162,25 +165,52 @@ def parse_fpp_text(text: str, model: FppModel) -> None:
     model.state_machines.extend(_parse_state_machines(text))
 
 
-def _is_test_or_build(parts) -> bool:
-    return any(
-        part.lower() in ("test", "tests", "ut") or part.startswith("build-") for part in parts
-    )
-
-
 def _repo_root(module_dir: Path) -> "Path | None":
-    for parent in [module_dir, *module_dir.resolve().parents]:
+    """Outermost directory holding a ``.git``: a project with library submodules is one model."""
+    root = None
+    for parent in [module_dir.resolve(), *module_dir.resolve().parents]:
         if (parent / ".git").exists():
-            return parent
-    return None
+            root = parent
+    return root
+
+
+def _scan_scopes(text: str, base: Tuple[str, ...] = ()):
+    """Interfaces defined in ``text`` and the imports made outside them.
+
+    Returns ``(interfaces, imports)``: interfaces are ``(qualified name, body)``,
+    imports are ``(name, enclosing module path)``.
+    """
+    interfaces: List[Tuple[str, str]] = []
+    imports: List[Tuple[str, Tuple[str, ...]]] = []
+    scopes: List[Tuple[str, str, int]] = []  # (kind, name, body start)
+    # A fragment (.fppi) is included into a component, so its imports are the component's.
+    fragment = not re.search(r"\b(component|topology)\s+\w+\s*\{", text)
+    for match in _SCOPE_RE.finditer(text):
+        token = match.group(0)
+        if token == "{":
+            scopes.append(("", "", match.end()))
+        elif token == "}":
+            if not scopes:
+                continue
+            kind, name, start = scopes.pop()
+            if kind == "interface":
+                qualifier = [n for k, n, _ in scopes if k == "module"]
+                interfaces.append((".".join(list(base) + qualifier + [name]), text[start:match.start()]))
+        elif match.group(3):
+            kinds = [k for k, _, _ in scopes]
+            if "interface" not in kinds and "topology" not in kinds and (fragment or "component" in kinds):
+                imports.append((match.group(3), base + tuple(n for k, n, _ in scopes if k == "module")))
+        else:
+            scopes.append((match.group(1), match.group(2), match.end()))
+    return interfaces, imports
 
 
 @lru_cache(maxsize=None)
 def _interface_index(root: Path) -> Tuple[Tuple[str, str], ...]:
     """(qualified name, body) of every `interface` defined under ``root``."""
-    found = []
+    found: Dict[str, str] = {}
     for path in sorted(root.rglob("*.fpp")):
-        if _is_test_or_build(path.relative_to(root).parts):
+        if any(part.startswith("build-") for part in path.relative_to(root).parts):
             continue
         try:
             text = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
@@ -188,40 +218,57 @@ def _interface_index(root: Path) -> Tuple[Tuple[str, str], ...]:
             continue
         if "interface" not in text:
             continue
-        scopes: List[Tuple[str, str, int]] = []  # (kind, name, body start)
-        for match in _SCOPE_RE.finditer(text):
-            token = match.group(0)
-            if token == "{":
-                scopes.append(("", "", match.end()))
-            elif token == "}":
-                if not scopes:
-                    continue
-                kind, name, start = scopes.pop()
-                if kind == "interface":
-                    qualifier = [n for k, n, _ in scopes if k == "module"]
-                    found.append((".".join(qualifier + [name]), text[start:match.start()]))
-            else:
-                scopes.append((match.group(1), match.group(2), match.end()))
-    return tuple(found)
+        for qualified, body in _scan_scopes(text)[0]:
+            found.setdefault(qualified, body)
+    return tuple(found.items())
 
 
-def _resolve_interfaces(texts: List[str], module_dir: Path) -> Dict[str, str]:
+def _lookup(name: str, scope: Tuple[str, ...], index: Dict[str, str], scoped: bool) -> "str | None":
+    """Qualified name ``name`` refers to from module path ``scope``, as FPP resolves it."""
+    for depth in range(len(scope), -1, -1):
+        candidate = ".".join(scope[:depth] + (name,))
+        if candidate in index:
+            return candidate
+    if scoped:
+        return None
+    # An included .fppi carries no module scope: accept only an unambiguous match.
+    matches = [q for q in index if q.endswith("." + name)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _resolve_interfaces(texts: List[str], module_dir: Path) -> Tuple[Dict[str, str], List[str]]:
+    """Bodies of the interfaces imported (transitively) by ``texts``, and the imports not found."""
     root = _repo_root(module_dir)
-    if root is None:
-        return {}
-    index = _interface_index(root)
+    index = dict(_interface_index(root)) if root is not None else {}
     resolved: Dict[str, str] = {}
-    pending = list(texts)
+    unresolved: List[str] = []
+    pending = []
+    for text in texts:
+        local, imports = _scan_scopes(text)
+        for qualified, body in local:
+            index.setdefault(qualified, body)
+        scoped = bool(re.search(r"\bmodule\s+\w+\s*\{", text))
+        pending.extend((name, scope, scoped) for name, scope in imports)
     while pending:
-        for name in _IMPORT_RE.findall(pending.pop()):
-            # FPP resolves the name relative to the enclosing modules, so match on the suffix.
-            matches = [(q, body) for q, body in index if q == name or q.endswith("." + name)]
-            exact = [m for m in matches if m[0] == name]
-            for qualified, body in (exact or matches)[:1]:
-                if qualified not in resolved:
-                    resolved[qualified] = body
-                    pending.append(body)
-    return resolved
+        name, scope, scoped = pending.pop()
+        qualified = _lookup(name, scope, index, scoped)
+        if qualified is None:
+            if name not in unresolved:
+                unresolved.append(name)
+        elif qualified not in resolved:
+            resolved[qualified] = index[qualified]
+            inner_scope = tuple(qualified.split(".")[:-1])
+            # Imports inside an interface body resolve from the interface's own modules.
+            for inner in re.findall(r"^[ \t]*import\s+([\w.]+)", index[qualified], re.MULTILINE):
+                pending.append((inner, inner_scope, True))
+    return resolved, unresolved
+
+
+def _dedupe_ports(ports: List[Port]) -> List[Port]:
+    seen: Dict[str, Port] = {}
+    for port in ports:
+        seen.setdefault(port.name, port)
+    return list(seen.values())
 
 
 def load_module_model(module_dir: Path) -> FppModel:
@@ -246,12 +293,14 @@ def load_module_model(module_dir: Path) -> FppModel:
         model.fpp_files.append(path)
         parse_fpp_text(text, model)
         texts.append(strip_comments(text))
-    model.interfaces = _resolve_interfaces(texts, module_dir)
+    model.interfaces, model.unresolved_imports = _resolve_interfaces(texts, module_dir)
     for body in model.interfaces.values():
         for kind, name in _INPUT_PORT_RE.findall(body):
             model.input_ports.append(Port(name=name, kind=kind, direction="input"))
         for name in _OUTPUT_PORT_RE.findall(body):
             model.output_ports.append(Port(name=name, kind="output", direction="output"))
+    model.input_ports = _dedupe_ports(model.input_ports)
+    model.output_ports = _dedupe_ports(model.output_ports)
     model.commands = _dedupe(model.commands)
     model.telemetry = _dedupe(model.telemetry)
     model.events = _dedupe(model.events)

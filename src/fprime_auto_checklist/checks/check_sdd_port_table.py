@@ -16,30 +16,29 @@ from ._sdd import load_sdd, split_names, typed_ports
 
 
 _LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_IDENT_RE = re.compile(r"^[A-Za-z_]\w*$")
+_PORT_NAME_RE = re.compile(r"\bport\s+\$?(\w+)")
+_TAG_RE = re.compile(r"<[^>]*>")
+_LEADING_NAME_RE = re.compile(r"^`?([A-Za-z_]\w*)`?\s*(?:\[[^\]]*\]`?|`.*)$")
+_KIND_WORDS = {
+    "input", "output", "sync", "async", "guarded", "queued", "command", "event",
+    "telemetry", "time", "param", "product", "internal",
+}
+_QUEUE_KINDS = {"async", "sync", "guarded", "queued"}
+
+
+def _header_words(header: str) -> set:
+    return set(re.findall(r"[a-z]+", header.lower()))
 
 
 def _name_column(headers):
     """The port-name column: "Name" or "Port", never a "Port Data Type" column."""
-    lowered = [h.lower() for h in headers]
+    words = [_header_words(h) for h in headers]
     for keyword in ("name", "port"):
-        for i, header in enumerate(lowered):
+        for i, header in enumerate(words):
             if keyword in header and "type" not in header:
                 return i
     return None
-
-
-def _type_column(headers, name_col):
-    """The port-type column: "Port Type"/"Data Type" before a bare "Type"."""
-    lowered = [h.lower() for h in headers]
-    candidates = [i for i, h in enumerate(lowered) if "type" in h and i != name_col]
-    qualified = [i for i in candidates if lowered[i].strip() != "type"]
-    return (qualified or candidates or [None])[0]
-
-
-_IDENT_RE = re.compile(r"^[A-Za-z_]\w*$")
-_PORT_NAME_RE = re.compile(r"\bport\s+(\w+)")
-_TAG_RE = re.compile(r"<[^>]*>")
-_LEADING_NAME_RE = re.compile(r"^`?([A-Za-z_]\w*)`?\s*(?:\[[^\]]*\]`?|`.*)$")
 
 
 def _clean_name(cell: str) -> str:
@@ -52,13 +51,62 @@ def _clean_name(cell: str) -> str:
 
 
 def _words(text: str) -> set:
-    return set(re.findall(r"[a-z]+", text))
-
-
-def _kind_text(cell: str) -> str:
     # "Asynchronous" contains "sync": spell the kinds the way FPP does before matching.
-    lowered = cell.lower().replace("asynchronous", "async").replace("synchronous", "sync")
-    return lowered
+    lowered = text.lower().replace("asynchronous", "async").replace("synchronous", "sync")
+    return set(re.findall(r"[a-z]+", lowered))
+
+
+def _type_text(cell: str) -> str:
+    """Type named by a cell: link text, without the return type or the array size."""
+    text = _LINK_RE.sub(r"\1", cell).strip("` ")
+    text = re.split(r"\s*(?:→|->)\s*", text)[0].strip("` ")
+    return re.sub(r"^\[[^\]]*\]\s*", "", text).strip("` ").replace("::", ".")
+
+
+def _same_type(documented: str, declared: str) -> bool:
+    if "." in documented and "." in declared:
+        # Either side may be qualified relative to an enclosing module.
+        return (
+            documented == declared
+            or documented.endswith("." + declared)
+            or declared.endswith("." + documented)
+        )
+    return documented.split(".")[-1] == declared.split(".")[-1]
+
+
+def _columns(table, name_col, type_names):
+    """(type column, kind columns) of a port table, chosen by what the cells hold."""
+    others = [i for i in range(len(table.headers)) if i != name_col]
+
+    def cells(col):
+        return [row[col] for row in table.rows if col < len(row) and row[col].strip()]
+
+    def type_hits(col):
+        return sum(1 for c in cells(col) if _type_text(c).split(".")[-1] in type_names)
+
+    def kind_hits(col):
+        return sum(1 for c in cells(col) if _words(c) & _KIND_WORDS)
+
+    type_col = max(others, key=type_hits, default=None)
+    if type_col is None or type_hits(type_col) == 0:
+        headed = [i for i in others if "type" in _header_words(table.headers[i])]
+        qualified = [i for i in headed if _header_words(table.headers[i]) != {"type"}]
+        type_col = (qualified or headed or [None])[0]
+    kind_cols = [
+        i for i in others
+        if i != type_col
+        and (
+            _header_words(table.headers[i]) & {"kind", "direction"}
+            or (cells(i) and 2 * kind_hits(i) >= len(cells(i)) and "type" in _header_words(table.headers[i]))
+        )
+    ]
+    return type_col, kind_cols
+
+
+def _per_name(cell: str, count: int):
+    """A shared row (``pingIn / pingOut | async input / output``) gives each name its part."""
+    parts = [p.strip() for p in re.split(r"\s*/\s*", cell)]
+    return parts if count > 1 and len(parts) == count else [cell] * count
 
 
 def main(argv=None) -> int:
@@ -66,66 +114,70 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     failures = []
     skipped_reason = None
+    model = load_module_model(args.module)
     ports = typed_ports(args.module)
     sdd = load_sdd(args.module)
-    if not ports:
+    for name in model.unresolved_imports:
+        failures.append(f"`import {name}`: no interface definition found, so its ports are unchecked")
+    if failures:
+        pass
+    elif not ports:
         skipped_reason = "no typed ports in FPP model"
     elif sdd is None:
         failures.append("no docs/sdd.md found")
     else:
-        tables = [t for t in sdd.tables_with("port", "name") if t.column("kind", "direction", "type") is not None]
-        if not tables:
+        fpp_text = "".join(model.port_texts)
+        model_names = set(_PORT_NAME_RE.findall(fpp_text))
+        type_names = {p.type.split(".")[-1] for p in ports}
+        documented = {}
+        for table in sdd.tables:
+            name_col = _name_column(table.headers)
+            if name_col is None:
+                continue
+            # A "Name | Type" table of channels or parameters is not a port table.
+            if not model_names & {
+                n for row in table.rows if name_col < len(row)
+                for n in split_names(_clean_name(row[name_col]))
+            }:
+                continue
+            type_col, kind_cols = _columns(table, name_col, type_names)
+            if type_col is None and not kind_cols:
+                continue
+            for row in table.rows:
+                if name_col >= len(row):
+                    continue
+                names = split_names(_clean_name(row[name_col]))
+                kinds = [
+                    " ".join(parts)
+                    for parts in zip(*(_per_name(row[i], len(names)) for i in kind_cols if i < len(row)))
+                ] or [""] * len(names)
+                types = _per_name(row[type_col] if type_col is not None and type_col < len(row) else "", len(names))
+                for name, kind, ptype in zip(names, kinds, types):
+                    documented.setdefault(name, []).append((kind, _type_text(ptype)))
+        if not documented:
             failures.append("no port table in SDD (table with Port and Kind/Type columns)")
-        else:
-            documented = {}
-            fpp_text = "".join(load_module_model(args.module).port_texts)
-            model_names = set(_PORT_NAME_RE.findall(fpp_text))
-            for table in tables:
-                name_col = _name_column(table.headers)
-                # A "Name | Type" table of channels or parameters is not a port table.
-                if not model_names & {
-                    n for row in table.rows if name_col is not None and name_col < len(row)
-                    for n in split_names(_clean_name(row[name_col]))
-                }:
-                    continue
-                kind_cols = [i for i, h in enumerate(table.headers) if "kind" in h.lower() or "direction" in h.lower()]
-                type_col = _type_column(table.headers, name_col)
-                if type_col is not None:
-                    # A bare "Type" column beside a "Port Type" column holds the kind.
-                    kind_cols += [
-                        i for i, h in enumerate(table.headers)
-                        if "type" in h.lower() and i not in (type_col, name_col)
-                    ]
-                for row in table.rows:
-                    if name_col is None or name_col >= len(row):
-                        continue
-                    for name in split_names(_clean_name(row[name_col])):
-                        documented[name] = (
-                            _kind_text(" ".join(row[i] for i in kind_cols if i < len(row))),
-                            _LINK_RE.sub(r"\1", row[type_col]).strip("` ") if type_col is not None and type_col < len(row) else "",
-                        )
-            fpp_names = {p.name: p for p in ports}
-            for name, port in sorted(fpp_names.items()):
-                if name not in documented:
-                    failures.append(f"port '{name}' ({port.kind} {port.direction} {port.type}) is missing from the SDD port table")
-                    continue
-                kind, ptype = documented[name]
-                if kind and port.direction not in kind:
+        fpp_names = {p.name: p for p in ports}
+        for name, port in sorted(fpp_names.items()):
+            if not documented:
+                break
+            if name not in documented:
+                failures.append(f"port '{name}' ({port.kind} {port.direction} {port.type}) is missing from the SDD port table")
+                continue
+            for kind, ptype in documented[name]:
+                words = _words(kind)
+                opposite = "output" if port.direction == "input" else "input"
+                if words & {"input", "output"} and (port.direction not in words or opposite in words):
                     failures.append(f"port '{name}' is documented as '{kind}' but FPP declares {port.kind} {port.direction}")
-                elif kind and port.direction == "input" and port.kind not in _words(kind) and _words(kind) & {"async", "sync", "guarded"}:
+                elif port.direction == "input" and words & _QUEUE_KINDS and port.kind not in words:
                     failures.append(f"port '{name}' is documented as '{kind}' but FPP declares {port.kind} input")
-                # "Fram.Request → Fram.Status" documents the port type and its return type.
-                documented_type = re.split(r"\s*(?:→|->)\s*", ptype)[0].strip()
-                # "[NumPorts] Svc.Ping" documents the array size with the type.
-                documented_type = re.sub(r"^\[[^\]]*\]\s*", "", documented_type).strip("` ")
-                if documented_type and re.split(r"::|\.", documented_type)[-1] != port.type.split(".")[-1]:
+                if ptype and not _same_type(ptype, port.type):
                     failures.append(f"port '{name}' is documented with type '{ptype}' but FPP declares {port.type}")
-            # Special ports (product get/send, time, telemetry, internal ports, ...)
-            # are not typed ports but do legitimately appear in SDD port tables.
-            for name in sorted(set(documented) - set(fpp_names)):
-                if re.search(rf"\b{re.escape(name)}\b", fpp_text):
-                    continue
-                failures.append(f"SDD port table lists '{name}', which is not a port in the FPP model")
+        # Special ports (product get/send, time, telemetry, internal ports, ...)
+        # are not typed ports but do legitimately appear in SDD port tables.
+        for name in sorted(set(documented) - set(fpp_names)):
+            if name in model_names or re.search(rf"\b{re.escape(name)}\b", fpp_text):
+                continue
+            failures.append(f"SDD port table lists '{name}', which is not a port in the FPP model")
     return finish(
         check_id="D7",
         name="SDD port table matches FPP",

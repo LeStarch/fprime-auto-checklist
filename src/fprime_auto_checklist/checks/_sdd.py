@@ -14,7 +14,7 @@ from ._fpp import load_module_model, strip_comments
 _DIVIDER_RE = re.compile(r"^\s*\|?\s*:?-{3,}")
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*)$")
 _TYPED_PORT_RE = re.compile(
-    r"\b(?:(async|sync|guarded)\s+input|(output))\s+port\s+(\w+)\s*:\s*(?:\[[^\]]*\]\s*)?([\w.]+)"
+    r"\b(?:(async|sync|guarded)\s+input|(output))\s+port\s+\$?(\w+)\s*:\s*(?:\[[^\]]*\]\s*)?([\w.]+)"
 )
 _COMPONENT_KIND_RE = re.compile(r"\b(active|passive|queued)\s+component\s+(\w+)")
 
