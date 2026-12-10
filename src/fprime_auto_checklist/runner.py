@@ -224,7 +224,7 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
 
     cache = _build_cache(opts.project)
     for check_id, mod in STATIC_CHECKS:
-        extra = ["--build-cache", str(cache)] if check_id == "I1" and cache is not None else []
+        extra = ["--build-cache", str(cache)] if check_id in ("I1", "U3") and cache is not None else []
         _invoke(mod, list(base) + extra, records_file, log)
 
     includes = fpp_dependencies(opts.project, opts.module, log)

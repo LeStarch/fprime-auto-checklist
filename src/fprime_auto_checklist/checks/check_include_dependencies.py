@@ -119,7 +119,9 @@ def load_build_context(build_cache: Optional[Path], module_dir: Path) -> BuildCo
         module_rel = module_resolved.relative_to(ctx.project)
     except ValueError:
         return ctx
-    fpp_cache = ctx.cache / module_rel / "fpp-cache"
+    # A build of the F Prime repository itself keeps framework modules under F-Prime/.
+    fpp_caches = [ctx.cache / module_rel / "fpp-cache", ctx.cache / "F-Prime" / module_rel / "fpp-cache"]
+    fpp_cache = next((c for c in fpp_caches if c.is_dir()), fpp_caches[0])
     for name in ("direct.txt", "framework.txt"):
         try:
             lines = (fpp_cache / name).read_text(encoding="utf-8").split()
@@ -244,8 +246,8 @@ def main(argv=None) -> int:
             continue  # found on the include path but owned by no module (platform/config header)
         if dep is None:
             dep = dependency_of(include)
-        if dep is None:
-            continue
+        if dep is None or dep in _UMBRELLA_ONLY_DIRS:
+            continue  # nothing to declare, or a root convenience header of an umbrella-only directory
         if not is_reportable_dependency(dep, args.module):
             continue
         if dep.replace("/", "_") in _IMPLICIT_TARGETS | ctx.auto_targets:

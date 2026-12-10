@@ -5,16 +5,24 @@ Parses the unit-test sources for ``#include`` dependencies on other F´
 modules and verifies each is declared in the component's CMakeLists.txt
 (typically via UT_DEPENDS / DEPENDS or the register_fprime_ut call).
 Exits non-zero listing any missing dependency.
+
+The unit test links the module under test, so with ``--build-cache`` the
+dependencies FPP adds to that module by itself (fpp-cache/direct.txt,
+framework.txt) and the implicit ``Fw_Types`` count as declared, as in I1.
 """
 
 import sys
+from pathlib import Path
 
 from ._report import finish, make_parser
 from ._sources import includes_of, test_sources
 from .check_include_dependencies import (
+    _IMPLICIT_TARGETS,
+    _UMBRELLA_ONLY_DIRS,
     declared_in_cmake,
     dependency_of,
     is_reportable_dependency,
+    load_build_context,
 )
 
 
@@ -25,7 +33,14 @@ def main(argv=None) -> int:
         default="CMakeLists.txt",
         help="CMake file relative to the module (default: CMakeLists.txt)",
     )
+    parser.add_argument(
+        "--build-cache",
+        type=Path,
+        default=None,
+        help="F Prime build cache: treats FPP-derived dependencies of the module under test as declared",
+    )
     args = parser.parse_args(argv)
+    provided = _IMPLICIT_TARGETS | load_build_context(args.build_cache, args.module).auto_targets
 
     cmake_path = args.module / args.cmake
     sources = test_sources(args.module)
@@ -46,7 +61,7 @@ def main(argv=None) -> int:
     deps_needed = {}
     for include in includes_of(sources):
         dep = dependency_of(include)
-        if dep is None:
+        if dep is None or dep in _UMBRELLA_ONLY_DIRS or dep.replace("/", "_") in provided:
             continue
         if dep.startswith(("test", "ut")) or not is_reportable_dependency(
             dep, args.module

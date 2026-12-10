@@ -90,3 +90,50 @@ def test_build_cache_copy_of_own_fpp_is_not_a_dependency(tmp_path):
     assert runner._is_cache_copy(cache / "DevCfg.fpp", [own])
     assert not runner._is_cache_copy(cache / "Other.fpp", [own])
     assert not runner._is_cache_copy(tmp_path / "Svc" / "DevCfg.fpp", [own])
+
+
+def _dep_project(tmp_path: Path) -> Path:
+    """An F Prime repository built in place: framework modules sit under F-Prime/ in the cache."""
+    from fprime_auto_checklist.checks import check_include_dependencies  # noqa: F401
+
+    for mod in ("Fw", "Fw/Types", "Fw/Time", "Fw/Com", "Os", "Svc/Dev"):
+        (tmp_path / mod).mkdir(parents=True, exist_ok=True)
+        (tmp_path / mod / "CMakeLists.txt").write_text("")
+    (tmp_path / "Fw" / "FPrimeBasicTypes.hpp").write_text("")
+    (tmp_path / "Fw" / "Time" / "Time.hpp").write_text("")
+    (tmp_path / "Fw" / "Time" / "Time.fpp").write_text("")
+    (tmp_path / "Fw" / "Com" / "ComBuffer.hpp").write_text("")
+    (tmp_path / "Os" / "File.hpp").write_text("")
+    (tmp_path / "Fw" / "Types" / "Assert.hpp").write_text("")
+    module = tmp_path / "Svc" / "Dev"
+    (module / "test" / "ut").mkdir(parents=True)
+    includes = (
+        '#include "Fw/FPrimeBasicTypes.hpp"\n#include "Fw/Time/Time.hpp"\n#include "Fw/Types/Assert.hpp"\n'
+        '#include "Os/File.hpp"\n#include "Fw/Com/ComBuffer.hpp"\n'
+    )
+    (module / "Dev.cpp").write_text(includes)
+    (module / "test" / "ut" / "DevTester.cpp").write_text(includes)
+    cache = tmp_path / "build-fprime-automatic-native"
+    fpp_cache = cache / "F-Prime" / "Svc" / "Dev" / "fpp-cache"
+    fpp_cache.mkdir(parents=True)
+    (fpp_cache / "direct.txt").write_text(f"{tmp_path / 'Fw' / 'Time' / 'Time.fpp'}\n")
+    (fpp_cache / "framework.txt").write_text("Fw_CompQueued\nOs\n")
+    import json
+
+    (cache / "compile_commands.json").write_text(
+        json.dumps([{"file": str(module / "Dev.cpp"), "command": f"c++ -I{tmp_path} -c Dev.cpp"}])
+    )
+    return module
+
+
+def test_in_place_build_cache_excludes_fpp_and_umbrella_dependencies(tmp_path, capsys):
+    from fprime_auto_checklist.checks import check_include_dependencies, check_ut_include_dependencies
+
+    module = _dep_project(tmp_path)
+    cache = str(tmp_path / "build-fprime-automatic-native")
+    for check in (check_include_dependencies, check_ut_include_dependencies):
+        assert check.main(["--module", str(module), "--build-cache", cache]) != 0
+        out = capsys.readouterr().out
+        assert "'Fw/Com'" in out
+        for provided in ("'Fw'", "'Fw/Time'", "'Fw/Types'", "'Os'"):
+            assert provided not in out, (check.__name__, provided)
