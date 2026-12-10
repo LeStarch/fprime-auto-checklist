@@ -87,4 +87,6 @@ struct Comp {
   void BR_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { if (m_busy) { queueP(Pair(opCode, cmdSeq)); } else { cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } } // ok
   void BS_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_rec.m_o = opCode; this->m_rec.m_s = cmdSeq; } // ok: fields of a member record
   void BT_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Pair p(opCode, cmdSeq); p.touch(); } // flagged: method on the record, not sent
+#define MY_ASSERT(cond) FW_ASSERT(cond)
+  void BU_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { if (m_busy) { MY_ASSERT(0); return; } cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } // ok: expands to FW_ASSERT
 };

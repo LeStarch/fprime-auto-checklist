@@ -609,13 +609,13 @@ private:
     const auto *C = dyn_cast<ConditionalOperator>(S);
     if (!C || !C->getBeginLoc().isMacroID() || !isa<CallExpr>(C->getFalseExpr()->IgnoreParenCasts()))
       return false;
-    // Only FW_ASSERT: another macro of the same shape need not stop execution.
+    // Only FW_ASSERT, or a macro that expands to it: another macro of the same shape need not stop execution.
     const SourceManager &SM = Ctx.getSourceManager();
-    StringRef Macro;
+    bool IsFwAssert = false;
     for (SourceLocation Loc = C->getBeginLoc(); Loc.isMacroID(); Loc = SM.getImmediateMacroCallerLoc(Loc))
       if (!SM.isMacroArgExpansion(Loc))
-        Macro = Lexer::getImmediateMacroName(Loc, SM, Ctx.getLangOpts());
-    if (Macro != "FW_ASSERT")
+        IsFwAssert |= Lexer::getImmediateMacroName(Loc, SM, Ctx.getLangOpts()) == "FW_ASSERT";
+    if (!IsFwAssert)
       return false;
     const Expr *Cond = C->getCond()->IgnoreParenImpCasts();
     if (const auto *B = dyn_cast<CXXBoolLiteralExpr>(Cond))

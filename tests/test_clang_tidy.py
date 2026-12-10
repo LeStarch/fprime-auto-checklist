@@ -1,6 +1,7 @@
 """clang-tidy backend: rule mapping, diagnostic parsing and SARIF conversion (no clang-tidy needed)."""
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -397,7 +398,7 @@ def test_end_to_end_with_the_real_plugin(tmp_path):
 # --- regressions: a NOLINT must never make a finding vanish -------------------------------
 
 
-def _analyze(root, files, module="Mod"):
+def _analyze(root, files, module="Mod", compiler="clang++"):
     """Write ``files`` under ``root`` and analyze root/Mod; returns {rule id: [lines]} and suppressed lines."""
     try:
         plugin = ct.find_plugin(None)
@@ -411,7 +412,7 @@ def _analyze(root, files, module="Mod"):
     source = root / module / "A.cpp"
     compdb = real / "compile_commands.json"
     compdb.write_text(
-        json.dumps([{"directory": str(root), "command": f"clang++ -I{root} -c {source}", "file": str(source)}])
+        json.dumps([{"directory": str(root), "command": f"{compiler} -I{root} -c {source}", "file": str(source)}])
     )
     work = real / "work"
     work.mkdir(exist_ok=True)
@@ -551,3 +552,23 @@ def test_failed_include_scan_is_a_sarif_notification(tmp_path, monkeypatch):
     sarif = json.loads(ct.analyze(tmp_path, module, work, compile_commands=compdb).read_text())
     notes = sarif["runs"][0]["invocations"][0]["toolExecutionNotifications"]
     assert len(notes) == 1 and "A.cpp" in notes[0]["message"]["text"]
+
+
+def test_header_chosen_by_ifdef_clang_is_scanned(tmp_path):
+    # The compile command names g++, which reads Mgcc.hpp; clang-tidy reads Mclang.hpp
+    if shutil.which("g++") is None:
+        pytest.skip("no g++")
+    source = '#ifdef __clang__\n#include "Ext/Mclang.hpp"\n#else\n#include "Ext/Mgcc.hpp"\n#endif\nlong f(long x, long y) {\n    long a = ADD(x, y);\n    return a;\n}\n'
+    plain = "#define ADD(a, b) ((a) + (b))\n"
+
+    def run(root, clang_header):
+        return _analyze(root, {"Mod/A.cpp": source, "Ext/Mclang.hpp": clang_header, "Ext/Mgcc.hpp": plain}, compiler="g++")
+
+    baseline, _ = run(tmp_path / "a", plain)
+    found, suppressed = run(tmp_path / "b", "#define ADD(a, b) ((a) + (b)) // NOLINT\n")
+    assert baseline and found == baseline and suppressed == []
+
+
+def test_comment_spans_after_string_with_backslash_newline():
+    text = 'const char* s = "ab\\\ncd";\n// real\n'
+    assert ct.comment_spans(text) == {3: [(0, 7, "line")]}

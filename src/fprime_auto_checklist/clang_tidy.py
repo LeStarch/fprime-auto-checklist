@@ -308,10 +308,11 @@ def included_files(
 
     Paths are absolute, exactly as the compiler printed them (not normalized, not resolved):
     ``nolint_overlay`` needs the spelling to find both the file and the name clang looks up.
-    When the compile command's own compiler cannot run the scan (e.g. a cross compiler that
-    is not installed), ``fallback_compiler`` (the clang beside clang-tidy) is tried.  A
-    translation unit whose scan still fails is appended to ``failures``: a NOLINT in one of
-    its headers may have hidden a finding, so its result cannot be trusted.
+    Each translation unit is scanned with the compile command's own compiler and with
+    ``fallback_compiler`` (the clang beside clang-tidy), and the two lists are joined.  A
+    translation unit that clang cannot scan (or, with no clang, the own compiler cannot) is
+    appended to ``failures``: a NOLINT in one of its headers may have hidden a finding, so
+    its result cannot be trusted.
     """
     wanted = {s.resolve() for s in sources}
     found: Dict[str, None] = {}
@@ -345,31 +346,37 @@ def included_files(
         jobs.append((file, directory, cmd + ["-M", "-MT", "x", "-w"]))
 
     def one(job):
+        # clang-tidy reads the headers clang selects, which can differ from the ones the compile
+        # command's compiler selects (``#ifdef __clang__``), so both are scanned and the lists joined.
         file, directory, cmd = job
-        errors = []
-        for compiler in [cmd[0]] + ([fallback_compiler] if fallback_compiler else []):
+        outputs, errors = [], []
+        compilers = [cmd[0]] + ([fallback_compiler] if fallback_compiler and fallback_compiler != cmd[0] else [])
+        for compiler in compilers:
             try:
                 proc = subprocess.run(
                     [compiler] + cmd[1:], cwd=str(directory), capture_output=True, text=True, check=False
                 )
             except OSError as exc:
-                errors.append(str(exc))
+                errors.append(f"{compiler}: {exc}")
                 continue
             if proc.returncode == 0:
-                return job, proc.stdout, ""
-            errors.append(proc.stderr)
-        return job, None, "\n".join(errors)
+                outputs.append(proc.stdout)
+            else:
+                errors.append(f"{compiler}: {proc.stderr}")
+        # The scan with clang is the one that matches clang-tidy: without it the result is not trusted.
+        trusted = bool(outputs) and (len(compilers) == 1 or not errors or not errors[-1].startswith(f"{compilers[-1]}:"))
+        return job, outputs, "\n".join(errors), trusted
 
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
-        for (file, directory, cmd), out, err in pool.map(one, jobs):
+        for (file, directory, cmd), outputs, err, trusted in pool.map(one, jobs):
             found[str(file)] = None
-            if out is None:
+            if not trusted:
                 notes.append(f"include scan failed for {file}: {' '.join(cmd)}\n{err}")
                 if failures is not None:
                     failures.append(file)
-                continue
-            for name in shlex.split(out.replace("\\\n", " ").split(":", 1)[-1]):
-                found[os.path.join(str(directory), name)] = None
+            for out in outputs:
+                for name in shlex.split(out.replace("\\\n", " ").split(":", 1)[-1]):
+                    found[os.path.join(str(directory), name)] = None
     if log is not None and notes:
         with log.open("a", encoding="utf-8") as fh:
             fh.write("\n".join(notes) + "\n")
@@ -488,7 +495,14 @@ def comment_spans(text: str) -> Dict[int, List[Tuple[int, int, str]]]:
                     continue
             j = i + 1
             while j < n and text[j] != c and text[j] != "\n":
-                j += 2 if text[j] == "\\" else 1
+                if text[j] == "\\":
+                    if text.startswith("\r\n", j + 1):
+                        j += 1
+                    if j + 1 < n and text[j + 1] == "\n":  # a backslash-newline continues the literal
+                        line, bol = line + 1, j + 2
+                    j += 2
+                else:
+                    j += 1
             i = min(j + 1, n) if j < n and text[j] == c else j
         else:
             i += 1
