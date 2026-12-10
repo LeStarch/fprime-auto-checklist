@@ -137,3 +137,38 @@ def test_in_place_build_cache_excludes_fpp_and_umbrella_dependencies(tmp_path, c
         assert "'Fw/Com'" in out
         for provided in ("'Fw'", "'Fw/Time'", "'Fw/Types'", "'Os'"):
             assert provided not in out, (check.__name__, provided)
+
+
+def test_link_dependencies_of_automatic_targets_count_as_declared(tmp_path, capsys, monkeypatch):
+    from fprime_auto_checklist.checks import check_include_dependencies, check_ut_include_dependencies
+
+    module = _dep_project(tmp_path)
+    cache = str(tmp_path / "build-fprime-automatic-native")
+    # CMake links Fw_Com through Fw_Time, which FPP adds; Svc_Other is linked by nothing automatic.
+    graph = {"Fw_Time": ["Fw_Types", "Fw_Com"], "Svc_Other": ["Fw_Com"]}
+    monkeypatch.setattr(check_include_dependencies, "link_graph", lambda _cache: graph)
+    for check in (check_include_dependencies, check_ut_include_dependencies):
+        assert check.main(["--module", str(module), "--build-cache", cache]) == 0
+        capsys.readouterr()
+    monkeypatch.setattr(check_include_dependencies, "link_graph", lambda _cache: {"Svc_Other": ["Fw_Com"]})
+    assert check_include_dependencies.main(["--module", str(module), "--build-cache", cache]) != 0
+    assert "'Fw/Com'" in capsys.readouterr().out
+
+
+def test_link_graph_reads_cmake_graphviz(tmp_path, monkeypatch):
+    from fprime_auto_checklist.checks import check_include_dependencies
+
+    cache = tmp_path / "build"
+    cache.mkdir()
+    fake = tmp_path / "cmake"
+    fake.write_text(
+        '#!/bin/sh\nout="${1#--graphviz=}"\n'
+        'printf \'"node1" -> "node2"  // Fw_Time -> Fw_Com\\n"node1" [ label = "Fw_Time" ];\\n\' > "$out"\n'
+    )
+    fake.chmod(0o755)
+    (cache / "CMakeCache.txt").write_text(f"CMAKE_COMMAND:INTERNAL={fake}\n")
+    monkeypatch.setattr(check_include_dependencies.tempfile, "gettempdir", lambda: str(tmp_path))
+    assert check_include_dependencies.link_graph(cache) == {"Fw_Time": ["Fw_Com"]}
+    fake.unlink()  # second read comes from the stored copy
+    assert check_include_dependencies.link_graph(cache) == {"Fw_Time": ["Fw_Com"]}
+    assert check_include_dependencies.link_graph(tmp_path / "absent") == {}
