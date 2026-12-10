@@ -81,7 +81,7 @@ def main(argv=None) -> int:
         for sm in model.state_machines:
             if not re.search(rf"\b{re.escape(sm.name)}\b", text):
                 failures.append(f"state machine '{sm.name}' is not described in the SDD")
-        if not sdd.has_heading("use case", "example use", "scenario", "behavior", "behaviour", "operation", "functional description", "design"):
+        if not sdd.has_heading("use case", "example use", "example usage", "scenario", "behavior", "behaviour", "operation", "functional description", "design"):
             failures.append("no use-case / behavior section heading in the SDD")
         prose = sdd.prose.lower()
         for name, kind in component_kinds(args.module).items():

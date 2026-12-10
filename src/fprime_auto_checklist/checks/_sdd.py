@@ -134,21 +134,38 @@ def load_sdd(module_dir: Path) -> Optional[Sdd]:
     return sdd
 
 
-DESCRIPTION_HEADERS = ("description", "purpose", "use", "role", "summary", "meaning")
+DESCRIPTION_HEADERS = ("description", "purpose", "use", "uses", "usage", "role", "summary", "meaning")
+_PLACEHOLDER_CELLS = {"", "tbd", "todo", "n/a", "na", "none", "tbr"}
+
+
+def _description_column(table: Table) -> Optional[int]:
+    """Index of the first header that has a description word as a whole word."""
+    for index, header in enumerate(table.headers):
+        if set(re.findall(r"[a-z]+", header.lower())) & set(DESCRIPTION_HEADERS):
+            return index
+    return None
 
 
 def described_ports(sdd: Sdd) -> Dict[str, int]:
-    """Port name -> line of the SDD table that gives it a non-empty description cell."""
+    """Port name -> line of the SDD table that describes it: a description cell that is
+    neither empty, a placeholder (``-``, ``TBD``, ``N/A``) nor the port name repeated."""
     described: Dict[str, int] = {}
     for table in sdd.tables_with("port", "name"):
         name_col = table.column("port", "name")
-        desc_col = table.column(*DESCRIPTION_HEADERS)
+        desc_col = _description_column(table)
         if desc_col is None or desc_col == name_col:
             continue
         for row in table.rows:
-            if max(name_col, desc_col) < len(row) and row[desc_col].strip(" -"):
-                for name in split_names(row[name_col]):
-                    described.setdefault(name, table.line)
+            if max(name_col, desc_col) >= len(row):
+                continue
+            text = re.sub(r"[\W_]+", " ", row[desc_col]).strip().lower()
+            names = split_names(row[name_col])
+            if text.replace(" ", "") in {c.replace("/", "") for c in _PLACEHOLDER_CELLS}:
+                continue
+            if text in {re.sub(r"[\W_]+", " ", n).strip().lower() for n in names}:
+                continue
+            for name in names:
+                described.setdefault(name, table.line)
     return described
 
 

@@ -20,14 +20,10 @@ includes resolving to a directory with no CMakeLists.txt (shared
 source directories that register no target) are also skipped.
 """
 
-import hashlib
 import json
-import os
 import re
 import shlex
-import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import List, Optional, Set
@@ -119,13 +115,41 @@ def load_build_context(build_cache: Optional[Path], module_dir: Path) -> BuildCo
     ctx.roots = [ctx.project] + [
         d for d in ctx.include_dirs if d != ctx.project and ctx.cache not in d.parents and (d / "Fw" / "Types").is_dir()
     ]
-    try:
-        module_rel = module_resolved.relative_to(ctx.project)
-    except ValueError:
+    # The module's FPP cache mirrors its path under the project, or under F-Prime/ for a
+    # framework module (an in-place build of F Prime, or the framework inside a project).
+    fpp_caches = []
+    for root in ctx.roots:
+        try:
+            module_rel = module_resolved.relative_to(root)
+        except ValueError:
+            continue
+        fpp_caches += [ctx.cache / module_rel / "fpp-cache", ctx.cache / "F-Prime" / module_rel / "fpp-cache"]
+    fpp_cache = next((c for c in fpp_caches if c.is_dir()), None)
+    if fpp_cache is None:
         return ctx
-    # A build of the F Prime repository itself keeps framework modules under F-Prime/.
-    fpp_caches = [ctx.cache / module_rel / "fpp-cache", ctx.cache / "F-Prime" / module_rel / "fpp-cache"]
-    fpp_cache = next((c for c in fpp_caches if c.is_dir()), fpp_caches[0])
+    ctx.auto_targets |= _fpp_targets(fpp_cache, ctx)
+    # What CMake links for those: an automatic dependency brings its own dependencies.
+    # An INTERFACE module has no entry in the link graph; its FPP cache stands in for it.
+    graph = link_graph(ctx.cache)
+    fpp_cache_of = {}
+    for found in ctx.cache.rglob("fpp-cache"):
+        parts = found.parent.relative_to(ctx.cache).parts
+        fpp_cache_of["_".join(parts[1:] if parts[:1] == ("F-Prime",) else parts)] = found
+    pending = list(ctx.auto_targets | _IMPLICIT_TARGETS)
+    while pending:
+        target = pending.pop()
+        linked = set(graph.get(target, ()))
+        if target in fpp_cache_of:
+            linked |= _fpp_targets(fpp_cache_of[target], ctx)
+        for name in linked - ctx.auto_targets:
+            ctx.auto_targets.add(name)
+            pending.append(name)
+    return ctx
+
+
+def _fpp_targets(fpp_cache: Path, ctx: BuildContext) -> Set[str]:
+    """Targets the FPP autocoder adds to the module owning ``fpp_cache``."""
+    targets: Set[str] = set()
     for name in ("direct.txt", "framework.txt"):
         try:
             lines = (fpp_cache / name).read_text(encoding="utf-8").split()
@@ -133,67 +157,49 @@ def load_build_context(build_cache: Optional[Path], module_dir: Path) -> BuildCo
             continue
         for line in lines:
             if name == "framework.txt":
-                ctx.auto_targets.add(line.strip())
+                targets.add(line.strip())
                 continue
             rel = _module_rel(Path(line), ctx)
             if rel:
-                ctx.auto_targets.add(rel.replace("/", "_"))
-    # What CMake links for those: an automatic dependency brings its own link dependencies.
-    graph = link_graph(ctx.cache)
-    pending = list(ctx.auto_targets | _IMPLICIT_TARGETS)
-    while pending:
-        for linked in graph.get(pending.pop(), ()):
-            if linked not in ctx.auto_targets:
-                ctx.auto_targets.add(linked)
-                pending.append(linked)
-    return ctx
+                targets.add(rel.replace("/", "_"))
+    return targets
 
 
-_DOT_EDGE = re.compile(r'^\s*"node\d+"\s*->\s*"node\d+".*//\s*(\S+)\s*->\s*(\S+)\s*$')
+_NINJA_LIBRARY = re.compile(r"^build (?:\S*/)?lib(\w+)\.a: \w*STATIC_LIBRARY_LINKER")
+_NINJA_OBJECTS = re.compile(r"^build cmake_object_order_depends_target_(\w+): phony")
+
+
+def _ninja_target(word: str) -> Optional[str]:
+    """Target named by a dependency word of build.ninja, or None for a file."""
+    name = word.rsplit("/", 1)[-1]
+    if name.startswith("cmake_object_order_depends_target_"):
+        return name[len("cmake_object_order_depends_target_"):]
+    if name.startswith("lib") and name.endswith(".a"):
+        return name[3:-2]
+    return name if re.fullmatch(r"\w+", name) else None  # a utility or interface target
 
 
 def link_graph(cache: Path) -> dict:
-    """Target -> directly linked targets, as CMake computes them for the build cache.
+    """Target -> targets it depends on, as CMake computed them for the build cache.
 
-    Read from ``cmake --graphviz`` run on the existing cache; the result is kept in the
-    temporary directory until the cache is regenerated. Empty when CMake cannot be run.
+    Read from the generated ``build.ninja`` (the dependencies of each library and of its
+    objects) without running CMake, so the cache is left untouched. Empty for other
+    generators.
     """
-    cache_txt = cache / "CMakeCache.txt"
-    if not cache_txt.is_file():
-        return {}
-    digest = hashlib.sha256(str(cache).encode()).hexdigest()[:16]
-    stored = Path(tempfile.gettempdir()) / f"fprime-auto-checklist-links-{digest}.json"
-    try:
-        if stored.stat().st_mtime >= cache_txt.stat().st_mtime:
-            return json.loads(stored.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        pass
-    match = re.search(r"^CMAKE_COMMAND:INTERNAL=(.+)$", cache_txt.read_text(encoding="utf-8", errors="replace"), re.M)
-    cmake = match.group(1).strip() if match else "cmake"
     graph: dict = {}
-    with tempfile.TemporaryDirectory() as tmp:
-        dot = Path(tmp) / "links.dot"
-        try:
-            subprocess.run(
-                [cmake, f"--graphviz={dot}", str(cache)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=600,
-            )
-            lines = dot.read_text(encoding="utf-8", errors="replace").splitlines()
-        except (OSError, subprocess.SubprocessError):
-            return {}
-    for line in lines:
-        edge = _DOT_EDGE.match(line)
-        if edge:
-            graph.setdefault(edge.group(1), []).append(edge.group(2))
     try:
-        partial = stored.with_name(f"{stored.name}.{os.getpid()}")
-        partial.write_text(json.dumps(graph), encoding="utf-8")
-        os.replace(partial, stored)
+        with open(cache / "build.ninja", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                match = _NINJA_LIBRARY.match(line) or _NINJA_OBJECTS.match(line)
+                if not match:
+                    continue
+                linked = graph.setdefault(match.group(1), [])
+                for word in line.partition("||")[2].split():
+                    target = _ninja_target(word)
+                    if target and target != match.group(1) and target not in linked:
+                        linked.append(target)
     except OSError:
-        pass
+        return {}
     return graph
 
 

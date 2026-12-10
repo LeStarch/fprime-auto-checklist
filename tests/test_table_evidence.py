@@ -155,20 +155,66 @@ def test_link_dependencies_of_automatic_targets_count_as_declared(tmp_path, caps
     assert "'Fw/Com'" in capsys.readouterr().out
 
 
-def test_link_graph_reads_cmake_graphviz(tmp_path, monkeypatch):
+def test_link_graph_reads_build_ninja_without_touching_the_cache(tmp_path):
     from fprime_auto_checklist.checks import check_include_dependencies
 
     cache = tmp_path / "build"
     cache.mkdir()
-    fake = tmp_path / "cmake"
-    fake.write_text(
-        '#!/bin/sh\nout="${1#--graphviz=}"\n'
-        'printf \'"node1" -> "node2"  // Fw_Time -> Fw_Com\\n"node1" [ label = "Fw_Time" ];\\n\' > "$out"\n'
+    prefix = "cmake_object_order_depends_target_"
+    ninja = cache / "build.ninja"
+    ninja.write_text(
+        f"build {prefix}Fw_Time: phony || F-Prime/Fw/Time/TimePortAc.cpp {prefix}Fw_Com {prefix}Fw_Types\n"
+        f"build lib/Linux/libFw_Time.a: CXX_STATIC_LIBRARY_LINKER__Fw_Time_ a.o || F-Prime/Os/Os_File lib/Linux/libOs.a\n"
+        "build bin/app: CXX_EXECUTABLE_LINKER__app_ a.o || lib/Linux/libSvc_Other.a\n"
     )
-    fake.chmod(0o755)
-    (cache / "CMakeCache.txt").write_text(f"CMAKE_COMMAND:INTERNAL={fake}\n")
-    monkeypatch.setattr(check_include_dependencies.tempfile, "gettempdir", lambda: str(tmp_path))
-    assert check_include_dependencies.link_graph(cache) == {"Fw_Time": ["Fw_Com"]}
-    fake.unlink()  # second read comes from the stored copy
-    assert check_include_dependencies.link_graph(cache) == {"Fw_Time": ["Fw_Com"]}
+    before = ninja.stat().st_mtime_ns
+    assert check_include_dependencies.link_graph(cache) == {
+        "Fw_Time": ["Fw_Com", "Fw_Types", "Os_File", "Os"]
+    }
+    assert sorted(p.name for p in cache.iterdir()) == ["build.ninja"] and ninja.stat().st_mtime_ns == before
     assert check_include_dependencies.link_graph(tmp_path / "absent") == {}
+
+
+def test_framework_module_inside_a_deployment_project_finds_its_fpp_cache(tmp_path, capsys):
+    import json
+
+    from fprime_auto_checklist.checks import check_include_dependencies
+
+    framework = tmp_path / "lib" / "fprime"
+    framework.mkdir(parents=True)
+    module = _dep_project(framework)
+    cache = tmp_path / "build-fprime-automatic-native"
+    (framework / "build-fprime-automatic-native").rename(cache)
+    (cache / "F-Prime" / "Svc" / "Dev" / "fpp-cache" / "direct.txt").write_text(f"{framework / 'Fw' / 'Time' / 'Time.fpp'}\n")
+    (cache / "compile_commands.json").write_text(
+        json.dumps([{"file": str(module / "Dev.cpp"), "command": f"c++ -I{tmp_path} -I{framework} -c Dev.cpp"}])
+    )
+    assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) != 0
+    out = capsys.readouterr().out
+    assert "'Fw/Com'" in out and "'Fw/Time'" not in out and "'Os'" not in out
+
+
+def test_placeholder_description_cells_do_not_describe_a_port(tmp_path):
+    from fprime_auto_checklist.checks._sdd import described_ports, load_sdd
+
+    text = (
+        "| Port | Kind | Cause |\n|---|---|---|\n| a | sync | real text |\n\n"
+        "| Port | Description |\n|---|---|\n| b | TBD |\n| c | N/A |\n| d | `d` |\n| e | — |\n| f | Sends the frame |\n"
+    )
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "sdd.md").write_text(text)
+    assert set(described_ports(load_sdd(tmp_path))) == {"f"}
+
+
+def test_fpp_cache_of_an_automatic_interface_module_stands_in_for_its_links(tmp_path, capsys):
+    from fprime_auto_checklist.checks import check_include_dependencies
+
+    module = _dep_project(tmp_path)
+    cache = tmp_path / "build-fprime-automatic-native"
+    assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) != 0
+    capsys.readouterr()
+    # Fw_Time (added by FPP) has no build.ninja entry; its own FPP cache names Fw_Com.
+    time_cache = cache / "F-Prime" / "Fw" / "Time" / "fpp-cache"
+    time_cache.mkdir(parents=True)
+    (time_cache / "framework.txt").write_text("Fw_Com\n")
+    assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) == 0
