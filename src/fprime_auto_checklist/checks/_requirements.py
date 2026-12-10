@@ -54,11 +54,15 @@ _ID_HEADERS = {"id", "req id", "req. id", "req-id", "requirement id", "requireme
 #: Under a "Requirements" heading the ID column is also commonly headed "Name"
 #: (``| Name | Description | Validation |``, the form most core F´ SDDs use).
 _ID_HEADERS_IN_SECTION = _ID_HEADERS | {"name"}
-_HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
 
 
 def _split_row(line: str) -> List[str]:
-    return [_HTML_TAG_RE.sub("", cell).strip() for cell in line.strip().strip("|").split("|")]
+    # Cells are split on unescaped pipes only; "\\|" is a literal pipe inside a cell.
+    cells = _CELL_SPLIT_RE.split(line.strip().strip("|"))
+    return [_HTML_TAG_RE.sub("", cell.replace("\\|", "|")).strip() for cell in cells]
 
 
 def _id_column(headers: List[str], names=_ID_HEADERS) -> Optional[int]:
@@ -80,26 +84,43 @@ def _parse_markdown(path: Path) -> List[Requirement]:
     reqs: List[Requirement] = []
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     i = 0
-    in_req_section = False
+    # Heading level of the enclosing "Requirements" section (None outside one). The section
+    # runs to the next heading of the same or a higher level, so sub-headings stay inside it.
+    req_level: Optional[int] = None
+    in_fence = False
     while i < len(lines):
         line = lines[i]
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+        if in_fence:
+            i += 1
+            continue
         heading = _HEADING_RE.match(line)
         if heading:
-            in_req_section = "requirement" in heading.group(1).lower()
+            level = len(heading.group(1))
+            if "requirement" in heading.group(2).lower():
+                if req_level is None or level <= req_level:
+                    req_level = level
+            elif req_level is not None and level <= req_level:
+                req_level = None
+        in_req_section = req_level is not None
         if "|" in line and i + 1 < len(lines) and _DIVIDER_RE.match(lines[i + 1]):
             headers = _split_row(line)
             desc_col = _column_index(headers, "description")
+            ver_col = _column_index(headers, "verification")
+            if ver_col is None:
+                ver_col = _column_index(headers, "validation")
             # Only treat tables whose first-ish column is a requirement ID: either a header
             # names requirements, or the table sits under a "Requirements" heading and has
-            # a description column.
-            if in_req_section and desc_col is not None:
-                id_col = _id_column(headers, _ID_HEADERS_IN_SECTION)
+            # a description column and a verification column (so a ports or dependency
+            # table in that section is not read as requirements).
+            id_col = _id_column(headers)
+            named = _column_index(headers, "requirement") is not None
+            if not (id_col is not None and named) and in_req_section and desc_col is not None and ver_col is not None:
+                if id_col is None:
+                    id_col = _id_column(headers, _ID_HEADERS_IN_SECTION)
                 named = True
-            else:
-                id_col = _id_column(headers)
-                named = _column_index(headers, "requirement") is not None
             if id_col is not None and named:
-                ver_col = _column_index(headers, "verification", "validation")
                 parent_col = _column_index(headers, "parent", "trace")
                 design_col = _column_index(headers, "design")
                 j = i + 2
@@ -168,11 +189,13 @@ def _parse_csv(path: Path) -> List[Requirement]:
 
 
 def default_requirement_files(module_dir: Path) -> List[Path]:
-    """Requirement sources for a module: docs/*.md plus docs/*.csv."""
+    """Requirement sources for a module: docs/*.md (except checklist.md) plus docs/*.csv."""
     docs = module_dir / "docs"
     candidates: List[Path] = []
     if docs.is_dir():
-        candidates.extend(sorted(docs.glob("*.md")))
+        # The checklist is this tool's own output: its notes quote requirement IDs and must
+        # not count as requirement or design text.
+        candidates.extend(p for p in sorted(docs.glob("*.md")) if p.name != "checklist.md")
         candidates.extend(sorted(docs.glob("*.csv")))
     return candidates
 

@@ -52,3 +52,75 @@ def test_name_tables_outside_a_requirements_heading_are_not_requirements(tmp_pat
 def test_placeholder_table_with_a_repeated_divider_has_no_requirements(tmp_path):
     reqs = _load(tmp_path, "## Requirements\n| Name | Description | Validation |\n|---|---|---|\n|---|---|---|\n")
     assert reqs == []
+
+
+def test_escaped_pipe_stays_inside_its_cell(tmp_path):
+    reqs = _load(tmp_path, (
+        "## Requirements\n\n"
+        "| Name | Description | Validation |\n"
+        "|---|---|---|\n"
+        "| R-001 | It shall emit IV \\| ciphertext \\| MAC | Unit Test |\n"
+    ))
+    assert [(r.description, r.verification) for r in reqs] == [("It shall emit IV | ciphertext | MAC", "Unit Test")]
+
+
+def test_sub_headings_stay_inside_the_requirements_section(tmp_path):
+    reqs = _load(tmp_path, (
+        "## 2. Requirements\n\n"
+        "### 2.1 Functional\n\n"
+        "| Name | Description | Validation |\n"
+        "|---|---|---|\n"
+        "| R-001 | It shall X | Unit Test |\n\n"
+        "## 3. Design\n\n"
+        "| Name | Description | Validation |\n"
+        "|---|---|---|\n"
+        "| schedIn | Rate group port | none |\n"
+    ))
+    assert [r.req_id for r in reqs] == ["R-001"]
+
+
+def test_headings_inside_code_fences_are_ignored(tmp_path):
+    reqs = _load(tmp_path, (
+        "## Requirements\n\n"
+        "```sh\n# a note\n```\n\n"
+        "| Name | Description | Validation |\n"
+        "|---|---|---|\n"
+        "| R-001 | It shall X | Unit Test |\n\n"
+        "## Build\n\n"
+        "```sh\n# install requirements\n```\n\n"
+        "| Name | Description | Validation |\n"
+        "|---|---|---|\n"
+        "| zlib | Compression | none |\n"
+    ))
+    assert [r.req_id for r in reqs] == ["R-001"]
+
+
+def test_tables_without_a_verification_column_under_the_heading_are_not_requirements(tmp_path):
+    reqs = _load(tmp_path, (
+        "## Requirements\n\n"
+        "| Name | Description | Validation |\n"
+        "|---|---|---|\n"
+        "| R-001 | It shall X | Unit Test |\n\n"
+        "| Name | Description |\n"
+        "|---|---|\n"
+        "| schedIn | Rate group port |\n"
+    ))
+    assert [r.req_id for r in reqs] == ["R-001"]
+
+
+def test_verification_column_wins_over_validation_and_id_over_name(tmp_path):
+    reqs = _load(tmp_path, (
+        "## Requirements\n\n"
+        "| Name | ID | Description | Validation Status | Verification Method |\n"
+        "|---|---|---|---|---|\n"
+        "| Startup | R-001 | It shall X | Draft | Unit Test |\n"
+    ))
+    assert [(r.req_id, r.verification) for r in reqs] == [("R-001", "Unit Test")]
+
+
+def test_checklist_is_not_a_requirement_source(tmp_path):
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "sdd.md").write_text("# X\n")
+    (docs / "checklist.md").write_text("# X\n")
+    assert [p.name for p in _requirements.default_requirement_files(tmp_path)] == ["sdd.md"]

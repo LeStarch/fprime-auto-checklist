@@ -88,7 +88,8 @@ def split_names(cell: str) -> List[str]:
 
 
 def _split_row(line: str) -> List[str]:
-    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+    # Split on unescaped pipes only; "\\|" is a literal pipe inside a cell.
+    return [cell.replace("\\|", "|").strip() for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
 
 
 def find_sdd(module_dir: Path) -> Optional[Path]:
