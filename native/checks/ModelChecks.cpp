@@ -411,7 +411,12 @@ private:
       if (const FieldDecl *F = storedField(N, SeqParam, Model))
         DeferredSeq.insert(F);
     }
-    if (DeferredOp.empty() || DeferredSeq.empty()) {
+    // The pair needs two members: one member cannot hold both values.
+    bool Distinct = false;
+    for (const FieldDecl *FOp : DeferredOp)
+      for (const FieldDecl *FSeq : DeferredSeq)
+        Distinct |= FOp != FSeq;
+    if (!Distinct) {
       DeferredOp.clear();
       DeferredSeq.clear();
     }
@@ -419,7 +424,7 @@ private:
       if (const auto *C = dyn_cast<CallExpr>(S))
         if (isDirectResponse(C, OpParam, SeqParam, Model))
           return true;
-      if (handsOff(S, OpParam, SeqParam))
+      if (handsOff(S, OpParam, SeqParam, H, Context))
         return true;
       const auto &Fields = Op ? DeferredOp : DeferredSeq;
       for (const FieldDecl *F : Fields)
@@ -469,24 +474,55 @@ private:
     return false;
   }
 
-  // opCode and cmdSeq are handed together to a constructor or to a function whose body this
-  // translation unit does not hold (a request record that is queued or sent on for a later
-  // response).  A callee with a visible body is judged by what it does, through the class model.
-  static bool handsOff(const Stmt *S, const ParmVarDecl *Op, const ParmVarDecl *Seq) {
-    auto Both = [&](llvm::iterator_range<CallExpr::const_arg_iterator> Args) {
-      bool HasOp = false, HasSeq = false;
-      for (const Expr *A : Args) {
-        HasOp |= paramOf(A) == Op;
-        HasSeq |= paramOf(A) == Seq;
-      }
-      return HasOp && HasSeq;
-    };
-    if (const auto *C = dyn_cast<CallExpr>(S)) {
-      const FunctionDecl *F = C->getDirectCallee();
-      return F && !F->hasBody() && Both(C->arguments());
+  // Event and telemetry calls report a value; they do not keep it for a later response.
+  static bool isReportingCall(const CallExpr *C) {
+    const FunctionDecl *F = C->getDirectCallee();
+    return F && F->getDeclName().isIdentifier() && (F->getName().startswith("log_") || F->getName().startswith("tlmWrite_"));
+  }
+  // Is expression E (or a temporary wrapping it) passed on: an argument of a call that is not an
+  // event or telemetry call, or assigned to a member variable?
+  static bool sentOn(const Expr *E, ASTContext &Ctx) {
+    DynTypedNode Node = DynTypedNode::create(*E);
+    for (unsigned Depth = 0; Depth < 32; ++Depth) {
+      auto Parents = Ctx.getParents(Node);
+      if (Parents.empty())
+        return false;
+      const auto *P = Parents[0].get<Expr>();
+      if (!P)
+        return false;
+      if (const auto *C = dyn_cast<CallExpr>(P))
+        return !isReportingCall(C);
+      if (const auto *B = dyn_cast<BinaryOperator>(P))
+        return B->getOpcode() == BO_Assign && fieldOf(B->getLHS()) != nullptr;
+      Node = Parents[0];
     }
-    if (const auto *C = dyn_cast<CXXConstructExpr>(S))
-      return Both(C->arguments());
+    return false;
+  }
+  // opCode and cmdSeq are built together into a request record (a constructor call) and the
+  // record is passed on to a call or stored in a member: it is queued or sent for a later
+  // response.  A record that is built and dropped, or only reported in an event, does not count.
+  static bool handsOff(const Stmt *S, const ParmVarDecl *Op, const ParmVarDecl *Seq, const FunctionDecl *H, ASTContext &Ctx) {
+    const auto *C = dyn_cast<CXXConstructExpr>(S);
+    if (!C)
+      return false;
+    bool HasOp = false, HasSeq = false;
+    for (const Expr *A : C->arguments()) {
+      HasOp |= paramOf(A) == Op;
+      HasSeq |= paramOf(A) == Seq;
+    }
+    if (!HasOp || !HasSeq)
+      return false;
+    if (sentOn(C, Ctx))
+      return true;
+    // `Request r(opCode, cmdSeq); send(r);`
+    for (const auto &Parent : Ctx.getParents(*C))
+      if (const auto *V = Parent.get<VarDecl>()) {
+        llvm::SmallVector<const DeclRefExpr *, 16> Refs;
+        collect<DeclRefExpr>(H->getBody(), Refs);
+        for (const DeclRefExpr *R : Refs)
+          if (R->getDecl() == V && sentOn(R, Ctx))
+            return true;
+      }
     return false;
   }
 

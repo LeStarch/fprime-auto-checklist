@@ -4,9 +4,8 @@
  *              (`*_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, ...)`) must
  *              either call `cmdResponse_out` directly, or keep both `opCode`
  *              and `cmdSeq` for a deferred response: store them into member
- *              variables, or hand them together to a constructor or to a
- *              function defined elsewhere (a request record that is queued
- *              or sent on).
+ *              variables, or build them together into a request record that is
+ *              passed on to a call or stored in a member.
  *              A handler with a path that does neither may leave the ground
  *              system waiting forever for a command completion.
  * @kind problem
@@ -85,15 +84,29 @@ predicate directResponse(CmdHandler h, ControlFlowNode node) {
     )
   )
   or
-  // opCode and cmdSeq handed together to a constructor, or to a function whose
-  // body is not in the database: a request record that is queued or sent on
-  // for a later response. A callee with a body is judged by what it does.
-  exists(Call call | call = node |
+  // opCode and cmdSeq built together into a request record that is passed on
+  // to a call or stored in a member: it is queued or sent for a later
+  // response. A record that is built and dropped, or only reported in an
+  // event, does not count.
+  exists(ConstructorCall call | call = node |
     call.getEnclosingFunction() = h and
-    (call instanceof ConstructorCall or not call.getTarget().hasDefinition()) and
     call.getAnArgument() = h.getOpCodeParameter().getAnAccess() and
-    call.getAnArgument() = h.getCmdSeqParameter().getAnAccess()
+    call.getAnArgument() = h.getCmdSeqParameter().getAnAccess() and
+    (
+      sentOn(call)
+      or
+      exists(LocalVariable v | v.getInitializer().getExpr() = call and sentOn(v.getAnAccess()))
+    )
   )
+}
+
+/** Holds if `e` is passed to a call other than an event or telemetry call, or assigned to a member. */
+predicate sentOn(Expr e) {
+  exists(Call outer | outer.getAnArgument().getAChild*() = e and outer != e |
+    not outer.getTarget().getName().regexpMatch("(log_|tlmWrite_).*")
+  )
+  or
+  exists(Assignment a | a.getRValue().getAChild*() = e and a.getLValue() instanceof FieldAccess)
 }
 
 /**
@@ -135,7 +148,8 @@ predicate memberStore(CmdHandler h, Parameter p, Field f, ControlFlowNode node) 
  */
 predicate deferredPair(CmdHandler h, Field fOp, Field fSeq) {
   memberStore(h, h.getOpCodeParameter(), fOp, _) and
-  memberStore(h, h.getCmdSeqParameter(), fSeq, _)
+  memberStore(h, h.getCmdSeqParameter(), fSeq, _) and
+  fOp != fSeq
 }
 
 /** Holds if `node` stores the opcode parameter of `h` for a deferred response. */

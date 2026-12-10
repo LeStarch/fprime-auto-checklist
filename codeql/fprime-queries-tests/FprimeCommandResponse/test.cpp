@@ -77,7 +77,8 @@ class Component {
     // that is sent on for a later response.
     void HANDED_OFF_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { this->sendSignal(Request(opCode, cmdSeq)); }
 
-    // Compliant: responds inline or queues the pair for a later response.
+    // Violation: the pair goes to a function whose effect is unknown; only a
+    // request record, a member store or a response counts.
     void QUEUED_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
         if (this->m_busy) {
             this->enqueue(opCode, cmdSeq);
@@ -93,11 +94,41 @@ class Component {
         }
     }
 
+    // Violation: the rejected command is only reported in an event.
+    void EVENT_ONLY_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        if (this->m_busy) {
+            this->log_WARNING_HI_Rejected(Request(opCode, cmdSeq));
+            return;
+        }
+        this->cmdResponse_out(opCode, cmdSeq, Fw::OK);
+    }
+
+    // Violation: the request record is built and dropped.
+    void DROPPED_RECORD_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Request request(opCode, cmdSeq); }
+
+    // Violation: both values go to the same member, so one is lost.
+    void SAME_MEMBER_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        this->m_cmdSeq = opCode;
+        this->m_cmdSeq = cmdSeq;
+    }
+
+    // Compliant: the request record is a local that is sent on.
+    void LOCAL_RECORD_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        Request request(opCode, cmdSeq);
+        this->sendSignal(request);
+    }
+
+    // Compliant: the request record is stored in a member.
+    void STORED_RECORD_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { this->m_request = Request(opCode, cmdSeq); }
+
   private:
     struct Request {
+        Request();
         Request(FwOpcodeType opCode, U32 cmdSeq);
     };
     void sendSignal(const Request& request);
+    void log_WARNING_HI_Rejected(const Request& request);
+    Request m_request;
     void enqueue(FwOpcodeType opCode, U32 cmdSeq);
     void cmdResponse_out(FwOpcodeType opCode, U32 cmdSeq, Fw::CmdResponse response);
 

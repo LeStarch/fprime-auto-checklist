@@ -9,6 +9,7 @@
 | test.cpp:35:8:35:19 | T_cmdHandler | Command handler T_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
 | test.cpp:45:8:45:20 | AC_cmdHandler | Command handler AC_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
 | test.cpp:46:8:46:20 | AD_cmdHandler | Command handler AD_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:47:8:47:20 | AE_cmdHandler | Command handler AE_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
 | test.cpp:48:8:48:20 | AF_cmdHandler | Command handler AF_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
 | test.cpp:51:8:51:20 | AI_cmdHandler | Command handler AI_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
 | test.cpp:52:8:52:20 | AJ_cmdHandler | Command handler AJ_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
