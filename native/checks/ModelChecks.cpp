@@ -424,7 +424,7 @@ private:
       if (const auto *C = dyn_cast<CallExpr>(S))
         if (isDirectResponse(C, OpParam, SeqParam, Model))
           return true;
-      if (handsOff(S, OpParam, SeqParam, H, Context))
+      if (handsOff(S, OpParam, SeqParam))
         return true;
       const auto &Fields = Op ? DeferredOp : DeferredSeq;
       for (const FieldDecl *F : Fields)
@@ -479,57 +479,76 @@ private:
     const FunctionDecl *F = C->getDirectCallee();
     return F && F->getDeclName().isIdentifier() && (F->getName().startswith("log_") || F->getName().startswith("tlmWrite_"));
   }
-  // Is expression E (or a temporary wrapping it) passed on: an argument of a call that is not an
-  // event or telemetry call, or assigned to a member variable?
-  static bool sentOn(const Expr *E, ASTContext &Ctx) {
-    DynTypedNode Node = DynTypedNode::create(*E);
-    for (unsigned Depth = 0; Depth < 32; ++Depth) {
-      auto Parents = Ctx.getParents(Node);
-      if (Parents.empty())
-        return false;
-      const auto *P = Parents[0].get<Expr>();
-      if (!P)
-        return false;
-      if (const auto *C = dyn_cast<CallExpr>(P))
-        return !isReportingCall(C);
-      if (const auto *B = dyn_cast<BinaryOperator>(P))
-        return B->getOpcode() == BO_Assign && fieldOf(B->getLHS()) != nullptr;
-      Node = Parents[0];
+  // E without parentheses, casts and the temporaries the compiler wraps around a value.
+  static const Expr *peel(const Expr *E) {
+    for (const Expr *Prev = nullptr; E != Prev;) {
+      Prev = E;
+      E = E->IgnoreImplicit()->IgnoreParenCasts();
     }
+    return E;
+  }
+  // A member of the function's own object: `m_x`, `this->m_x` or `this->m_rec.m_x`; not a field of a local.
+  static const FieldDecl *thisField(const Expr *E) {
+    const auto *ME = dyn_cast<MemberExpr>(E->IgnoreParenImpCasts());
+    if (!ME)
+      return nullptr;
+    const Expr *Base = ME->getBase()->IgnoreParenImpCasts();
+    if (!isa<CXXThisExpr>(Base) && !thisField(Base))
+      return nullptr;
+    return dyn_cast<FieldDecl>(ME->getMemberDecl());
+  }
+  // Is E, as a whole, a request record holding both opCode and cmdSeq: a record built from the
+  // two parameters (constructor or braces), a record built around such a record, or a local
+  // variable initialized with one?  A field read from a record (`Request(...).m_op`) is not.
+  static bool isRequest(const Expr *E, const ParmVarDecl *Op, const ParmVarDecl *Seq, unsigned Depth = 0) {
+    if (!E || Depth > 8)
+      return false;
+    E = peel(E);
+    auto Built = [&](llvm::iterator_range<Stmt::const_child_iterator> Parts) {
+      bool HasOp = false, HasSeq = false, Wraps = false;
+      for (const Stmt *Part : Parts)
+        if (const auto *A = dyn_cast_or_null<Expr>(Part)) {
+          const auto *P = dyn_cast_or_null<ParmVarDecl>(accessedDecl(peel(A)));
+          HasOp |= P == Op;
+          HasSeq |= P == Seq;
+          Wraps |= isRequest(A, Op, Seq, Depth + 1);
+        }
+      return (HasOp && HasSeq) || Wraps;
+    };
+    if (const auto *C = dyn_cast<CXXConstructExpr>(E))
+      return Built(C->children());
+    if (const auto *IL = dyn_cast<InitListExpr>(E))
+      return IL->getType()->isRecordType() && Built(IL->children());
+    if (const auto *R = dyn_cast<DeclRefExpr>(E))
+      if (const auto *V = dyn_cast<VarDecl>(R->getDecl()); V && !isa<ParmVarDecl>(V) && V->hasLocalStorage())
+        return isRequest(V->getInit(), Op, Seq, Depth + 1);
     return false;
   }
-  // opCode and cmdSeq are built together into a request record (a constructor call) and the
-  // record is passed on to a call or stored in a member: it is queued or sent for a later
-  // response.  A record that is built and dropped, or only reported in an event, does not count.
-  static bool handsOff(const Stmt *S, const ParmVarDecl *Op, const ParmVarDecl *Seq, const FunctionDecl *H, ASTContext &Ctx) {
-    const auto *C = dyn_cast<CXXConstructExpr>(S);
-    if (!C)
+  // Statement S hands a request record on: it is an argument of a call (not an event or
+  // telemetry call, not an operator), or it is assigned to a member.  The hand-off is the call
+  // or the assignment, not the construction, so a record sent on one branch only does not
+  // cover the other branch.
+  static bool handsOff(const Stmt *S, const ParmVarDecl *Op, const ParmVarDecl *Seq) {
+    if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(S))
+      return OC->getOperator() == OO_Equal && OC->getNumArgs() == 2 && thisField(OC->getArg(0)) &&
+             isRequest(OC->getArg(1), Op, Seq);
+    if (const auto *C = dyn_cast<CallExpr>(S)) {
+      if (isReportingCall(C))
+        return false;
+      for (const Expr *A : C->arguments())
+        if (isRequest(A, Op, Seq))
+          return true;
       return false;
-    bool HasOp = false, HasSeq = false;
-    for (const Expr *A : C->arguments()) {
-      HasOp |= paramOf(A) == Op;
-      HasSeq |= paramOf(A) == Seq;
     }
-    if (!HasOp || !HasSeq)
-      return false;
-    if (sentOn(C, Ctx))
-      return true;
-    // `Request r(opCode, cmdSeq); send(r);`
-    for (const auto &Parent : Ctx.getParents(*C))
-      if (const auto *V = Parent.get<VarDecl>()) {
-        llvm::SmallVector<const DeclRefExpr *, 16> Refs;
-        collect<DeclRefExpr>(H->getBody(), Refs);
-        for (const DeclRefExpr *R : Refs)
-          if (R->getDecl() == V && sentOn(R, Ctx))
-            return true;
-      }
+    if (const auto *B = dyn_cast<BinaryOperator>(S))
+      return B->getOpcode() == BO_Assign && thisField(B->getLHS()) && isRequest(B->getRHS(), Op, Seq);
     return false;
   }
 
   // The field that statement S stores parameter P into (directly or through a storer call), else null.
   static const FieldDecl *storedField(const Stmt *S, const ParmVarDecl *P, const ClassModel &M) {
     if (const auto *B = dyn_cast<BinaryOperator>(S); B && B->getOpcode() == BO_Assign)
-      return paramOf(B->getRHS()) == P ? fieldOf(B->getLHS()) : nullptr;
+      return paramOf(B->getRHS()) == P ? thisField(B->getLHS()) : nullptr;
     if (const auto *C = dyn_cast<CallExpr>(S))
       if (const FunctionDecl *Callee = C->getDirectCallee())
         if (auto It = M.Storers.find(Callee->getCanonicalDecl()); It != M.Storers.end())
@@ -540,7 +559,7 @@ private:
   }
   static bool storesParamToField(const Stmt *S, const ParmVarDecl *P, const FieldDecl *F, const ClassModel &M) {
     if (const auto *B = dyn_cast<BinaryOperator>(S); B && B->getOpcode() == BO_Assign)
-      return fieldOf(B->getLHS()) == F && paramOf(B->getRHS()) == P;
+      return thisField(B->getLHS()) == F && paramOf(B->getRHS()) == P;
     if (const auto *C = dyn_cast<CallExpr>(S))
       if (const FunctionDecl *Callee = C->getDirectCallee())
         if (auto It = M.Storers.find(Callee->getCanonicalDecl()); It != M.Storers.end())
@@ -586,9 +605,17 @@ private:
 
   // FW_ASSERT(false, ...) / FW_ASSERT(0, ...): the unreachable-code idiom.  Execution does not
   // continue past it, so a path through it owes no command response.
-  static bool isUnreachableAssert(const Stmt *S) {
+  static bool isUnreachableAssert(const Stmt *S, ASTContext &Ctx) {
     const auto *C = dyn_cast<ConditionalOperator>(S);
     if (!C || !C->getBeginLoc().isMacroID() || !isa<CallExpr>(C->getFalseExpr()->IgnoreParenCasts()))
+      return false;
+    // Only FW_ASSERT: another macro of the same shape need not stop execution.
+    const SourceManager &SM = Ctx.getSourceManager();
+    StringRef Macro;
+    for (SourceLocation Loc = C->getBeginLoc(); Loc.isMacroID(); Loc = SM.getImmediateMacroCallerLoc(Loc))
+      if (!SM.isMacroArgExpansion(Loc))
+        Macro = Lexer::getImmediateMacroName(Loc, SM, Ctx.getLangOpts());
+    if (Macro != "FW_ASSERT")
       return false;
     const Expr *Cond = C->getCond()->IgnoreParenImpCasts();
     if (const auto *B = dyn_cast<CXXBoolLiteralExpr>(Cond))
@@ -615,7 +642,7 @@ private:
         return true;
       bool Acted = false;
       for (const CFGElement &E : *B)
-        if (auto CS = E.getAs<CFGStmt>(); CS && (IsAction(CS->getStmt()) || isUnreachableAssert(CS->getStmt())))
+        if (auto CS = E.getAs<CFGStmt>(); CS && (IsAction(CS->getStmt()) || isUnreachableAssert(CS->getStmt(), Ctx)))
           Acted = true;
       if (Acted)
         continue;

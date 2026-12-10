@@ -18,6 +18,12 @@ bool Drv::open(const char* path) {
     this->m_fd = fd;
     this->m_wide = fd;
     this->m_narrow = static_cast<short>(fd);
+    static const int INVALID = -1;   // ok: sentinel compared with the descriptor
+    if (fd == INVALID) { return false; }
+    int n = 0;                       // flagged: a counter, though compared with the descriptor
+    while (n < fd) { n++; }
+    int total = n;                   // flagged: copy of the counter
+    (void)total;
     int internal = 3;                // flagged
     this->m_copy = internal;
     long fuel = (path != nullptr) ? 1 : 2; // flagged

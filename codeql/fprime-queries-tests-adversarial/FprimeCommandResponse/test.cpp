@@ -60,4 +60,31 @@ struct Comp {
   void send(const Req& r);
   void external(FwOpcodeType op, U32 seq);
   void drop(FwOpcodeType op, U32 seq) { sink(1); }
+  struct Pair { Pair(FwOpcodeType o, U32 s); bool operator==(const Pair& other) const; void touch(); FwOpcodeType m_o; U32 m_s; };
+  struct Outer { Outer(const Pair& p); void noop(); Pair m_p; };
+  struct Agg { FwOpcodeType m_o; U32 m_s; };
+  void queueP(const Pair& p); void queue2(const Outer& o); void sinkv(const char* f, ...); void log_ACTIVITY_HI_Got(const Pair& p);
+  Pair makePair(FwOpcodeType o, U32 s);
+  Pair m_rec; Agg m_agg;
+#define MY_CHECK(cond) ((cond) ? (void)0 : swAssert())
+  void BA_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Pair p(opCode, cmdSeq); if (!m_busy) { queueP(p); } } // flagged: sent on one branch only
+  void BB_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_other = Pair(opCode, cmdSeq).m_o; } // flagged: one field read from the record
+  void BC_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Pair p(opCode, cmdSeq); m_other = p.m_o; } // flagged: one field read from the record
+  void BD_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { sinkv("%u", Pair(opCode, cmdSeq).m_o); } // flagged: a field is printed
+  void BE_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { if (Pair(opCode, cmdSeq) == m_rec) { return; } } // flagged: compared, not sent
+  void BF_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Outer(Pair(opCode, cmdSeq)).noop(); } // flagged: built, never sent
+  void BG_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { MY_CHECK(0); } // flagged: not FW_ASSERT
+  void BH_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Outer o(Pair(opCode, cmdSeq)); (void)o; } // flagged: dropped
+  void BI_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { (void)Outer(Pair(opCode, cmdSeq)); } // flagged: dropped
+  void BJ_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { log_ACTIVITY_HI_Got(Outer(Pair(opCode, cmdSeq)).m_p); } // flagged: event only
+  void BK_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Outer o(Pair(opCode, cmdSeq)); queue2(o); } // ok: wrapped record sent
+  void BL_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { queueP(Pair(static_cast<FwOpcodeType>(opCode), cmdSeq)); } // ok: cast argument
+  void BM_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Pair p(0, 0); p.m_o = opCode; p.m_s = cmdSeq; } // flagged: fields of a local that is dropped
+  void BN_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Agg a{opCode, cmdSeq}; m_agg = a; } // ok: aggregate stored in a member
+  void BO_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { queueP(makePair(opCode, cmdSeq)); } // flagged: a factory's effect is unknown
+  void BP_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Pair p(opCode, cmdSeq); Pair q = p; queueP(q); } // ok: copy sent
+  void BQ_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_rec = Pair(opCode, cmdSeq); } // ok: record stored in a member
+  void BR_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { if (m_busy) { queueP(Pair(opCode, cmdSeq)); } else { cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } } // ok
+  void BS_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_rec.m_o = opCode; this->m_rec.m_s = cmdSeq; } // ok: fields of a member record
+  void BT_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Pair p(opCode, cmdSeq); p.touch(); } // flagged: method on the record, not sent
 };

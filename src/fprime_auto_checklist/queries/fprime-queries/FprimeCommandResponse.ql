@@ -84,29 +84,66 @@ predicate directResponse(CmdHandler h, ControlFlowNode node) {
     )
   )
   or
-  // opCode and cmdSeq built together into a request record that is passed on
-  // to a call or stored in a member: it is queued or sent for a later
-  // response. A record that is built and dropped, or only reported in an
-  // event, does not count.
-  exists(ConstructorCall call | call = node |
-    call.getEnclosingFunction() = h and
-    call.getAnArgument() = h.getOpCodeParameter().getAnAccess() and
-    call.getAnArgument() = h.getCmdSeqParameter().getAnAccess() and
-    (
-      sentOn(call)
+  handOff(h, node)
+}
+
+/** Holds if `e` names a member of the object the enclosing function runs on (`m_x`, `this->m_x`, `this->m_rec.m_x`), not a field of a local. */
+predicate thisField(Expr e) {
+  e instanceof ImplicitThisFieldAccess
+  or
+  e.(FieldAccess).getQualifier() instanceof ThisExpr
+  or
+  thisField(e.(FieldAccess).getQualifier())
+}
+
+/**
+ * Holds if `e`, as a whole, is a request record holding both the opcode and
+ * the sequence number of `h`: a record built from the two parameters
+ * (constructor or braces), a record built around such a record, or a local
+ * variable initialized with one. A field read from a record is not.
+ */
+predicate requestValue(CmdHandler h, Expr e) {
+  e.getEnclosingFunction() = h and
+  (
+    exists(ConstructorCall c | c = e |
+      c.getAnArgument() = h.getOpCodeParameter().getAnAccess() and
+      c.getAnArgument() = h.getCmdSeqParameter().getAnAccess()
       or
-      exists(LocalVariable v | v.getInitializer().getExpr() = call and sentOn(v.getAnAccess()))
+      requestValue(h, c.getAnArgument())
     )
+    or
+    exists(ClassAggregateLiteral l | l = e |
+      l.getAFieldExpr(_) = h.getOpCodeParameter().getAnAccess() and
+      l.getAFieldExpr(_) = h.getCmdSeqParameter().getAnAccess()
+      or
+      requestValue(h, l.getAFieldExpr(_))
+    )
+    or
+    exists(LocalVariable v | e = v.getAnAccess() | requestValue(h, v.getInitializer().getExpr()))
   )
 }
 
-/** Holds if `e` is passed to a call other than an event or telemetry call, or assigned to a member. */
-predicate sentOn(Expr e) {
-  exists(Call outer | outer.getAnArgument().getAChild*() = e and outer != e |
-    not outer.getTarget().getName().regexpMatch("(log_|tlmWrite_).*")
+/**
+ * Holds if `node` hands a request record on: the record is an argument of a
+ * call (not an event or telemetry call, not an operator), or it is assigned to
+ * a member. The hand-off is the call or the assignment, not the construction,
+ * so a record sent on one branch only does not cover the other branch.
+ */
+predicate handOff(CmdHandler h, ControlFlowNode node) {
+  exists(Call c | c = node |
+    not c instanceof ConstructorCall and
+    requestValue(h, c.getAnArgument()) and
+    not c.(FunctionCall).getTarget().getName().regexpMatch("(log_|tlmWrite_).*") and
+    not c.(FunctionCall).getTarget() instanceof Operator
   )
   or
-  exists(Assignment a | a.getRValue().getAChild*() = e and a.getLValue() instanceof FieldAccess)
+  exists(Assignment a | a = node | thisField(a.getLValue()) and requestValue(h, a.getRValue()))
+  or
+  exists(FunctionCall c | c = node |
+    c.getTarget().hasName("operator=") and
+    thisField(c.getQualifier()) and
+    requestValue(h, c.getArgument(0))
+  )
 }
 
 /**
@@ -116,6 +153,7 @@ predicate sentOn(Expr e) {
 predicate fieldStore(ControlFlowNode node, Expr valueExpr, Field f) {
   exists(Assignment a | a = node |
     a.getRValue() = valueExpr and
+    thisField(a.getLValue()) and
     a.getLValue().(FieldAccess).getTarget() = f
   )
   or
@@ -136,8 +174,7 @@ predicate fieldStore(ControlFlowNode node, Expr valueExpr, Field f) {
  */
 predicate memberStore(CmdHandler h, Parameter p, Field f, ControlFlowNode node) {
   node.getControlFlowScope() = h and
-  fieldStore(node, p.getAnAccess(), f) and
-  h.getDeclaringType().getABaseClass*() = f.getDeclaringType()
+  fieldStore(node, p.getAnAccess(), f)
 }
 
 /**
@@ -164,12 +201,12 @@ predicate deferredCmdSeqStore(CmdHandler h, ControlFlowNode node) {
 
 /**
  * Holds if `node` is `FW_ASSERT(false, ...)` or `FW_ASSERT(0, ...)`: the
- * unreachable-code idiom. Execution does not continue past it, so a path
+ * unreachable-code idiom (only that macro: another of the same shape need not stop execution). Execution does not continue past it, so a path
  * through it owes no command response.
  */
 predicate unreachableAssert(ControlFlowNode node) {
   exists(ConditionalExpr c | c = node |
-    c.isInMacroExpansion() and
+    exists(MacroInvocation mi | mi.getMacroName() = "FW_ASSERT" and mi.getAnExpandedElement() = c) and
     c.getCondition().(Literal).getValue() = "0" and
     c.getElse() instanceof Call
   )

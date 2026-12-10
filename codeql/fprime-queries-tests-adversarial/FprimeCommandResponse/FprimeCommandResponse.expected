@@ -17,3 +17,16 @@
 | test.cpp:54:8:54:20 | AL_cmdHandler | Command handler AL_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
 | test.cpp:57:8:57:20 | AO_cmdHandler | Command handler AO_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
 | test.cpp:58:8:58:20 | AP_cmdHandler | Command handler AP_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:70:8:70:20 | BA_cmdHandler | Command handler BA_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:71:8:71:20 | BB_cmdHandler | Command handler BB_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:72:8:72:20 | BC_cmdHandler | Command handler BC_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:73:8:73:20 | BD_cmdHandler | Command handler BD_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:74:8:74:20 | BE_cmdHandler | Command handler BE_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:75:8:75:20 | BF_cmdHandler | Command handler BF_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:76:8:76:20 | BG_cmdHandler | Command handler BG_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:77:8:77:20 | BH_cmdHandler | Command handler BH_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:78:8:78:20 | BI_cmdHandler | Command handler BI_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:79:8:79:20 | BJ_cmdHandler | Command handler BJ_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:82:8:82:20 | BM_cmdHandler | Command handler BM_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:84:8:84:20 | BO_cmdHandler | Command handler BO_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:89:8:89:20 | BT_cmdHandler | Command handler BT_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |

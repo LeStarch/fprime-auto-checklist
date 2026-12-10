@@ -405,8 +405,9 @@ private:
       seed();
       for (unsigned Iter = 0; Iter < 8 && propagate(); ++Iter) {
       }
+      sentinels();
     }
-    bool isExternal(const NamedDecl *D) const { return External.count(key(D)); }
+    bool isExternal(const NamedDecl *D) const { return External.count(key(D)) || Sentinels.count(key(D)); }
 
   private:
     ASTContext &Ctx;
@@ -416,6 +417,9 @@ private:
     llvm::SmallVector<const ReturnStmt *, 128> Returns;
     llvm::SmallVector<const ValueDecl *, 256> Vars; // variables, parameters and data members
     std::set<const Decl *> External;
+    // Constants compared with an external value.  Exempt, but not a source: a counter compared
+    // with a descriptor, and whatever is copied from it, is the repository's own choice of type.
+    std::set<const Decl *> Sentinels;
 
     // Parameters are one entity across declaration and definition.
     static const Decl *key(const NamedDecl *D) {
@@ -508,13 +512,6 @@ private:
           if (externalValue(A) || (initOf(V) == A && A->getBeginLoc().isMacroID() &&
                                    SM.isInSystemHeader(SM.getSpellingLoc(A->getBeginLoc()))))
             External.insert(key(V));
-        for (const BinaryOperator *B : Ops)
-          if (B->isComparisonOp()) {
-            bool Mine = accessedDecl(B->getLHS()->IgnoreParenCasts()) == V ||
-                        accessedDecl(B->getRHS()->IgnoreParenCasts()) == V;
-            if (Mine && (carriesExternal(B->getLHS()) || carriesExternal(B->getRHS())))
-              External.insert(key(V));
-          }
       }
       for (const CallExpr *C : Calls) {
         const FunctionDecl *Callee = C->getDirectCallee();
@@ -544,13 +541,6 @@ private:
             if (const ValueDecl *V2 = variable(accessedDecl(B->getLHS()->IgnoreParenCasts()));
                 V2 && External.count(key(V2)))
               Ext = true;
-          if (B->isComparisonOp()) {
-            const ValueDecl *L = accessedDecl(B->getLHS()->IgnoreParenCasts());
-            const ValueDecl *Rr = accessedDecl(B->getRHS()->IgnoreParenCasts());
-            const ValueDecl *Other = L == V ? Rr : Rr == V ? L : nullptr;
-            if (Other && Other != V && variable(Other) && External.count(key(Other)))
-              Ext = true;
-          }
         }
         for (const ValueDecl *V2 : Vars)
           if (V2 != V && External.count(key(V2)) && initOf(V2) &&
@@ -575,6 +565,24 @@ private:
           External.insert(key(V));
       }
       return External.size() != Before;
+    }
+    void sentinels() {
+      for (const ValueDecl *V : Vars) {
+        if (!V->getType().getNonReferenceType().isConstQualified())
+          continue;
+        for (const BinaryOperator *B : Ops) {
+          if (!B->isComparisonOp())
+            continue;
+          const ValueDecl *L = accessedDecl(B->getLHS()->IgnoreParenCasts());
+          const ValueDecl *Rr = accessedDecl(B->getRHS()->IgnoreParenCasts());
+          if (L != V && Rr != V)
+            continue;
+          const ValueDecl *Other = L == V ? Rr : L;
+          if (carriesExternal(B->getLHS()) || carriesExternal(B->getRHS()) ||
+              (Other && Other != V && variable(Other) && External.count(key(Other))))
+            Sentinels.insert(key(V));
+        }
+      }
     }
   };
 };

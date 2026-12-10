@@ -140,7 +140,7 @@ predicate carriesExternalValue(Expr e) {
  *   function whose corresponding parameter is externally dictated (an fd
  *   out-parameter chain, e.g. `setupLineHandle(..., int& fd)`).
  */
-predicate externalApiDeclaration(Declaration d) {
+predicate dictatedByExternalApi(Declaration d) {
   exists(Variable v | v = d | isExternalValueExpr(getAnAssignedExpr(v)))
   or
   exists(FunctionCall c, Variable v | v = d and externalFunction(c.getTarget()) |
@@ -161,30 +161,43 @@ predicate externalApiDeclaration(Declaration d) {
     mi.getExpr() = v.getInitializer().getExpr()
   )
   or
-  exists(Variable v, Variable v2 | v = d and externalApiDeclaration(v2) |
+  exists(Variable v, Variable v2 | v = d and dictatedByExternalApi(v2) |
     getAnAssignedExpr(v2) = v.getAnAccess()
   )
   or
   // a variable that stores a copy of an externally dictated one (e.g. the
   // member `m_fd = fd` where `fd` came from `::open`, `plainLen = len` where
   // `len` was filled in by the external call)
-  exists(Variable v, Variable v2 | v = d and externalApiDeclaration(v2) |
+  exists(Variable v, Variable v2 | v = d and dictatedByExternalApi(v2) |
     getAnAssignedExpr(v) = v2.getAnAccess() and
     // same type only: a widened or narrowed copy is the repository's own choice
     v.getUnspecifiedType().stripTopLevelSpecifiers() = v2.getUnspecifiedType().stripTopLevelSpecifiers()
   )
   or
-  exists(Variable v, ComparisonOperation cmp | v = d and cmp.getAnOperand() = v.getAnAccess() |
-    carriesExternalValue(cmp.getAnOperand())
-    or
-    exists(Variable v2 | externalApiDeclaration(v2) and cmp.getAnOperand() = v2.getAnAccess() and v2 != v)
-  )
-  or
   exists(FunctionCall c, int i, Variable v |
-    v = d and externalApiDeclaration(c.getTarget().getParameter(i))
+    v = d and dictatedByExternalApi(c.getTarget().getParameter(i))
   |
     c.getArgument(i) = v.getAnAccess() or
     c.getArgument(i).(AddressOfExpr).getOperand() = v.getAnAccess()
+  )
+}
+
+/**
+ * Holds if `d` is externally dictated (see `dictatedByExternalApi`), or is a
+ * constant compared with an externally dictated value (a sentinel such as
+ * `INVALID_FILE_DESCRIPTOR`). A sentinel is exempt but is not a source: a
+ * counter compared with a descriptor, and whatever is copied from it, is the
+ * repository's own choice of type.
+ */
+predicate externalApiDeclaration(Declaration d) {
+  dictatedByExternalApi(d)
+  or
+  exists(Variable v, ComparisonOperation cmp |
+    v = d and cmp.getAnOperand() = v.getAnAccess() and v.getType().isConst()
+  |
+    carriesExternalValue(cmp.getAnOperand())
+    or
+    exists(Variable v2 | dictatedByExternalApi(v2) and cmp.getAnOperand() = v2.getAnAccess() and v2 != v)
   )
 }
 
