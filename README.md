@@ -116,6 +116,28 @@ in this mode contacts the network; wrap it in `unshare -rn`/`--network none`
 for belt-and-braces.  The plugin must be loaded by the clang-tidy of the LLVM
 major it was built against (15 tested).
 
+### Suppressing a finding in source
+
+A finding judged not to be a defect is marked in the source, on the line
+directly above it, and only in this form:
+
+```cpp
+// NOLINTNEXTLINE(fprime-loop-bounds): bounded by the size of m_table
+```
+
+The check name must be exact (several may be listed, comma-separated; no
+globs, no empty list) and the reason after the colon is required (10
+characters or more).  A suppressed finding is not dropped: it is written to
+the SARIF with `suppressions: [{kind: inSource, justification}]`, does not
+count against its row, and is listed in the row's note
+("`<rule>` 1 suppressed in source: file:line (reason)").  Every other
+`NOLINT` form that would cover a check the tool runs (trailing `NOLINT`,
+`NOLINTBEGIN`/`NOLINTEND`, no check name, a glob, no reason) suppresses
+nothing and is reported as `cpp/fprime/suppression-format` under row 3.37, as
+is a suppression whose check reports nothing on the next line.  The tool
+hides `NOLINT` from clang-tidy through a VFS overlay and applies the
+suppressions itself; the sources are not modified.
+
 Convergence with CodeQL is tested three ways: `tests/test_convergence.py` runs
 every vendored CodeQL fixture (`codeql/fprime-queries-tests/*/test.cpp`)
 through the matching check and requires the same flagged lines (43/43); the

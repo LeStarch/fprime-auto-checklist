@@ -40,6 +40,9 @@ class Finding:
     line: int
     message: str
 
+    #: Reason given by the in-source suppression; None for a standing finding.
+    reason: Optional[str] = None
+
     def __str__(self) -> str:
         return f"{self.file}:{self.line} {self.message}"
 
@@ -54,6 +57,8 @@ class CodeqlEvidence:
     findings: Dict[str, List[Finding]] = field(default_factory=dict)
     rules_run: List[str] = field(default_factory=list)
     autocode_findings: int = 0
+    #: Findings suppressed in source (NOLINTNEXTLINE with a reason), per rule; never counted as findings.
+    suppressed: Dict[str, List[Finding]] = field(default_factory=dict)
 
 
 #: Who decided a row: the tool, a reviewer (a row the tool left at REVIEW), or a reviewer overriding the tool.
@@ -100,9 +105,19 @@ def _codeql_outcome(ev: Evidence, codeql: CodeqlEvidence) -> tuple:
     if ev.ref not in codeql.rules_run:
         return UNCHECKED, [f"{codeql.tool} `{ev.ref}` was not part of the analysis"]
     findings = codeql.findings.get(ev.ref, [])
+    # The suppression note comes first so that trimming a long finding list never drops it.
+    hidden = suppression_note(ev.ref, codeql.suppressed.get(ev.ref, []))
     if findings:
-        return NO, [f"`{ev.ref}` {f}" for f in findings]
-    return YES, [f"`{ev.ref}` 0 findings"]
+        return NO, hidden + [f"`{ev.ref}` {f}" for f in findings]
+    return YES, hidden + [f"`{ev.ref}` 0 findings"]
+
+
+def suppression_note(rule: str, suppressed: List[Finding]) -> List[str]:
+    """One note listing every finding of ``rule`` suppressed in source, with its reason."""
+    if not suppressed:
+        return []
+    listed = "; ".join(f"{f.file}:{f.line} ({f.reason})" for f in suppressed)
+    return [f"`{rule}` {len(suppressed)} suppressed in source: {listed}"]
 
 
 def _combine(outcomes: List[str]) -> str:
