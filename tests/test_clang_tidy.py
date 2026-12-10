@@ -392,3 +392,105 @@ def test_end_to_end_with_the_real_plugin(tmp_path):
     fmt = [r for r in sarif["runs"][0]["results"] if r["ruleId"] == ct.SUPPRESSION_RULE]
     assert len(fmt) == 1 and fmt[0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 4
     assert "NOLINT" in source.read_text()  # the source itself is untouched
+
+
+# --- regressions: a NOLINT must never make a finding vanish -------------------------------
+
+
+def _analyze(root, files, module="Mod"):
+    """Write ``files`` under ``root`` and analyze root/Mod; returns {rule id: [lines]} and suppressed lines."""
+    try:
+        plugin = ct.find_plugin(None)
+        ct.find_clang_tidy(None, plugin)
+    except ct.ClangTidyError:
+        pytest.skip("fprime clang-tidy plugin not built")
+    real = root.resolve()
+    for name, text in files.items():
+        (real / name).parent.mkdir(parents=True, exist_ok=True)
+        (real / name).write_text(text, encoding="utf-8")
+    source = root / module / "A.cpp"
+    compdb = real / "compile_commands.json"
+    compdb.write_text(
+        json.dumps([{"directory": str(root), "command": f"clang++ -I{root} -c {source}", "file": str(source)}])
+    )
+    work = real / "work"
+    work.mkdir(exist_ok=True)
+    sarif = json.loads(ct.analyze(root, root / module, work, compile_commands=compdb).read_text())
+    found, suppressed = {}, []
+    for r in sarif["runs"][0]["results"]:
+        line = r["locations"][0]["physicalLocation"]["region"]["startLine"]
+        if r.get("suppressions"):
+            suppressed.append((r["ruleId"], line))
+        else:
+            found.setdefault(r["ruleId"], []).append(line)
+    assert not sarif["runs"][0]["invocations"][0].get("toolExecutionNotifications")  # every TU parsed
+    return found, suppressed
+
+
+def test_module_reached_through_a_symlink(tmp_path):
+    (tmp_path / "root").mkdir()
+    link = tmp_path / "root_link"
+    link.symlink_to(tmp_path / "root")
+    found, suppressed = _analyze(
+        link,
+        {
+            "Mod/A.cpp": "long f(long x) {\n"
+            "    // NOLINTNEXTLINE(fprime-magic-numbers): value fixed by the standard\n"
+            "    long a = x + 1234;\n"
+            "    return a + 2345; // NOLINT(fprime-magic-numbers)\n"
+            "}\n"
+        },
+    )
+    assert found["cpp/fprime/magic-numbers"] == [4]
+    assert suppressed == [("cpp/fprime/magic-numbers", 3)]
+    assert found[ct.SUPPRESSION_RULE] == [4]  # the trailing NOLINT only; the valid one is not "unused"
+
+
+@pytest.mark.parametrize("comment", ["// NOLINT", "/* NOLINT */"])
+def test_nolint_in_a_header_outside_the_module_hides_nothing(tmp_path, comment):
+    files = {"Mod/A.cpp": '#include "Ext/M.hpp"\nlong f(long x, long y) {\n    long a = ADD(x, y);\n    return a;\n}\n'}
+    baseline, _ = _analyze(tmp_path / "a", {**files, "Ext/M.hpp": "#define ADD(a, b) ((a) + (b))\n"})
+    found, suppressed = _analyze(tmp_path / "b", {**files, "Ext/M.hpp": f"#define ADD(a, b) ((a) + (b)) {comment}\n"})
+    assert baseline and found == baseline and suppressed == []
+
+
+def test_identifier_containing_nolint_compiles_and_is_not_a_directive(tmp_path):
+    found, suppressed = _analyze(
+        tmp_path,
+        {
+            "Ext/M.hpp": "#define MY_NOLINT_FLAG 1\n",
+            "Mod/A.cpp": '#include "Ext/M.hpp"\nlong f(long x) {\n    long MY_NOLINT = x + MY_NOLINT_FLAG;\n'
+            "    return MY_NOLINT + 1234;\n}\n",
+        },
+    )
+    assert found.get("cpp/fprime/magic-numbers") == [4] and suppressed == []
+    assert ct.SUPPRESSION_RULE not in found
+
+
+def test_only_a_line_comment_is_a_directive(tmp_path):
+    text = (
+        "long f(long x) {\n"
+        '    const char* s = "// NOLINTNEXTLINE(fprime-magic-numbers): value fixed by the standard";\n'
+        "    long a = x + 1234;\n"
+        "    /* NOLINTNEXTLINE(fprime-magic-numbers): value fixed by the standard */\n"
+        "    long b = x + 2345;\n"
+        '    const char* r = R"x(\n'
+        "// NOLINTNEXTLINE(fprime-magic-numbers): value fixed by the standard\n"
+        ')x"; long c = x + 3456;\n'
+        "    return a + b + c + (s != r);\n"
+        "}\n"
+    )
+    standing, suppressed, issues = _apply(
+        _module(tmp_path, text), [("fprime-magic-numbers", 3), ("fprime-magic-numbers", 5), ("fprime-magic-numbers", 8)]
+    )
+    assert [line for _, line in standing] == [3, 5, 8] and suppressed == {}
+    assert [line for line, _ in issues] == [4] and "block comment" in issues[0][1]
+    found, suppressed = _analyze(tmp_path / "e2e", {"Mod/A.cpp": text})
+    assert found["cpp/fprime/magic-numbers"] == [3, 5, 8] and suppressed == []
+
+
+def test_comment_spans_skip_literals():
+    text = 'a = "//x"; // one\nb = \'"\'; /* two\n three */ c = 1\'000; // four\n'
+    spans = ct.comment_spans(text)
+    got = {n: [(text.split("\n")[n - 1][s:e], k) for s, e, k in v] for n, v in spans.items()}
+    assert got == {1: [("// one", "line")], 2: [("/* two", "block")], 3: [(" three */", "block"), ("// four", "line")]}

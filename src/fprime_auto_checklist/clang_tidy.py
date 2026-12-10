@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -296,42 +297,176 @@ def _module_files(module: Path) -> List[Path]:
     return sorted(p for p in module.rglob("*") if p.suffix in suffixes and p.is_file())
 
 
-def nolint_overlay(module: Path, work_dir: Path) -> Optional[Path]:
-    """A clang VFS overlay in which no module file carries a NOLINT comment.
+def included_files(compile_commands: Path, sources: Sequence[Path], log: Optional[Path] = None) -> List[Path]:
+    """Every file the translation units read (``-M`` on each compile command), as the compiler names it.
 
-    Each module file containing ``NOLINT`` is copied with the marker defaced (same length,
-    so locations are unchanged) and mapped over the original, which is not modified.
-    clang-tidy then reports every finding and ``apply_suppressions`` decides which stand.
-    Returns None when the module has no NOLINT at all.
+    Paths are absolute and lexically normalized but not resolved: clang looks a file up in
+    the VFS overlay under the name it was asked for, so a symlinked path must stay as is.
+    A translation unit whose dependency run fails contributes nothing (noted in ``log``).
     """
-    module = module.resolve()
-    out_dir = work_dir / "nolint-overlay"
-    by_dir: Dict[str, List[dict]] = {}
-    count = 0
-    for path in _module_files(module):
+    wanted = {s.resolve() for s in sources}
+    found: Dict[str, None] = {}
+    notes: List[str] = []
+    try:
+        entries = json.loads(compile_commands.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        entries = []
+    jobs = []
+    for entry in entries:
         try:
-            data = path.read_bytes()
+            directory = Path(entry.get("directory", "."))
+            file = Path(entry["file"])
+            file = file if file.is_absolute() else directory / file
+            if file.resolve() not in wanted:
+                continue
+            args = list(entry["arguments"]) if "arguments" in entry else shlex.split(entry["command"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        cmd: List[str] = []
+        skip = False
+        for arg in args:
+            if skip:
+                skip = False
+            elif arg in ("-o", "-MF", "-MT", "-MQ"):
+                skip = True
+            elif arg in ("-c", "-MD", "-MMD", "-MP") or arg.startswith(("-o", "-MF", "-MT", "-MQ")):
+                pass
+            else:
+                cmd.append(arg)
+        jobs.append((file, directory, cmd + ["-M", "-MT", "x", "-w"]))
+
+    def one(job):
+        file, directory, cmd = job
+        try:
+            proc = subprocess.run(cmd, cwd=str(directory), capture_output=True, text=True, check=False)
+        except OSError as exc:
+            return job, None, str(exc)
+        return job, proc.stdout if proc.returncode == 0 else None, proc.stderr
+
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
+        for (file, directory, cmd), out, err in pool.map(one, jobs):
+            found[os.path.normpath(str(file))] = None
+            if out is None:
+                notes.append(f"include scan failed for {file}: {' '.join(cmd)}\n{err}")
+                continue
+            for name in shlex.split(out.replace("\\\n", " ").split(":", 1)[-1]):
+                found[os.path.normpath(os.path.join(str(directory), name))] = None
+    if log is not None and notes:
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(notes) + "\n")
+    return [Path(f) for f in found]
+
+
+def nolint_overlay(module: Path, work_dir: Path, files: Iterable[Path] = ()) -> Optional[Path]:
+    """A clang VFS overlay in which no file carries the text ``NOLINT``.
+
+    clang-tidy honours ``NOLINT`` wherever it appears on a line (a comment in any header,
+    a string, part of an identifier).  Each file of the module and of ``files`` (everything
+    the translation units include) that contains it is copied with the marker defaced and
+    mapped over the original, which is not modified.  The replacement has the same length,
+    so locations are unchanged, and is applied to every file, so an identifier containing
+    the marker is renamed consistently.  clang-tidy then reports every finding and
+    ``apply_suppressions`` decides which stand.  A file is mapped under the name it was
+    given and under its resolved path.  Returns None when no file has a NOLINT at all.
+    """
+    out_dir = work_dir / "nolint-overlay"
+    by_dir: Dict[str, Dict[str, dict]] = {}
+    copies: Dict[str, str] = {}
+    names: Dict[str, None] = {}
+    for path in list(_module_files(module)) + list(_module_files(module.resolve())) + list(files):
+        names[os.path.normpath(os.path.abspath(str(path)))] = None
+    for name in names:
+        try:
+            real = os.path.realpath(name)
+            if real not in copies:
+                data = Path(real).read_bytes()
+                if b"NOLINT" not in data:
+                    copies[real] = ""
+                else:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    copy = out_dir / f"{len(copies)}-{os.path.basename(real)}"
+                    copy.write_bytes(data.replace(b"NOLINT", _NOLINT_HIDDEN))
+                    copies[real] = str(copy.resolve())
         except OSError:
             continue
-        if b"NOLINT" not in data:
+        if not copies[real]:
             continue
-        out_dir.mkdir(parents=True, exist_ok=True)
-        copy = out_dir / f"{count}-{path.name}"
-        copy.write_bytes(data.replace(b"NOLINT", _NOLINT_HIDDEN))
-        by_dir.setdefault(str(path.parent), []).append(
-            {"name": path.name, "type": "file", "external-contents": str(copy.resolve())}
-        )
-        count += 1
+        for alias in (name, real):
+            by_dir.setdefault(os.path.dirname(alias), {})[os.path.basename(alias)] = {
+                "name": os.path.basename(alias), "type": "file", "external-contents": copies[real]
+            }
     if not by_dir:
         return None
     overlay = out_dir / "overlay.yaml"
     doc = {
         "version": 0,
         "use-external-names": False,
-        "roots": [{"name": d, "type": "directory", "contents": c} for d, c in sorted(by_dir.items())],
+        "roots": [
+            {"name": d, "type": "directory", "contents": [c[k] for k in sorted(c)]} for d, c in sorted(by_dir.items())
+        ],
     }
     overlay.write_text(json.dumps(doc, indent=1), encoding="utf-8")
     return overlay
+
+
+def comment_spans(text: str) -> Dict[int, List[Tuple[int, int, str]]]:
+    """Per 1-based line, the (start, end, kind) column spans that are comment text.
+
+    ``kind`` is "line" for a ``//`` comment and "block" for ``/* */``.  String, character
+    and raw-string literals are skipped, so a ``//`` inside one is not a comment.
+    """
+    spans: Dict[int, List[Tuple[int, int, str]]] = {}
+    i, n, line, bol = 0, len(text), 1, 0
+
+    def add(start: int, end: int, kind: str) -> None:
+        nonlocal line, bol
+        pos = start
+        while True:
+            nl = text.find("\n", pos, end)
+            stop = end if nl < 0 else nl
+            spans.setdefault(line, []).append((pos - bol, stop - bol, kind))
+            if nl < 0:
+                return
+            line, bol, pos = line + 1, nl + 1, nl + 1
+
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line, bol, i = line + 1, i + 1, i + 1
+        elif text.startswith("//", i):
+            end = i
+            while True:  # a backslash-newline continues a line comment
+                nl = text.find("\n", end)
+                end = n if nl < 0 else nl
+                if nl < 0 or not text[:nl].rstrip(" \t\r").endswith("\\"):
+                    break
+                end = nl + 1
+            add(i, end, "line")
+            i = end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            add(i, end, "block")
+            i = end
+        elif c == '"' and i and text[i - 1] == "R" and (i < 2 or not (text[i - 2].isalnum() or text[i - 2] == "_") or text[i - 2] in "uUL8"):
+            paren = text.find("(", i)
+            close = -1 if paren < 0 else text.find(")" + text[i + 1 : paren] + '"', paren)
+            end = n if close < 0 else close + (paren - i) + 1
+            line += text.count("\n", i, end)
+            if "\n" in text[i:end]:
+                bol = text.rfind("\n", i, end) + 1
+            i = end
+        elif c in "\"'":
+            if c == "'" and i and text[i - 1].isalnum() and i + 1 < n and text[i + 1].isalnum():
+                i += 1  # digit separator (1'000)
+                continue
+            j = i + 1
+            while j < n and text[j] != c and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            i = min(j + 1, n) if j < n and text[j] == c else j
+        else:
+            i += 1
+    return spans
 
 
 def _covers(names: Optional[List[str]], check: str) -> bool:
@@ -384,10 +519,15 @@ def apply_suppressions(
             continue
         if "NOLINT" not in text:
             continue
-        for number, line in enumerate(text.splitlines(), start=1):
+        spans = comment_spans(text)
+        for number, line in enumerate(text.split("\n"), start=1):
             for m in re.finditer(r"NOLINT", line):
-                d = _NOLINT.match(line, m.start())
-                if d is None or (m.start() and line[m.start() - 1].isalnum()):
+                # only comment text is a directive: a string or an identifier is not
+                span = next((sp for sp in spans.get(number, []) if sp[0] <= m.start() < sp[1]), None)
+                if span is None:
+                    continue
+                d = _NOLINT.match(line[: span[1]], m.start())
+                if d is None:
                     continue
                 kind = d.group("kind") or ""
                 names = (
@@ -400,6 +540,10 @@ def apply_suppressions(
                     continue
                 col = m.start() + 1
                 exact = [n for n in (names or []) if n in tool]
+                if span[2] != "line":
+                    issue(path, number, col, f"NOLINT{kind} in a block comment is not an accepted suppression for "
+                          f"{_some(covered)}; use `// NOLINTNEXTLINE(<check>): <reason>` on the line above the finding.")
+                    continue
                 if kind != "NEXTLINE":
                     issue(path, number, col, f"NOLINT{kind} is not an accepted suppression for "
                           f"{_some(covered)}; use `// NOLINTNEXTLINE(<check>): <reason>` on the line above the finding.")
@@ -635,7 +779,7 @@ def analyze(
         checks=checks_argument(rule_list),
         jobs=jobs,
         failures=failed,
-        overlay=nolint_overlay(module_abs, work_dir),
+        overlay=nolint_overlay(module, work_dir, included_files(compdb, sources, work_dir / "include-scan.log")),
     )
     diags, suppressed, issues = apply_suppressions(
         all_diags, module_abs, check_to_rule(rule_list), report_unused=not failed
