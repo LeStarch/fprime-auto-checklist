@@ -159,6 +159,11 @@ def grade_sdd(
     headed = [s for s in _split_sections(lines) if s.title != "(preamble)"]
     body = headed[1:]  # sections after the document title heading
     intro = body[0] if body else None
+    # An introduction written directly under the title heading (no heading
+    # of its own) counts as the intro, so Requirements may follow it.
+    if headed and headed[0].filled(thresholds):
+        intro = headed[0]
+        body = headed
     filled = [s for s in body if s.filled(thresholds)]
     total_words = sum(s.prose_words for s in body)
     placeholder_hits = sum(s.placeholder_hits for s in body)
