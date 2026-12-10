@@ -55,6 +55,8 @@ class BuildContext:
     auto_targets: Set[str] = field(default_factory=set)
     cache: Optional[Path] = None
     project: Optional[Path] = None
+    graph: Optional[dict] = None  # link graph of the cache, loaded on first use
+    fpp_cache_of: dict = field(default_factory=dict)
 
 
 def _module_rel(path: Path, ctx: BuildContext) -> Optional[str]:
@@ -127,24 +129,68 @@ def load_build_context(build_cache: Optional[Path], module_dir: Path) -> BuildCo
     fpp_cache = next((c for c in fpp_caches if c.is_dir()), None)
     if fpp_cache is None:
         return ctx
-    ctx.auto_targets |= _fpp_targets(fpp_cache, ctx)
-    # What CMake links for those: an automatic dependency brings its own dependencies.
-    # An INTERFACE module has no entry in the link graph; its FPP cache stands in for it.
-    graph = link_graph(ctx.cache)
-    fpp_cache_of = {}
-    for found in ctx.cache.rglob("fpp-cache"):
-        parts = found.parent.relative_to(ctx.cache).parts
-        fpp_cache_of["_".join(parts[1:] if parts[:1] == ("F-Prime",) else parts)] = found
-    pending = list(ctx.auto_targets | _IMPLICIT_TARGETS)
+    ctx.auto_targets = linked_closure(ctx, _fpp_targets(fpp_cache, ctx) | _IMPLICIT_TARGETS) - _IMPLICIT_TARGETS
+    return ctx
+
+
+def linked_closure(ctx: BuildContext, targets: Set[str]) -> Set[str]:
+    """``targets`` plus everything CMake links for them, transitively.
+
+    An INTERFACE module has no entry in the link graph; its FPP cache stands in for it.
+    """
+    if ctx.cache is None:
+        return set(targets)
+    if ctx.graph is None:
+        ctx.graph = link_graph(ctx.cache)
+        ctx.fpp_cache_of = {}
+        for found in ctx.cache.rglob("fpp-cache"):
+            parts = found.parent.relative_to(ctx.cache).parts
+            ctx.fpp_cache_of["_".join(parts[1:] if parts[:1] == ("F-Prime",) else parts)] = found
+    closure = set(targets)
+    pending = list(targets)
     while pending:
         target = pending.pop()
-        linked = set(graph.get(target, ()))
-        if target in fpp_cache_of:
-            linked |= _fpp_targets(fpp_cache_of[target], ctx)
-        for name in linked - ctx.auto_targets:
-            ctx.auto_targets.add(name)
+        linked = set(ctx.graph.get(target, ()))
+        if target in ctx.fpp_cache_of:
+            linked |= _fpp_targets(ctx.fpp_cache_of[target], ctx)
+        for name in linked - closure:
+            closure.add(name)
             pending.append(name)
-    return ctx
+    return closure
+
+
+def linked_by_cmake(ctx: BuildContext, module_dir: Path, cmake_text: str) -> Set[str]:
+    """Targets the module already links: its own target and every target its CMake
+    files name, each with its transitive link dependencies."""
+    if ctx.cache is None:
+        return set()
+    named = set(re.findall(r"[A-Za-z_]\w*", cmake_text))
+    parts = module_dir.resolve().parts
+    named |= {"_".join(parts[i:]) for i in range(len(parts))}
+    linked_closure(ctx, set())  # loads the graph
+    directories = target_directories(ctx.cache)
+    known = set(ctx.graph) | set(ctx.fpp_cache_of) | set().union(*directories.values())
+    linked = linked_closure(ctx, named & known)
+    # A directory whose targets are named otherwise (Os/Posix builds Os_File_Posix, ...)
+    # counts as linked when one of the targets built in it is.
+    return linked | {name for name, built in directories.items() if built & linked}
+
+
+_NINJA_OBJECT = re.compile(r"^build (?:F-Prime/)?(\S+)/CMakeFiles/(\w+)\.dir/")
+
+
+def target_directories(cache: Path) -> dict:
+    """Module directory name (``Os_Posix``) -> targets with objects built in it."""
+    built: dict = {}
+    try:
+        with open(cache / "build.ninja", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                match = _NINJA_OBJECT.match(line)
+                if match:
+                    built.setdefault(match.group(1).replace("/", "_"), set()).add(match.group(2))
+    except OSError:
+        return {}
+    return built
 
 
 def _fpp_targets(fpp_cache: Path, ctx: BuildContext) -> Set[str]:
@@ -323,7 +369,10 @@ def main(argv=None) -> int:
 
     failures = []
     if skipped_reason is None:
+        linked = linked_by_cmake(ctx, args.module, cmake_text)
         for dep, example in sorted(deps_needed.items()):
+            if dep.replace("/", "_") in linked:
+                continue  # already linked through another dependency
             if not declared_in_cmake(dep, cmake_text):
                 failures.append(
                     f"dependency '{dep}' (from #include \"{example}\") is not declared "

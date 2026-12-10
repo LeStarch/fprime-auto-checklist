@@ -218,3 +218,49 @@ def test_fpp_cache_of_an_automatic_interface_module_stands_in_for_its_links(tmp_
     time_cache.mkdir(parents=True)
     (time_cache / "framework.txt").write_text("Fw_Com\n")
     assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) == 0
+
+
+def test_dependency_linked_through_a_declared_target_counts_as_declared(tmp_path, capsys):
+    from fprime_auto_checklist.checks import check_include_dependencies, check_ut_include_dependencies
+
+    module = _dep_project(tmp_path)
+    cache = tmp_path / "build-fprime-automatic-native"
+    prefix = "cmake_object_order_depends_target_"
+    (cache / "build.ninja").write_text(f"build {prefix}Svc_Other: phony || {prefix}Fw_Com\n")
+    for check in (check_include_dependencies, check_ut_include_dependencies):
+        (module / "CMakeLists.txt").write_text("register_fprime_module(DEPENDS Svc_Unrelated)\n")
+        assert check.main(["--module", str(module), "--build-cache", str(cache)]) != 0
+        (module / "CMakeLists.txt").write_text("register_fprime_module(DEPENDS Svc_Other)\n")
+        assert check.main(["--module", str(module), "--build-cache", str(cache)]) == 0
+        capsys.readouterr()
+    # The module's own target: CMake already links Fw_Com for it.
+    (module / "CMakeLists.txt").write_text("")
+    (cache / "build.ninja").write_text(f"build {prefix}Svc_Dev: phony || {prefix}Fw_Com\n")
+    assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) == 0
+
+
+def test_ut_include_owned_by_no_module_is_not_a_dependency(tmp_path, capsys):
+    from fprime_auto_checklist.checks import check_ut_include_dependencies
+
+    module = _dep_project(tmp_path)
+    (tmp_path / "TestUtils").mkdir()
+    (tmp_path / "TestUtils" / "Rules.hpp").write_text("")
+    (tmp_path / "Svc" / "TestUtils").mkdir()
+    (tmp_path / "Svc" / "TestUtils" / "CMakeLists.txt").write_text("")
+    (module / "test" / "ut" / "DevTester.cpp").write_text('#include "TestUtils/Rules.hpp"\n')
+    cache = tmp_path / "build-fprime-automatic-native"
+    assert check_ut_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) == 0
+
+
+def test_directory_counts_as_linked_through_a_target_built_in_it(tmp_path):
+    from fprime_auto_checklist.checks import check_include_dependencies
+
+    module = _dep_project(tmp_path)
+    cache = tmp_path / "build-fprime-automatic-native"
+    (cache / "build.ninja").write_text(
+        "build F-Prime/Fw/Com/CMakeFiles/Fw_Com_Impl.dir/ComBuffer.cpp.o: CXX_COMPILER x\n"
+    )
+    (module / "CMakeLists.txt").write_text("register_fprime_module(DEPENDS Fw_Com_Impl)\n")
+    assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) == 0
+    (module / "CMakeLists.txt").write_text("register_fprime_module(DEPENDS Fw_Other)\n")
+    assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) != 0

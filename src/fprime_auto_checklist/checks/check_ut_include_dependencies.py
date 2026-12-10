@@ -22,7 +22,9 @@ from .check_include_dependencies import (
     declared_in_cmake,
     dependency_of,
     is_reportable_dependency,
+    linked_by_cmake,
     load_build_context,
+    resolve_dependency,
 )
 
 
@@ -40,7 +42,8 @@ def main(argv=None) -> int:
         help="F Prime build cache: treats FPP-derived dependencies of the module under test as declared",
     )
     args = parser.parse_args(argv)
-    provided = _IMPLICIT_TARGETS | load_build_context(args.build_cache, args.module).auto_targets
+    ctx = load_build_context(args.build_cache, args.module)
+    provided = _IMPLICIT_TARGETS | ctx.auto_targets
 
     cmake_path = args.module / args.cmake
     sources = test_sources(args.module)
@@ -60,6 +63,10 @@ def main(argv=None) -> int:
 
     deps_needed = {}
     for include in includes_of(sources):
+        if resolve_dependency(include, ctx) is None and any(
+            (d / include).is_file() for d in ctx.include_dirs
+        ):
+            continue  # a header on the include path that no module owns (e.g. TestUtils/)
         dep = dependency_of(include)
         if dep is None or dep in _UMBRELLA_ONLY_DIRS or dep.replace("/", "_") in provided:
             continue
@@ -71,7 +78,10 @@ def main(argv=None) -> int:
 
     failures = []
     if skipped_reason is None:
+        linked = linked_by_cmake(ctx, args.module, cmake_text)
         for dep, example in sorted(deps_needed.items()):
+            if dep.replace("/", "_") in linked:
+                continue  # already linked through another dependency
             if not declared_in_cmake(dep, cmake_text):
                 failures.append(
                     f"unit-test dependency '{dep}' (from #include \"{example}\") is not "
