@@ -227,12 +227,27 @@ def test_dependency_linked_through_a_declared_target_counts_as_declared(tmp_path
     cache = tmp_path / "build-fprime-automatic-native"
     prefix = "cmake_object_order_depends_target_"
     (cache / "build.ninja").write_text(f"build {prefix}Svc_Other: phony || {prefix}Fw_Com\n")
-    for check in (check_include_dependencies, check_ut_include_dependencies):
-        (module / "CMakeLists.txt").write_text("register_fprime_module(DEPENDS Svc_Unrelated)\n")
-        assert check.main(["--module", str(module), "--build-cache", str(cache)]) != 0
-        (module / "CMakeLists.txt").write_text("register_fprime_module(DEPENDS Svc_Other)\n")
-        assert check.main(["--module", str(module), "--build-cache", str(cache)]) == 0
-        capsys.readouterr()
+    run = lambda check: check.main(["--module", str(module), "--build-cache", str(cache)])
+    # Only what CMake links counts: a word in a comment, a source path or the unit-test
+    # block does not make the library link Svc_Other.
+    (module / "CMakeLists.txt").write_text(
+        "# like Svc_Other\nregister_fprime_module(SOURCES Svc_Other/x.cpp)\n"
+        "register_fprime_ut(DEPENDS Svc_Other UT_AUTO_HELPERS)\n"
+    )
+    assert run(check_include_dependencies) != 0
+    assert run(check_ut_include_dependencies) == 0
+    (module / "CMakeLists.txt").write_text(
+        "# Svc_Other\nregister_fprime_ut(SOURCES Svc_Other/x.cpp DEPENDS STest)\n"
+    )
+    assert run(check_ut_include_dependencies) != 0
+    # The library links Svc_Other, which links Fw_Com.
+    (cache / "build.ninja").write_text(
+        f"build {prefix}Svc_Other: phony || {prefix}Fw_Com\n"
+        f"build {prefix}Svc_Dev: phony || {prefix}Svc_Other\n"
+    )
+    assert run(check_include_dependencies) == 0
+    assert run(check_ut_include_dependencies) == 0
+    capsys.readouterr()
     # The module's own target: CMake already links Fw_Com for it.
     (module / "CMakeLists.txt").write_text("")
     (cache / "build.ninja").write_text(f"build {prefix}Svc_Dev: phony || {prefix}Fw_Com\n")
@@ -260,7 +275,8 @@ def test_directory_counts_as_linked_through_a_target_built_in_it(tmp_path):
     (cache / "build.ninja").write_text(
         "build F-Prime/Fw/Com/CMakeFiles/Fw_Com_Impl.dir/ComBuffer.cpp.o: CXX_COMPILER x\n"
     )
-    (module / "CMakeLists.txt").write_text("register_fprime_module(DEPENDS Fw_Com_Impl)\n")
-    assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) == 0
-    (module / "CMakeLists.txt").write_text("register_fprime_module(DEPENDS Fw_Other)\n")
+    (module / "CMakeLists.txt").write_text("")
     assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) != 0
+    with open(cache / "build.ninja", "a") as handle:
+        handle.write("build cmake_object_order_depends_target_Svc_Dev: phony || cmake_object_order_depends_target_Fw_Com_Impl\n")
+    assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) == 0

@@ -11,6 +11,7 @@ dependencies FPP adds to that module by itself (fpp-cache/direct.txt,
 framework.txt) and the implicit ``Fw_Types`` count as declared, as in I1.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -26,6 +27,23 @@ from .check_include_dependencies import (
     load_build_context,
     resolve_dependency,
 )
+
+
+_UT_BLOCK = re.compile(r"register_fprime_ut\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)")
+
+
+def ut_depends(cmake_text: str) -> set:
+    """Targets listed under DEPENDS in the ``register_fprime_ut`` blocks (comments ignored)."""
+    names = set()
+    text = re.sub(r"#.*", "", cmake_text)
+    for block in _UT_BLOCK.findall(text):
+        in_depends = False
+        for word in block.split():
+            if re.fullmatch(r"[A-Z][A-Z_]{3,}", word):
+                in_depends = word == "DEPENDS"
+            elif in_depends:
+                names.add(word.strip('"'))
+    return names
 
 
 def main(argv=None) -> int:
@@ -78,7 +96,7 @@ def main(argv=None) -> int:
 
     failures = []
     if skipped_reason is None:
-        linked = linked_by_cmake(ctx, args.module, cmake_text)
+        linked = linked_by_cmake(ctx, args.module, ut_depends(cmake_text))
         for dep, example in sorted(deps_needed.items()):
             if dep.replace("/", "_") in linked:
                 continue  # already linked through another dependency

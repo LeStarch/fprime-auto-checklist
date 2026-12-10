@@ -26,7 +26,7 @@ import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import List, Optional, Set
+from typing import Iterable, List, Optional, Set
 
 from ._report import finish, make_parser
 from ._sources import TEST_DIR_NAMES, impl_sources, includes_of
@@ -159,14 +159,21 @@ def linked_closure(ctx: BuildContext, targets: Set[str]) -> Set[str]:
     return closure
 
 
-def linked_by_cmake(ctx: BuildContext, module_dir: Path, cmake_text: str) -> Set[str]:
-    """Targets the module already links: its own target and every target its CMake
-    files name, each with its transitive link dependencies."""
+def linked_by_cmake(ctx: BuildContext, module_dir: Path, also: Iterable[str] = ()) -> Set[str]:
+    """Targets the module already links: its own target (and ``also``, e.g. the
+    dependencies of its unit tests), each with its transitive link dependencies.
+
+    The closure of the module's own target holds every dependency CMake links for it,
+    so nothing is read from the CMake text here.
+    """
     if ctx.cache is None:
         return set()
-    named = set(re.findall(r"[A-Za-z_]\w*", cmake_text))
-    parts = module_dir.resolve().parts
-    named |= {"_".join(parts[i:]) for i in range(len(parts))}
+    named = set(also)
+    for root in ctx.roots:
+        try:
+            named.add("_".join(module_dir.resolve().relative_to(root).parts))
+        except ValueError:
+            continue
     linked_closure(ctx, set())  # loads the graph
     directories = target_directories(ctx.cache)
     known = set(ctx.graph) | set(ctx.fpp_cache_of) | set().union(*directories.values())
@@ -369,7 +376,7 @@ def main(argv=None) -> int:
 
     failures = []
     if skipped_reason is None:
-        linked = linked_by_cmake(ctx, args.module, cmake_text)
+        linked = linked_by_cmake(ctx, args.module)
         for dep, example in sorted(deps_needed.items()):
             if dep.replace("/", "_") in linked:
                 continue  # already linked through another dependency
