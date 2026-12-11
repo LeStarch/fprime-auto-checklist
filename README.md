@@ -405,11 +405,18 @@ directly or through the subtopologies it names (`instance Sub.Subtopology`,
 `import Sub.Topology`).  CI builds a deployment when a workflow step under
 `.github/workflows/` builds in the directory of its topology file or one above
 it, inside the same F Prime project (the directory holding `settings.ini`).  A
-step builds when it uses the fprime-actions `build`/`run-unit-tests` actions or
-runs the command `fprime-util build`/`check` (text that only mentions it, or a
+step builds when it uses the fprime-actions `build` action or runs the plain
+command `fprime-util build` (text that only mentions it, `check`, `--ut`, or a
 build limited to a `--target`, does not count), in its `working-directory:`
 after the `cd` commands before it; a directory given by an expression other
-than `${{ github.workspace }}` is not counted.  The topology's FPP file must
+than `${{ github.workspace }}` is not counted.  The workflow must be started
+by push, pull_request, pull_request_target, merge_group or schedule.  A step
+or job whose `if:` is false whatever the run is does not count: constant
+expressions are evaluated (`false`, `${{ false && true }}`, `x && false`,
+`!true`, `1 == 2`, `failure()`); a condition that depends on the run is taken
+as one that can hold.  Shell control flow inside a step (`if`, `for`,
+functions, subshells) is not followed: a build written there does not count,
+and a build after an `exit` still does.  The evidence line says so.  The topology's FPP file must
 be named, outside a comment, by the `CMakeLists.txt` beside it.  In a repository
 that never writes `deployment topology`, a topology is a deployment when the
 `CMakeLists.txt` in its directory or the one above calls
@@ -417,7 +424,7 @@ that never writes `deployment topology`, a topology is a deployment when the
 path through subtopologies and the workflow:
 
 ```
-C1 pass (deployment Ref.Ref (TestDeploymentsProject/Ref/Top/topology.fpp) instantiates FileHandling.fileDownlink through FileHandling.Subtopology; built by CI workflow build-test-rhel8.yml (+1 more); not built by this run)
+C1 pass (deployment Ref.Ref (TestDeploymentsProject/Ref/Top/topology.fpp) instantiates FileHandling.fileDownlink through FileHandling.Subtopology; built by CI workflow build-test-rhel8.yml (constant `if:` conditions are evaluated; shell control flow inside a step is not followed) (+1 more); not built by this run)
 ```
 
 With `--build --deployment D` the deployment is built as before when it

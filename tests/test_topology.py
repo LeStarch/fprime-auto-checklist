@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from fprime_auto_checklist.checks import _topology, check_topology_build
 
 _WORKFLOW = """jobs:
@@ -371,3 +373,60 @@ def test_deployment_registered_in_a_turned_off_branch_is_not_a_deployment(tmp_pa
     assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
     parent.write_text("add_fprime_subdirectory(Top)\nregister_fprime_deployment(\n)\n")
     assert _c1(repo, "Unused", tmp_path)["status"] == "pass"
+
+
+# Review round 4, row 11: constant `if:` expressions are evaluated.
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "${{ false && true }}",
+        "false && github.event_name == 'push'",
+        "${{ github.event_name == 'push' && false }}",
+        "${{ !true }}",
+        "${{ (false) }}",
+        "${{ false || false }}",
+        "${{ !(true || github.ref == 'x') }}",
+        "${{ 1 == 2 }}",
+        "${{ 'a' != 'a' }}",
+        "${{ 0 }}",
+        "${{ '' }}",
+        "${{ null }}",
+        "${{ failure() }}",
+        "${{ cancelled() && true }}",
+        "FALSE",
+    ],
+)
+def test_a_constant_false_condition_disables_the_build(tmp_path, condition):
+    job = "jobs:\n  b:\n    steps:\n"
+    step = job + f"      - if: \"{condition}\"\n        run: fprime-util build\n"
+    whole = f"jobs:\n  b:\n    if: \"{condition}\"\n    steps:\n      - run: fprime-util build\n"
+    for name, workflow in (("step", step), ("job", whole)):
+        repo = _repo(tmp_path / name, workflow)
+        assert _topology.ci_projects(repo) == {}, name
+        assert _c1(repo, "Thing", tmp_path)["status"] == "fail", name
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "${{ true }}",
+        "${{ false || true }}",
+        "${{ !false }}",
+        "${{ true && github.event_name == 'push' }}",
+        "${{ false || github.event_name == 'push' }}",
+        "${{ always() }}",
+        "${{ contains(github.ref, 'false') }}",
+        "${{ github.event_name == 'false' }}",
+        "${{ 1 == 1 }}",
+        "success() && !cancelled()",
+    ],
+)
+def test_a_condition_that_can_hold_keeps_the_build(tmp_path, condition):
+    job = "jobs:\n  b:\n    steps:\n"
+    repo = _repo(tmp_path, job + f"      - if: \"{condition}\"\n        run: fprime-util build\n")
+    assert list(_topology.ci_projects(repo)) == [repo.resolve()]
+
+
+def test_the_evidence_says_shell_control_flow_is_not_followed(tmp_path):
+    repo = _repo(tmp_path)
+    assert "shell control flow" in " ".join(_topology.ci_built_uses(repo, repo / "Svc" / "Thing"))

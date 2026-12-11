@@ -153,11 +153,117 @@ def _within(directory: Path, root: Path) -> bool:
     return root in [directory, *directory.parents]
 
 
+_IF_TOKEN_RE = re.compile(r"\s*(&&|\|\||==|!=|!|\(|\)|'(?:[^']|'')*'|[^\s()!&|=']+|.)")
+_IF_NEVER = ("failure", "cancelled")  # status functions that hold only when the run did not go well
+
+
+def _literal(token: str):
+    """``(known, value)`` of one GitHub expression literal."""
+    lowered = token.lower()
+    if lowered in ("true", "false"):
+        return True, lowered == "true"
+    if lowered == "null":
+        return True, None
+    if token.startswith("'") and token.endswith("'") and len(token) >= 2:
+        return True, token[1:-1].replace("''", "'")
+    try:
+        return True, float(token)
+    except ValueError:
+        return False, None
+
+
+def _fold(tokens: List[str]):
+    """Truth of a GitHub ``if:`` expression where constants alone decide it, else ``None``.
+
+    Three-valued: ``false && x`` is false and ``true || x`` is true whatever ``x`` is; anything
+    that is not a literal (a context value, a function call) is unknown.  ``failure()`` and
+    ``cancelled()`` are false: a step that runs only then is not the CI build.
+    """
+    position = 0
+
+    def peek():
+        return tokens[position] if position < len(tokens) else None
+
+    def take():
+        nonlocal position
+        position += 1
+        return tokens[position - 1]
+
+    def operand():
+        """``(known, value)``: a literal, a status function, a parenthesised expression."""
+        token = peek()
+        if token is None or token in (")", "&&", "||", "==", "!="):
+            raise ValueError(token)
+        take()
+        if token == "(":
+            value = either()
+            if peek() != ")":
+                raise ValueError("(")
+            take()
+            return value is not None, value
+        if peek() == "(":  # a function call: skip its arguments
+            depth = 0
+            while True:
+                inner = take() if peek() is not None else None
+                if inner is None:
+                    raise ValueError("(")
+                depth += 1 if inner == "(" else -1 if inner == ")" else 0
+                if depth == 0:
+                    break
+            return (True, False) if token.lower() in _IF_NEVER else (False, None)
+        return _literal(token)
+
+    def unary():
+        if peek() == "!":
+            take()
+            value = unary()
+            return None if value is None else not value
+        known, value = operand()
+        if peek() in ("==", "!="):
+            equal = take() == "=="
+            other_known, other = operand()
+            if not (known and other_known) or type(value) is not type(other):
+                return None
+            return (value == other) == equal
+        return bool(value) if known else None
+
+    def both():
+        value = unary()
+        while peek() == "&&":
+            take()
+            other = unary()
+            value = False if value is False or other is False else (True if value and other else None)
+        return value
+
+    def either():
+        value = both()
+        while peek() == "||":
+            take()
+            other = both()
+            value = True if value or other else (False if value is False and other is False else None)
+        return value
+
+    result = either()
+    if position != len(tokens):
+        raise ValueError(peek())
+    return result
+
+
 def _disabled(node: dict) -> bool:
-    """``if: false`` (also ``${{ false }}``).  Any other condition is taken as one that can hold."""
-    condition = str(node.get("if", "")).strip()
-    match = re.fullmatch(r"\$\{\{(.*)\}\}", condition)
-    return (match.group(1).strip() if match else condition).lower() == "false"
+    """The ``if:`` of a step or job is false whatever the run's context is.
+
+    Constant expressions are evaluated (``false``, ``${{ false && true }}``, ``x && false``,
+    ``!true``, ``1 == 2``); a condition that depends on the run is taken as one that can hold.
+    """
+    if node.get("if") is None:
+        return False
+    condition = str(node["if"]).strip()
+    match = re.fullmatch(r"\$\{\{(.*)\}\}", condition, re.DOTALL)
+    condition = match.group(1).strip() if match else condition
+    try:
+        return _fold(_IF_TOKEN_RE.findall(condition)) is False
+    except (ValueError, IndexError):
+        return False  # not an expression this reads
 
 
 def _commands(script: str):
@@ -471,7 +577,8 @@ def _ci_built(root: Path, module: Path, deployments: bool) -> List[str]:
         via = f" through {' -> '.join(chain[1:-1])}" if len(chain) > 2 else ""
         lines.append(
             f"{kind} {name} ({top.path.resolve().relative_to(root).as_posix()}) instantiates "
-            f"{chain[-1]}{via}; built by CI workflow {workflow}"
+            f"{chain[-1]}{via}; built by CI workflow {workflow} "
+            "(constant `if:` conditions are evaluated; shell control flow inside a step is not followed)"
         )
     return lines
 
