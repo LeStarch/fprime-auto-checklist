@@ -106,3 +106,24 @@ def test_suppression_naming_another_check_is_not_honored(tmp_path):
     for other in ("fprime-dp-priority", "fprime-dp-priority-configurable-x", "fprime-loop-bounds"):
         record = _i3(tmp_path / other, above=f"    # NOLINTNEXTLINE({other}): {_REASON}")
         assert record["status"] == "fail", other
+
+
+def test_a_use_after_a_string_holding_two_slashes_is_a_use(tmp_path):
+    """Review round 2, row 7: ``//`` inside a string literal does not start a comment."""
+    above = f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {_REASON}"
+    for name, cpp in {
+        "string": 'void f() { log("http://x"); this->dpRequest_Dummy(10); }\n',
+        "char": "void f() { char c = '/'; char d = '/'; this->dpRequest_Dummy(10); }\n",
+        "after-block": "void f() { /* // */ this->dpRequest_Dummy(10); }\n",
+        "raw": 'void f() { log(R"x(// " )x"); this->dpRequest_Dummy(10); }\n',
+    }.items():
+        record = _i3(tmp_path / name, above=above, cpp=cpp)
+        assert record["status"] == "fail", name
+        assert "Proc.cpp:1" in record["failures"][0]
+    for name, cpp in {
+        "line": 'void f() { log("x"); // this->dpRequest_Dummy(10);\n}\n',
+        "block": "void f() {\n/*\n this->dpRequest_Dummy(10);\n*/\n}\n",
+        "continued": "// note \\\n this->dpRequest_Dummy(10);\n",
+        "in-string": 'void f() { log("dpRequest_Dummy"); }\n',
+    }.items():
+        assert _i3(tmp_path / name, above=above, cpp=cpp)["status"] == "pass", name

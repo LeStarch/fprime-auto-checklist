@@ -32,7 +32,29 @@ from ._report import finish, make_parser
 from ._sources import impl_sources
 
 MIN_REASON = 10
+# Comment, raw string, string or character literal: whichever starts first, so a ``//`` inside a
+# string is not a comment and a quote inside a comment opens no string.
+_NOT_CODE_RE = re.compile(
+    r"//(?:[^\\\n]|\\.|\\\n)*"
+    r"|/\*.*?(?:\*/|\Z)"
+    r'|\bR"([^()\\\s]{0,16})\(.*?(?:\)\1"|\Z)'
+    r'|"(?:[^"\\\n]|\\.|\\\n)*"?'
+    r"|(?<![0-9A-Za-z_])'(?:[^'\\\n]|\\.)+'",
+    re.DOTALL,
+)
 _FORM = f"# NOLINTNEXTLINE({DP_PRIORITY_SUPPRESSION}): <reason>"
+
+
+def _code(text: str) -> str:
+    """The C++ text with comments and string/character literals blanked, lines kept."""
+    kept = []
+    i = 0
+    for match in _NOT_CODE_RE.finditer(text):
+        kept.append(text[i : match.start()])
+        kept.append(re.sub(r"[^\n]", " ", match.group(0)))
+        i = match.end()
+    kept.append(text[i:])
+    return "".join(kept)
 
 
 def container_use(name: str, module) -> Optional[str]:
@@ -45,11 +67,11 @@ def container_use(name: str, module) -> Optional[str]:
     )
     for path in impl_sources(module):
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for number, line in enumerate(lines, 1):
-            if used.search(line.split("//")[0]):
+        for number, line in enumerate(_code(text).splitlines(), 1):
+            if used.search(line):
                 return f"{path.name}:{number}"
     return None
 
