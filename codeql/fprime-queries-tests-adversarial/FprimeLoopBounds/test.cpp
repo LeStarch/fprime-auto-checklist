@@ -49,3 +49,104 @@ struct Comp {
 };
 template <typename T> void tmpl(T n) { for (T i = 0; i < n; i++) { } while (true) { break; } }
 void inst() { tmpl(3u); }
+
+// Iterator walks and constant-capped bounds.
+#define FW_MIN(a, b) (((a) < (b)) ? (a) : (b))
+namespace std {
+template <typename T> const T& min(const T& a, const T& b) { return (b < a) ? b : a; }
+}
+namespace walks {
+struct Entry {
+  U32 value;
+  bool same(const Entry& other) const { return value == other.value; }
+};
+struct Iter {
+  const Entry* m_at;
+  bool operator!=(const Iter& other) const { return m_at != other.m_at; }
+  Iter& operator++() { ++m_at; return *this; }
+  Iter operator++(int) { Iter old = *this; ++m_at; return old; }
+  Iter& operator--() { --m_at; return *this; }
+  const Entry& operator*() const { return *m_at; }
+  const Entry* operator->() const { return m_at; }
+};
+struct Set {
+  Entry m_entries[8];
+  U32 m_size;
+  Iter begin() const { return Iter{m_entries}; }
+  Iter end() const { return Iter{m_entries + m_size}; }
+  U32 getSize() const { return m_size; }
+  void insert(const Entry& e) { m_entries[m_size++] = e; }
+  void clear() { m_size = 0; }
+};
+void take(Set& s);
+void advance(Iter& it);
+enum { MAX_ITEMS = 8 };
+struct WalkerBase { // stands for the autocoded base: it cannot name a member of the derived class
+  void report(U32 v);
+};
+struct Walker : public WalkerBase {
+  Set m_set;
+  Set m_other;
+  U32 m_count;
+  void note(U32 v) { m_count += v; }
+  void grow(const Entry& e) { m_set.insert(e); }
+  void growIndirect(const Entry& e) { grow(e); }
+  void hidden(const Entry& e);
+  bool find(const Entry& wanted, Entry& out) const {
+    for (Iter iter = this->m_set.begin(); iter != this->m_set.end(); ++iter) { // ok: the DpCatalog shape
+      if ((*iter).same(wanted)) {
+        out = *iter;
+        return true;
+      }
+    }
+    return false;
+  }
+  void dump() {
+    for (auto it = this->m_set.begin(); it != this->m_set.end(); ++it) { // ok: the TimeConverter shape
+      this->report(it->value);
+    }
+    for (auto it = m_set.begin(); it != m_set.end(); it++) { note(it->value + m_set.getSize()); } // ok
+    for (auto it = m_set.begin(); m_set.end() != it; ++it) { m_other.insert(*it); } // ok: another container
+  }
+  void local(Set& s, const Entry& e) {
+    for (Iter it = s.begin(); it != s.end(); ++it) { report((*it).value); } // ok
+    Iter it = s.begin();
+    for (it = s.begin(); it != s.end(); ++it) { report(it->value); } // ok
+    for (Iter j = s.begin(); j != s.end(); ++j) { s.insert(e); } // BAD: container grows
+    for (Iter j = s.begin(); j != s.end(); ++j) { take(s); } // BAD: container handed out
+    for (Iter j = s.begin(); j != s.end(); ++j) { advance(j); } // BAD: iterator handed out
+    for (Iter j = s.begin(); j != s.end(); ++j) { --j; } // BAD: iterator stepped back
+    for (Iter j = s.begin(); j != s.end(); ++j) { j = s.begin(); } // BAD: iterator reassigned
+    for (Iter j = s.begin(); j != s.end(); --j) { } // BAD: not an increment
+    for (Iter j = s.begin(); j != s.end();) { report(j->value); } // BAD: no increment
+  }
+  void bad(const Entry& e) {
+    for (Iter j = m_set.begin(); j != m_other.end(); ++j) { } // BAD: end of another container
+    for (Iter j = m_set.begin(); j != m_set.end(); ++j) { m_set.insert(e); } // BAD: container grows
+    for (Iter j = m_set.begin(); j != m_set.end(); ++j) { this->m_set.clear(); } // BAD: container cleared
+    for (Iter j = m_set.begin(); j != m_set.end(); ++j) { grow(e); } // BAD: member function grows it
+    for (Iter j = m_set.begin(); j != m_set.end(); ++j) { growIndirect(e); } // BAD: transitively
+    for (Iter j = m_set.begin(); j != m_set.end(); ++j) { hidden(e); } // BAD: body not visible
+    for (Iter j = m_set.begin(); j != m_set.end(); ++j) { take(m_set); } // BAD: container handed out
+    for (Iter j = m_set.begin(); j != m_set.end(); ++j) { Walker* w = this; w->grow(e); } // BAD: this escapes
+  }
+  void capped(U32 n, U32 first, U32 mask) {
+    for (U32 i = 0; i < FW_MIN(n, MAX_ITEMS); i++) { } // ok: capped by a constant
+    for (U32 i = 0; i < ((n < MAX_ITEMS) ? n : MAX_ITEMS); i += 2) { } // ok
+    for (U32 i = 0; i < ((n > MAX_ITEMS) ? MAX_ITEMS : n); i++) { } // ok
+    for (U32 i = 0; i < std::min<U32>(n, MAX_ITEMS); i++) { } // ok
+    for (U32 i = 0; i < n % MAX_ITEMS; i++) { } // ok
+    for (U32 i = 0; i < (n & 0xFU); i++) { } // ok
+    for (U32 i = 0; i < first + n; i++) { } // BAD: run-time bound
+    for (U32 i = first; i < first + m_count; i++) { } // BAD: the TlmPacketizer shape
+    for (U32 i = 0; (i + MAX_ITEMS) <= n; i += MAX_ITEMS) { } // BAD: the WasmSequencer shape
+    for (U32 i = 0; i < m_set.getSize(); i++) { } // BAD: run-time call
+    for (U32 i = 0; i < FW_MIN(n, first); i++) { } // BAD: no constant cap
+    for (U32 i = 0; i < FW_MIN(n, MAX_ITEMS); i++) { n++; } // ok: n is itself a stepped counter under the constant
+    for (U32 i = 0; i < ((n < MAX_ITEMS) ? MAX_ITEMS : n); i++) { } // BAD: the greater, not the lesser
+    for (U32 i = 0; i < n % first; i++) { } // BAD: run-time modulus
+    for (U32 i = 0; i < (n & mask); i++) { } // BAD: run-time mask
+    for (U32 i = 0; i < FW_MIN(n, MAX_ITEMS); ) { if (n) { i++; } } // BAD: not always stepped
+  }
+};
+} // namespace walks

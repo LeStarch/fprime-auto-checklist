@@ -484,6 +484,8 @@ public:
       return;
     if (Cond && (Cond->isInstantiationDependent() || isConstantValue(Cond, *R.Context)))
       return;
+    if (const auto *F = dyn_cast<ForStmt>(Loop); F && iteratorWalk(F))
+      return;
     llvm::SmallVector<const BinaryOperator *, 4> Rels;
     collect<BinaryOperator>(Cond, Rels);
     bool AnyBound = false;
@@ -545,11 +547,209 @@ private:
       Tail = Tail.substr(Tail.find('\n') == StringRef::npos ? Tail.size() : Tail.find('\n'));
     return Tail.trim().empty();
   }
-  // Constant, const variable, or variable not written inside the loop.
+  // ---- iterator walks: `for (it = c.begin(); it != c.end(); ++it)` ----
+  // The walk visits each element of `c` once, so it is bounded by the container, provided the
+  // body leaves both the iterator and the container alone.
+  static const Expr *strip(const Expr *E) {
+    while (E) {
+      const Expr *N = E->IgnoreParenImpCasts()->IgnoreImplicit();
+      if (const auto *C = dyn_cast<CXXConstructExpr>(N); C && C->getNumArgs() == 1 && C->getConstructor()->isCopyOrMoveConstructor())
+        N = C->getArg(0);
+      if (N == E)
+        break;
+      E = N;
+    }
+    return E;
+  }
+  // The container a `begin()`/`end()` call is made on: a local, a parameter, or a member of `this`.
+  static const ValueDecl *containerOf(const Expr *E, std::initializer_list<StringRef> Names) {
+    const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(strip(E));
+    if (!Call || !Call->getMethodDecl() || !Call->getMethodDecl()->getIdentifier() || Call->getNumArgs() != 0 ||
+        !llvm::is_contained(Names, Call->getMethodDecl()->getName()))
+      return nullptr;
+    return container(Call->getImplicitObjectArgument());
+  }
+  static const ValueDecl *container(const Expr *E) {
+    E = E ? E->IgnoreParenImpCasts() : nullptr;
+    if (const auto *DRE = dyn_cast_or_null<DeclRefExpr>(E))
+      return isa<VarDecl>(DRE->getDecl()) ? DRE->getDecl() : nullptr;
+    if (const auto *ME = dyn_cast_or_null<MemberExpr>(E))
+      return isa<FieldDecl>(ME->getMemberDecl()) && isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()) ? ME->getMemberDecl() : nullptr;
+    return nullptr;
+  }
+  static bool refersTo(const Expr *E, const ValueDecl *V) {
+    const auto *DRE = dyn_cast_or_null<DeclRefExpr>(strip(E));
+    return DRE && DRE->getDecl() == V;
+  }
+  static bool iteratorWalk(const ForStmt *F) {
+    if (!F->getInit() || !F->getCond() || !F->getInc() || !F->getBody())
+      return false;
+    // init: `T it = c.begin()` or `it = c.begin()`
+    const ValueDecl *It = nullptr;
+    const ValueDecl *C = nullptr;
+    const Stmt *Init = F->getInit();
+    if (const auto *E = dyn_cast<Expr>(Init))
+      Init = E->IgnoreParenImpCasts()->IgnoreImplicit();
+    if (const auto *DS = dyn_cast<DeclStmt>(Init)) {
+      const auto *V = DS->isSingleDecl() ? dyn_cast<VarDecl>(DS->getSingleDecl()) : nullptr;
+      if (!V || !V->getInit() || V->getType()->isReferenceType())
+        return false;
+      It = V;
+      C = containerOf(V->getInit(), {"begin", "cbegin"});
+    } else if (const auto *B = dyn_cast<BinaryOperator>(Init); B && B->getOpcode() == BO_Assign) {
+      It = dyn_cast_or_null<VarDecl>(accessedDecl(B->getLHS()->IgnoreParenImpCasts()));
+      C = containerOf(B->getRHS(), {"begin", "cbegin"});
+    } else if (const auto *O = dyn_cast<CXXOperatorCallExpr>(Init); O && O->getOperator() == OO_Equal && O->getNumArgs() == 2) {
+      It = dyn_cast_or_null<VarDecl>(accessedDecl(O->getArg(0)->IgnoreParenImpCasts()));
+      C = containerOf(O->getArg(1), {"begin", "cbegin"});
+    }
+    const auto *ItVar = dyn_cast_or_null<VarDecl>(It);
+    if (!ItVar || !C || !ItVar->hasLocalStorage())
+      return false;
+    // condition: `it != c.end()` on the same container
+    const Expr *L = nullptr, *Rhs = nullptr;
+    const Expr *Cond = F->getCond()->IgnoreParenImpCasts()->IgnoreImplicit();
+    if (const auto *B = dyn_cast<BinaryOperator>(Cond); B && B->getOpcode() == BO_NE) {
+      L = B->getLHS();
+      Rhs = B->getRHS();
+    } else if (const auto *O = dyn_cast<CXXOperatorCallExpr>(Cond); O && O->getOperator() == OO_ExclaimEqual && O->getNumArgs() == 2) {
+      L = O->getArg(0);
+      Rhs = O->getArg(1);
+    } else {
+      return false;
+    }
+    if (!(refersTo(L, It) && containerOf(Rhs, {"end", "cend"}) == C) && !(refersTo(Rhs, It) && containerOf(L, {"end", "cend"}) == C))
+      return false;
+    // increment: `++it` or `it++`
+    const Expr *Inc = F->getInc()->IgnoreParenImpCasts()->IgnoreImplicit();
+    if (const auto *U = dyn_cast<UnaryOperator>(Inc)) {
+      if (!U->isIncrementOp() || !refersTo(U->getSubExpr(), It))
+        return false;
+    } else if (const auto *O = dyn_cast<CXXOperatorCallExpr>(Inc)) {
+      if (O->getOperator() != OO_PlusPlus || !refersTo(O->getArg(0), It))
+        return false;
+    } else {
+      return false;
+    }
+    llvm::SmallPtrSet<const FunctionDecl *, 8> Seen;
+    return leftAlone(F->getBody(), It, C, Seen, 0);
+  }
+  // Nothing in S can change the iterator or the container: the iterator is only dereferenced
+  // (`*it`, `it->`), the container is only the object of const member calls, `this` is not handed
+  // out, and a non-const member function of the container's own class called on `this` is
+  // followed (its body must be visible and leave the container alone).
+  static bool leftAlone(const Stmt *S, const ValueDecl *It, const ValueDecl *C, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen,
+                        unsigned Depth) {
+    if (!S)
+      return true;
+    if (isa<LambdaExpr>(S))
+      return false;
+    const auto ChildrenFrom = [&](const Stmt *Parent, const Stmt *Skip) {
+      for (const Stmt *Child : Parent->children())
+        if (Child != Skip && !leftAlone(Child, It, C, Seen, Depth))
+          return false;
+      return true;
+    };
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(S))
+      return DRE->getDecl() != It && DRE->getDecl() != C;
+    if (const auto *O = dyn_cast<CXXOperatorCallExpr>(S)) {
+      const auto *M = dyn_cast_or_null<CXXMethodDecl>(O->getDirectCallee());
+      if (It && (O->getOperator() == OO_Star || O->getOperator() == OO_Arrow) && O->getNumArgs() == 1 && M && M->isConst() &&
+          refersTo(O->getArg(0), It))
+        return leftAlone(O->getCallee(), nullptr, C, Seen, Depth);
+    }
+    if (const auto *U = dyn_cast<UnaryOperator>(S); U && It && U->getOpcode() == UO_Deref && refersTo(U->getSubExpr(), It))
+      return true;
+    if (const auto *ME = dyn_cast<MemberExpr>(S)) {
+      if (It && ME->isArrow() && refersTo(ME->getBase(), It))
+        return true;
+      if (isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()))
+        return ME->getMemberDecl() != C; // `this->m_x`: `this` is not handed out
+    }
+    if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S)) {
+      const CXXMethodDecl *M = Call->getMethodDecl();
+      const Expr *Obj = Call->getImplicitObjectArgument();
+      if (M && Obj && M->isConst() && container(Obj) == C) // `c.size()`
+        return ChildrenFrom(Call, Call->getCallee());
+      if (M && Obj && isa<CXXThisExpr>(Obj->IgnoreParenImpCasts())) {
+        const auto *Field = dyn_cast<FieldDecl>(C);
+        if (Field && !M->isConst() && M->getParent()->getCanonicalDecl() == cast<CXXRecordDecl>(Field->getParent())->getCanonicalDecl()) {
+          const FunctionDecl *Def = nullptr;
+          if (Depth > 4 || !M->hasBody(Def))
+            return false;
+          if (Seen.insert(Def).second && !leftAlone(Def->getBody(), nullptr, C, Seen, Depth + 1))
+            return false;
+        }
+        return ChildrenFrom(Call, Call->getCallee());
+      }
+    }
+    if (isa<CXXThisExpr>(S))
+      return !isa<FieldDecl>(C); // `this` handed to something that could reach the member
+    return ChildrenFrom(S, nullptr);
+  }
+
+  // ---- constant-capped bounds ----
+  static bool sameOperand(const Expr *A, const Expr *B, ASTContext &Ctx) {
+    A = A->IgnoreParenImpCasts();
+    B = B->IgnoreParenImpCasts();
+    Expr::EvalResult RA, RB;
+    if (!A->isValueDependent() && !B->isValueDependent() && A->EvaluateAsInt(RA, Ctx) && B->EvaluateAsInt(RB, Ctx))
+      return llvm::APSInt::isSameValue(RA.Val.getInt(), RB.Val.getInt());
+    const ValueDecl *VA = accessedDecl(A);
+    return VA && VA == accessedDecl(B);
+  }
+  // A value that cannot change while the loop runs: a constant, or a variable not written in it.
+  static bool stable(const Expr *E, const Stmt *Loop, ASTContext &Ctx) {
+    E = E->IgnoreParenImpCasts();
+    if (isConstantValue(E, Ctx))
+      return true;
+    const ValueDecl *V = accessedDecl(E);
+    return V && (V->getType().isConstQualified() || !writtenIn(Loop, V));
+  }
+  // A run-time value held under a compile-time constant: the lesser of a stable value and a
+  // constant (`FW_MIN(n, MAX)`, `(n < MAX) ? n : MAX`, `std::min(n, MAX)`), a remainder
+  // (`n % MAX`) or a mask (`n & MASK`) by a constant.
+  static bool constantCapped(const Expr *E, const Stmt *Loop, ASTContext &Ctx) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *CO = dyn_cast<ConditionalOperator>(E)) {
+      const auto *Rel = dyn_cast<BinaryOperator>(CO->getCond()->IgnoreParenImpCasts());
+      if (!Rel || !Rel->isRelationalOp())
+        return false;
+      bool Less = Rel->getOpcode() == BO_LT || Rel->getOpcode() == BO_LE;
+      const Expr *Lesser = Less ? Rel->getLHS() : Rel->getRHS();
+      const Expr *Greater = Less ? Rel->getRHS() : Rel->getLHS();
+      const Expr *T = CO->getTrueExpr(), *F = CO->getFalseExpr();
+      if (!sameOperand(T, Lesser, Ctx) || !sameOperand(F, Greater, Ctx))
+        return false;
+      return (isConstantValue(T->IgnoreParenImpCasts(), Ctx) && stable(F, Loop, Ctx)) ||
+             (isConstantValue(F->IgnoreParenImpCasts(), Ctx) && stable(T, Loop, Ctx));
+    }
+    if (const auto *B = dyn_cast<BinaryOperator>(E)) {
+      Expr::EvalResult K;
+      if (B->getOpcode() == BO_Rem && B->getLHS()->getType()->isUnsignedIntegerType())
+        return B->getRHS()->EvaluateAsInt(K, Ctx) && K.Val.getInt() > 0 && stable(B->getLHS(), Loop, Ctx);
+      if (B->getOpcode() == BO_And)
+        return (B->getRHS()->EvaluateAsInt(K, Ctx) && K.Val.getInt() >= 0 && stable(B->getLHS(), Loop, Ctx)) ||
+               (B->getLHS()->EvaluateAsInt(K, Ctx) && K.Val.getInt() >= 0 && stable(B->getRHS(), Loop, Ctx));
+      return false;
+    }
+    if (const auto *Call = dyn_cast<CallExpr>(E)) {
+      const FunctionDecl *Callee = Call->getDirectCallee();
+      if (!Callee || !Callee->isInStdNamespace() || !Callee->getIdentifier() || Callee->getName() != "min" || Call->getNumArgs() != 2)
+        return false;
+      const Expr *A = Call->getArg(0)->IgnoreParenImpCasts()->IgnoreImplicit(), *B = Call->getArg(1)->IgnoreParenImpCasts()->IgnoreImplicit();
+      return (isConstantValue(A, Ctx) && stable(B, Loop, Ctx)) || (isConstantValue(B, Ctx) && stable(A, Loop, Ctx));
+    }
+    return false;
+  }
+
+  // Constant, const variable, variable not written inside the loop, or a constant-capped value.
   static bool validBound(const Expr *E, const Stmt *Loop, ASTContext &Ctx) {
     if (isa<CharacterLiteral>(E))
       return false;
     if (isConstantValue(E, Ctx))
+      return true;
+    if (constantCapped(E, Loop, Ctx))
       return true;
     const ValueDecl *V = accessedDecl(E);
     if (!V)

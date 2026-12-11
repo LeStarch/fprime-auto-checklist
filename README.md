@@ -184,6 +184,22 @@ Floating 0, 1 and -1 (`0.0`, `1.0f`, `-1.0f`) are trivial values in
 both engines, as integer 0 and 1 are; no other value was added, and a
 literal in a `case` label or a `static_assert` is still reported.
 
+`loop-bounds` (clang-tidy) accepts two more shapes.  An iterator walk
+`for (it = c.begin(); it != c.end(); ++it)` (also `cbegin`/`cend`, `it++`) over
+a local, a parameter or a member of `this` is bounded by its container when
+the body only dereferences the iterator (`*it`, `it->`), uses the container
+only as the object of const member calls, does not hand out `this`, and calls
+on `this` no non-const function of the container's own class that touches the
+container (such a function is followed; one whose body is not visible is not
+trusted; a base-class function cannot name the member and is accepted).  A
+bound that is a run-time value held under a compile-time constant is a bound:
+`FW_MIN(n, MAX)`, `(n < MAX) ? n : MAX`, `std::min(n, MAX)`, `n % MAX`,
+`n & MASK`, with `n` not written in the loop.  Still reported: a run-time
+bound expression alone (`first + entry.count`, `(i + CHUNK) <= dataSize`,
+`i < list.getSize()`), a walk whose body changes the container or the
+iterator, and `it != other.end()`.  CodeQL reports all of these; the
+differences are listed in the fixture's `divergence.txt`.
+
 `basic-int-types` (clang-tidy) judges an `auto` variable by the declared type
 of its initializer: `const auto fuel = (fuelParam == 0) ? 1 : fuelParam` with
 a `U64 fuelParam` is a `U64`, although the arithmetic conversions leave only
