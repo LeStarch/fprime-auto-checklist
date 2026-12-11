@@ -70,3 +70,16 @@
 | test.cpp:230:3:230:86 | for(...;...;...) ... | This loop does not have a fixed bound. |
 | test.cpp:234:3:234:84 | for(...;...;...) ... | This loop does not have a fixed bound. |
 | test.cpp:243:3:243:55 | for(...;...;...) ... | The loop counter i is not always incremented in the loop body. |
+| test.cpp:306:5:306:75 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:307:5:307:78 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:308:5:308:79 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:309:5:309:82 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:310:5:310:82 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:311:5:311:88 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:312:5:312:74 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:313:5:313:81 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:314:5:314:71 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:315:5:315:84 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:316:5:316:95 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:317:5:317:95 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:318:5:318:106 | for(...;...;...) ... | This loop does not have a fixed bound. |

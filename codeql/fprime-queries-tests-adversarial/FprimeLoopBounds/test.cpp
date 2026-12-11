@@ -102,16 +102,16 @@ struct Walker : public WalkerBase {
     return false;
   }
   void dump() {
-    for (auto it = this->m_set.begin(); it != this->m_set.end(); ++it) { // ok: the TimeConverter shape
+    for (auto it = this->m_set.begin(); it != this->m_set.end(); ++it) { // BAD: the TimeConverter shape; the base function has no visible body and may reach a handler that changes the container
       this->report(it->value);
     }
     for (auto it = m_set.begin(); it != m_set.end(); it++) { note(it->value + m_set.getSize()); } // ok
-    for (auto it = m_set.begin(); m_set.end() != it; ++it) { m_other.insert(*it); } // ok: another container
+    for (auto it = m_set.begin(); m_set.end() != it; ++it) { m_other.insert(*it); } // BAD: a non-const call on another member object, which may hold the container
   }
   void local(ArraySet& s, const Entry& e) {
-    for (Iter it = s.begin(); it != s.end(); ++it) { report((*it).value); } // ok
+    for (Iter it = s.begin(); it != s.end(); ++it) { report((*it).value); } // BAD: `s` is a reference, report() has no visible body
     Iter it = s.begin();
-    for (it = s.begin(); it != s.end(); ++it) { report(it->value); } // ok
+    for (it = s.begin(); it != s.end(); ++it) { report(it->value); } // BAD: the same
     for (Iter j = s.begin(); j != s.end(); ++j) { s.insert(e); } // BAD: container grows
     for (Iter j = s.begin(); j != s.end(); ++j) { take(s); } // BAD: container handed out
     for (Iter j = s.begin(); j != s.end(); ++j) { advance(j); } // BAD: iterator handed out
@@ -281,4 +281,41 @@ void jumps(U32 k) {
   while (d < 10) { d++; } // ok
   if (rng()) { goto out; }
 }
+} // namespace round3
+namespace round3 {
+using walks::Entry;
+void freeValue(U32 v);
+void freeOut(U32* out);
+struct Helper { Fw::ArraySet* m_target; void poke() { m_target->clear(); } void set(U32 v); U32 get() const; };
+struct AliasBase {
+  virtual void handler(const Entry& e) = 0;
+  void run_out(const Entry& e) { this->handler(e); }
+  void log_out(U32 v);
+  U32 peek() const;
+};
+struct Alias : public AliasBase {
+  Fw::ArraySet m_map;
+  Fw::ArraySet* m_ptr;
+  Helper m_helper;
+  U32 m_count;
+  void handler(const Entry& e) override { m_map.clear(); }
+  void count(U32 v) { m_count += v; freeValue(v); }
+  void viaAlias() { Fw::ArraySet& m = m_map; m.clear(); }
+  void aliases(const Entry& e, Entry& out, Fw::ArraySet& ref) {
+    Fw::ArraySet& m = m_map;
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { m.insert(e); } // BAD: changed through a reference made before the loop
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { m_ptr->clear(); } // BAD: through a member pointer
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { m_helper.poke(); } // BAD: another member object may hold it
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { this->run_out(*it); } // BAD: base call reaches a virtual handler
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { this->handler(*it); } // BAD: virtual call
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { this->log_out(it->value); } // BAD: base function with no visible body
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { viaAlias(); } // BAD: visible callee changes it through a reference
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { freeOut(&m_count); } // BAD: free function given a non-const pointer
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { m = ref; } // BAD: whole container assigned through the reference
+    for (auto it = ref.begin(); it != ref.end(); ++it) { this->log_out(it->value); } // BAD: a reference parameter may be the member
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { count(it->value + this->peek()); } // ok: visible clean callee, const call
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { freeValue(it->value); out = *it; } // ok: by-value free function, record copy
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { Helper h; h.set(m_helper.get()); m_count++; } // ok: local object, const call, scalar write
+  }
+};
 } // namespace round3

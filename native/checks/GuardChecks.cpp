@@ -1088,10 +1088,75 @@ private:
     llvm::SmallPtrSet<const FunctionDecl *, 8> Seen;
     return leftAlone(F->getBody(), It, C, Seen, 0);
   }
-  // Nothing in S can change the iterator or the container: the iterator is only dereferenced
+  // The container can be reached other than by its name: it is a member, a global, or a
+  // reference.  (A local object can only be reached by naming it.)
+  static bool reachable(const ValueDecl *C) {
+    const auto *V = dyn_cast<VarDecl>(C);
+    return !V || !V->hasLocalStorage() || V->getType()->isReferenceType() || V->getType()->isPointerType();
+  }
+  // No parameter gives the callee something to write through.
+  static bool takesNothingToWrite(const FunctionDecl *F) {
+    for (const ParmVarDecl *P : F->parameters()) {
+      QualType T = P->getType();
+      if ((T->isReferenceType() || T->isPointerType()) && !T->getPointeeType().isConstQualified() && !T->isRValueReferenceType())
+        return false;
+    }
+    return true;
+  }
+  static bool followed(const FunctionDecl *F, const ValueDecl *C, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
+    const FunctionDecl *Def = nullptr;
+    if (Depth > 4 || !F->hasBody(Def))
+      return false;
+    return !Seen.insert(Def).second || leftAlone(Def->getBody(), nullptr, C, Seen, Depth + 1);
+  }
+  // A call that cannot change a container reachable other than by its name:
+  //  - a const member function;
+  //  - a non-virtual member function called on `this` whose body is visible and leaves it alone;
+  //  - a member function of a local object (not a reference or pointer);
+  //  - the compiler's own copy of a record of another class (`out = *it`);
+  //  - a free or static function taking nothing to write through, whose body, if visible, leaves it alone.
+  // Anything else (a call through a reference, a pointer or another member object, a virtual
+  // call, a function whose body is not visible, a callee given something to write through)
+  // may change it.
+  static bool harmlessCall(const CallExpr *Call, const ValueDecl *C, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
+    if (Call->isTypeDependent() || Call->isValueDependent())
+      return false;
+    const FunctionDecl *F = Call->getDirectCallee();
+    if (!F)
+      return false;
+    const auto *M = dyn_cast<CXXMethodDecl>(F);
+    if (!M || M->isStatic())
+      return takesNothingToWrite(F) && (!F->hasBody() || followed(F, C, Seen, Depth));
+    if (M->isConst())
+      return true;
+    const Expr *Obj = nullptr;
+    if (const auto *MC = dyn_cast<CXXMemberCallExpr>(Call))
+      Obj = MC->getImplicitObjectArgument();
+    else if (isa<CXXOperatorCallExpr>(Call) && Call->getNumArgs() > 0)
+      Obj = Call->getArg(0);
+    if (!Obj)
+      return false;
+    Obj = Obj->IgnoreParenImpCasts();
+    if (isa<CXXThisExpr>(Obj))
+      return !M->isVirtual() && followed(M, C, Seen, Depth);
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(Obj))
+      if (const auto *V = dyn_cast<VarDecl>(DRE->getDecl());
+          V && V->hasLocalStorage() && !V->getType()->isReferenceType() && !V->getType()->isPointerType())
+        return true;
+    if ((M->isCopyAssignmentOperator() || M->isMoveAssignmentOperator()) && (M->isImplicit() || M->isDefaulted())) {
+      const CXXRecordDecl *Target = M->getParent();
+      const CXXRecordDecl *Held = C->getType().getNonReferenceType()->getPointeeCXXRecordDecl();
+      if (!Held)
+        Held = C->getType().getNonReferenceType()->getAsCXXRecordDecl();
+      if (!Held || !Held->hasDefinition() || !Target->hasDefinition())
+        return false;
+      return Target->getCanonicalDecl() != Held->getCanonicalDecl() && !Held->isDerivedFrom(Target) && !Target->isDerivedFrom(Held);
+    }
+    return false;
+  }
+    // Nothing in S can change the iterator or the container: the iterator is only dereferenced
   // (`*it`, `it->`), the container is only the object of const member calls, `this` is not handed
-  // out, and a non-const member function of the container's own class called on `this` is
-  // followed (its body must be visible and leave the container alone).
+  // out, and every call is one that cannot change the container (see harmlessCall).
   static bool leftAlone(const Stmt *S, const ValueDecl *It, const ValueDecl *C, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen,
                         unsigned Depth) {
     if (!S)
@@ -1106,6 +1171,10 @@ private:
     };
     if (const auto *DRE = dyn_cast<DeclRefExpr>(S))
       return DRE->getDecl() != It && DRE->getDecl() != C;
+    if (const auto *Call = dyn_cast<CallExpr>(S); Call && reachable(C) && !harmlessCall(Call, C, Seen, Depth))
+      return false;
+    if (const auto *Ctor = dyn_cast<CXXConstructExpr>(S); Ctor && reachable(C) && !takesNothingToWrite(Ctor->getConstructor()))
+      return false;
     if (const auto *O = dyn_cast<CXXOperatorCallExpr>(S)) {
       const auto *M = dyn_cast_or_null<CXXMethodDecl>(O->getDirectCallee());
       if (It && (O->getOperator() == OO_Star || O->getOperator() == OO_Arrow) && O->getNumArgs() == 1 && M && M->isConst() &&
@@ -1117,25 +1186,18 @@ private:
     if (const auto *ME = dyn_cast<MemberExpr>(S)) {
       if (It && ME->isArrow() && refersTo(ME->getBase(), It))
         return true;
+      if (ME->getMemberDecl() == C)
+        return false; // the container named on any object, other than for a const call
       if (isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()))
-        return ME->getMemberDecl() != C; // `this->m_x`: `this` is not handed out
+        return true; // `this->m_x`: `this` is not handed out
     }
     if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S)) {
       const CXXMethodDecl *M = Call->getMethodDecl();
       const Expr *Obj = Call->getImplicitObjectArgument();
       if (M && Obj && M->isConst() && container(Obj) == C) // `c.size()`
         return ChildrenFrom(Call, Call->getCallee());
-      if (M && Obj && isa<CXXThisExpr>(Obj->IgnoreParenImpCasts())) {
-        const auto *Field = dyn_cast<FieldDecl>(C);
-        if (Field && !M->isConst() && M->getParent()->getCanonicalDecl() == cast<CXXRecordDecl>(Field->getParent())->getCanonicalDecl()) {
-          const FunctionDecl *Def = nullptr;
-          if (Depth > 4 || !M->hasBody(Def))
-            return false;
-          if (Seen.insert(Def).second && !leftAlone(Def->getBody(), nullptr, C, Seen, Depth + 1))
-            return false;
-        }
-        return ChildrenFrom(Call, Call->getCallee());
-      }
+      if (M && Obj && isa<CXXThisExpr>(Obj->IgnoreParenImpCasts()))
+        return ChildrenFrom(Call, Call->getCallee()); // judged by harmlessCall above
     }
     if (isa<CXXThisExpr>(S))
       return !isa<FieldDecl>(C); // `this` handed to something that could reach the member

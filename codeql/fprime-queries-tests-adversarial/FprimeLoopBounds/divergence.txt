@@ -1,11 +1,7 @@
 # Deliberate divergences from the CodeQL oracle (CodeQL is wrong here).
 # -N reason: CodeQL reports line N, this port does not.  +N reason: the reverse.
 -96 iterator walk `it = c.begin(); it != c.end(); ++it` over a member container in a const function; CodeQL sees no relational bound
--105 iterator walk whose body only reads through the iterator and calls a base-class function; CodeQL sees no relational bound
 -108 iterator walk whose body calls a visible member function that leaves the container alone; CodeQL sees no relational bound
--109 iterator walk whose body changes another container; CodeQL sees no relational bound
--112 iterator walk over a local container; CodeQL sees no relational bound
--114 iterator walk with the iterator assigned in the for-init; CodeQL sees no relational bound
 -134 bound capped by a constant through FW_MIN; CodeQL takes the inner comparison's operand for an unstepped counter
 -135 bound capped by a constant through `(n < MAX) ? n : MAX`; CodeQL takes the inner comparison's operand for an unstepped counter
 -136 bound capped by a constant through `(n > MAX) ? MAX : n`; CodeQL takes the inner comparison's operand for an unstepped counter
@@ -40,3 +36,6 @@
 +265 `goto` in the loop body; CodeQL only asks for a bound and a step
 +268 label in the loop body, entered from outside the loop; CodeQL only asks for a bound and a step
 +273 `case` of an enclosing `switch` inside the loop body; CodeQL only asks for a bound and a step
+-316 iterator walk whose body calls a visible member function that leaves the container alone and a const base function; CodeQL sees no relational bound
+-317 iterator walk whose body calls a by-value free function and copies a record out; CodeQL sees no relational bound
+-318 iterator walk whose body uses a local object, a const call and a scalar member write; CodeQL sees no relational bound

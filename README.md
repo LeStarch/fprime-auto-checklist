@@ -189,10 +189,15 @@ literal in a `case` label or a `static_assert` is still reported.
 `for (it = c.begin(); it != c.end(); ++it)` (also `cbegin`/`cend`, `it++`) over
 a local, a parameter or a member of `this` is bounded by its container when
 the body only dereferences the iterator (`*it`, `it->`), uses the container
-only as the object of const member calls, does not hand out `this`, and calls
-on `this` no non-const function of the container's own class that touches the
-container (such a function is followed; one whose body is not visible is not
-trusted; a base-class function cannot name the member and is accepted).  A
+only as the object of const member calls, and does not hand out `this`.
+When the container is a member, a global or a reference, every call in the
+body must also be one that cannot change it: a const member function; a
+non-virtual function called on `this` whose body is visible and leaves it
+alone; a function of a local object; the compiler's own copy of a record of
+another class; a free function given nothing to write through (its body is
+followed when visible).  A call through a reference, a pointer or another
+member object, a virtual call, and a function whose body is not visible
+(an autocoded base-class function such as `log_*` or `*_out`) are reported.  A
 bound that is a run-time value held under a compile-time constant is a bound:
 `FW_MIN(n, MAX)`, `(n < MAX) ? n : MAX`, `std::min(n, MAX)`, `n % MAX`,
 `n & MASK`, with `n` not written in the loop.  Still reported: a run-time
