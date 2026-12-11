@@ -71,7 +71,7 @@ namespace {
 // (CodeQL's checkingAccess): the guard node is the access itself.
 class GuardCollector : public RecursiveASTVisitor<GuardCollector> {
 public:
-  explicit GuardCollector(const ValueDecl *V) : V(V) {}
+  explicit GuardCollector(const ValueDecl *V, bool IndexReadsGuard = true) : V(V), IndexReadsGuard(IndexReadsGuard) {}
 
   llvm::SmallVector<const Expr *, 8> Guards;
 
@@ -101,11 +101,15 @@ private:
     if (const auto *E = dyn_cast<Expr>(S))
       if (accessedDecl(E) == V && !llvm::is_contained(Guards, E))
         Guards.push_back(E);
+    // `arr[v]` in a condition tests the element, not `v`: it is a use of the index, not a check of it.
+    const auto *AS = dyn_cast<ArraySubscriptExpr>(S);
+    const Stmt *Skip = !IndexReadsGuard && AS && accessedDecl(AS->getIdx()->IgnoreParenCasts()) == V ? AS->getIdx() : nullptr;
     for (const Stmt *Child : S->children())
-      if (Child)
+      if (Child && Child != Skip)
         collectReads(Child);
   }
   const ValueDecl *V;
+  bool IndexReadsGuard;
 };
 
 
@@ -187,10 +191,10 @@ bool isCheckingAccess(const ValueDecl *V, const Expr *Access, const FunctionDecl
   return llvm::is_contained(Collector.Guards, Access);
 }
 
-bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict) {
+bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict, bool IndexReadsGuard) {
   if (!V || !Use || !F || !F->hasBody())
     return false;
-  GuardCollector Collector(V);
+  GuardCollector Collector(V, IndexReadsGuard);
   Collector.TraverseStmt(F->getBody());
   if (Collector.Guards.empty())
     return false;

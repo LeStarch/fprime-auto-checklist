@@ -107,7 +107,7 @@ public:
     if (AE->getBase()->IgnoreParenImpCasts()->getType()->isPointerType() &&
         !AE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType())
       return;
-    if (guardedBefore(V, AE, Fn, *R.Context))
+    if (guardedBefore(V, AE, Fn, *R.Context, /*Strict=*/true, /*IndexReadsGuard=*/false))
       return;
     if (validEnumIndex(AE, Fn, *R.Context) || checkedSource(V, AE, Fn, *R.Context) || loopBounded(V, AE, Fn, *R.Context))
       return;

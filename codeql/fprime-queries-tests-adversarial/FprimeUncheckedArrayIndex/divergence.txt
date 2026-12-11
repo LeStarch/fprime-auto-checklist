@@ -14,3 +14,8 @@
 -360 index copied inside the branch on which the range check is true; CodeQL sees no check of the copy
 -362 the same with the range check as the left operand of &&; CodeQL sees no check of the copy
 -365 index is an unchanged cast of a field of a const reference parameter range-checked before the copy; CodeQL sees no check of the copy
++377 unchecked callee result indexes the array inside an `if` condition; CodeQL counts the index's own read in the condition as its check
++378 the same index used in the branch that condition guards; CodeQL counts the read in the condition as its check
++385 unchecked index inside a `while` condition; CodeQL counts the index's own read in the condition as its check
++390 unchecked index inside a `?:` condition; CodeQL counts the index's own read in the condition as its check
++394 unchecked index as an operand of `&&`; CodeQL counts the index's own read in the condition as its check

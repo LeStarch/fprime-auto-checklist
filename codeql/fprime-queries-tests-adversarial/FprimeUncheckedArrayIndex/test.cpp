@@ -367,3 +367,42 @@ struct Db {
   }
 };
 } // namespace review
+// Review row 10: an index used inside a condition is a use, not a check.
+namespace conditions {
+struct Chan {
+  U32 m_flat[8];
+  U32 doHash(U32 id) const;
+  U32 inIf(U32 id) {
+    U32 index = this->doHash(id);
+    if (m_flat[index]) { // BAD: the condition reads the element
+      return m_flat[index]; // BAD
+    }
+    return 0;
+  }
+  U32 inWhile(U32 id) {
+    U32 index = this->doHash(id);
+    U32 r = 0;
+    while (m_flat[index] != 0) { r++; break; } // BAD
+    return r;
+  }
+  U32 inTernary(U32 id) {
+    U32 index = this->doHash(id);
+    return m_flat[index] ? 1 : 0; // BAD
+  }
+  U32 inAnd(U32 id, bool c) {
+    U32 index = this->doHash(id);
+    if (c && m_flat[index]) { return 1; } // BAD
+    return 0;
+  }
+  U32 checked(U32 id) {
+    U32 index = this->doHash(id);
+    if (index < 8 && m_flat[index]) { // ok: checked first
+      return m_flat[index]; // ok
+    }
+    U32 other = this->doHash(id);
+    FW_ASSERT(other < 8);
+    if (m_flat[other]) { return 1; } // ok: asserted
+    return 0;
+  }
+};
+} // namespace conditions

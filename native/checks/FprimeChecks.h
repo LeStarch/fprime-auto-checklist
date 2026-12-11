@@ -56,7 +56,7 @@ bool fromSource(SourceLocation Loc, const SourceManager &SM);
 // Is `Use` dominated by a condition or assertion that reads variable/field `V`?
 // Approximation of FprimeGuards.qll::guardedBefore within one function body.
 // `Strict` = false also accepts a guard in the same basic block after the use (CodeQL bbDominates).
-bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict = true);
+bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict = true, bool IndexReadsGuard = true);
 
 // Does the condition or assertion `Guard` come before `Use` on every path to it?
 bool dominatesUse(const Expr *Guard, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx);
