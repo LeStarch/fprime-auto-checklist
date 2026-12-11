@@ -127,3 +127,29 @@ def test_a_use_after_a_string_holding_two_slashes_is_a_use(tmp_path):
         "in-string": 'void f() { log("dpRequest_Dummy"); }\n',
     }.items():
         assert _i3(tmp_path / name, above=above, cpp=cpp)["status"] == "pass", name
+
+
+def test_a_reason_must_be_words(tmp_path):
+    """Review round 2, row 8: ten characters of anything was a reason."""
+    for number, reason in enumerate(
+        (
+            "..........",
+            "1234567890 12345",
+            "-- -- -- -- -- --",
+            "x y z a b c d e f",
+            "aaaaaaaaaaaaaaaa",
+            "unused unused unused",
+        )
+    ):
+        record = _i3(tmp_path / str(number), above=f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {reason}")
+        assert record["status"] == "fail", reason
+        assert "gives no reason and is not honored" in record["failures"][0]
+    for number, reason in enumerate(
+        (
+            "not a real container, never requested or sent",
+            "never produced by this component",
+            "placeholder only; FPP needs one",
+        )
+    ):
+        record = _i3(tmp_path / f"ok{number}", above=f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {reason}")
+        assert record["status"] == "pass", reason

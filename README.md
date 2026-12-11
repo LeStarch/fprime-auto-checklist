@@ -149,7 +149,8 @@ has one) reads:
 product container Dummy default priority 0
 ```
 
-The same rules apply: exact name, reason of 10 characters or more.  It covers
+The same rules apply: exact name, reason of 10 characters or more; here the
+reason must also hold three different words of two letters or more.  It covers
 only the container declared directly below, and the row's note quotes the
 reason.  A suppression without a reason is not honored and is reported with
 the container, as is one on a container the component's C++ uses

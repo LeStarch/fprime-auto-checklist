@@ -15,7 +15,7 @@ declaration carries a reasoned suppression on the comment line above it::
     # NOLINTNEXTLINE(fprime-dp-priority-configurable): never produced; FPP requires a container with a record
     product container Dummy default priority 0
 
-The reason is required (10 characters or more).  A suppression without one,
+The reason is required (10 characters or more, holding three different words).  A suppression without one,
 or on a container the C++ requests, gets or receives, is reported.
 
 Note: F´ ships ``Svc.DpCatalog``/``Svc.DpManager`` style deployments where
@@ -32,6 +32,7 @@ from ._report import finish, make_parser
 from ._sources import impl_sources
 
 MIN_REASON = 10
+MIN_WORDS = 3
 # Comment, raw string, string or character literal: whichever starts first, so a ``//`` inside a
 # string is not a comment and a quote inside a comment opens no string.
 _NOT_CODE_RE = re.compile(
@@ -43,6 +44,13 @@ _NOT_CODE_RE = re.compile(
     re.DOTALL,
 )
 _FORM = f"# NOLINTNEXTLINE({DP_PRIORITY_SUPPRESSION}): <reason>"
+
+
+def reasoned(reason: str) -> bool:
+    """A reason is at least ``MIN_REASON`` characters holding ``MIN_WORDS`` different words of
+    two letters or more."""
+    words = {word.lower() for word in re.findall(r"[A-Za-z]{2,}", reason)}
+    return len(reason) >= MIN_REASON and len(words) >= MIN_WORDS
 
 
 def _code(text: str) -> str:
@@ -112,7 +120,7 @@ def main(argv=None) -> int:
             reason = container.priority_suppression
             if reason is not None:
                 use = container_use(container.name, args.module)
-                if len(reason) < MIN_REASON:
+                if not reasoned(reason):
                     problem += f"; its suppression gives no reason and is not honored (accepted form: {_FORM})"
                 elif use is not None:
                     problem += f"; its suppression is not honored because the component uses the container at {use}"
