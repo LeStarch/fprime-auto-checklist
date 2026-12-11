@@ -187,17 +187,27 @@ literal in a `case` label or a `static_assert` is still reported.
 
 `loop-bounds` (clang-tidy) accepts two more shapes.  An iterator walk
 `for (it = c.begin(); it != c.end(); ++it)` (also `cbegin`/`cend`, `it++`) over
-a local, a parameter or a member of `this` is bounded by its container when
-the body only dereferences the iterator (`*it`, `it->`), uses the container
-only as the object of const member calls, and does not hand out `this`.
-When the container is a member, a global or a reference, every call in the
-body must also be one that cannot change it: a const member function; a
-non-virtual function called on `this` whose body is visible and leaves it
-alone; a function of a local object; the compiler's own copy of a record of
-another class; a free function given nothing to write through (its body is
-followed when visible).  A call through a reference, a pointer or another
-member object, a virtual call, and a function whose body is not visible
-(an autocoded base-class function such as `log_*` or `*_out`) are reported.  A
+an F Prime fixed-capacity container is bounded by its container only when
+every statement of the body is one of a short list the check understands;
+anything else is reported.  The body may dereference the iterator (`*it`,
+`it->`), call the container library's const functions on the container, and
+write a local object named directly or a scalar member of `this`.  A call is
+accepted when it is given nothing to write through, is not virtual, and is one
+of: a const function of the container, its iterator or its entry; a function
+whose body is visible and is itself accepted (free, static, non-virtual const
+member, non-virtual member of the walk's own object); a non-virtual const
+member function with no visible body, when its class holds no pointer,
+reference, member pointer, function pointer or `mutable` member, directly or
+in a base or member object; a non-virtual member function of a local object
+of such a class.  Reported: a container whose address or reference is taken
+anywhere in the function and then written through; a call through a pointer
+or reference; a non-const call on another member object; a virtual call; a
+builtin; `new`; a lambda; a pointer to member; a free function with no
+visible body; and an unseen const member function of a class that holds a
+pointer.  The last includes the autocoded `log_*`, `tlmWrite_*` and `*_out`
+functions, because an F Prime component base class holds port pointers: an
+iterator walk that logs an event is reported
+(`Svc/TimeConverter/TimeConverter.cpp`).  A
 bound that is a run-time value held under a compile-time constant is a bound:
 `FW_MIN(n, MAX)`, `(n < MAX) ? n : MAX`, `std::min(n, MAX)`, `n % MAX`,
 `n & MASK`, with `n` not written in the loop and the cap (like any constant
