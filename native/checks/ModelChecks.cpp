@@ -642,6 +642,15 @@ private:
   // it is assigned to a member.  The hand-off is the call
   // or the assignment, not the construction, so a record sent on one branch only does not
   // cover the other branch.
+  static bool keeperName(const CXXMethodDecl *M) {
+    if (!M->getIdentifier())
+      return false;
+    std::string Name = M->getName().lower();
+    for (const char *Prefix : {"send", "enqueue", "push", "put", "insert", "emplace"})
+      if (StringRef(Name).startswith(Prefix))
+        return true;
+    return false;
+  }
   static bool handsOff(const Stmt *S, const ParmVarDecl *Op, const ParmVarDecl *Seq) {
     if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(S))
       return OC->getOperator() == OO_Equal && OC->getNumArgs() == 2 && thisField(OC->getArg(0)) &&
@@ -650,11 +659,13 @@ private:
       if (isReportingCall(C))
         return false;
       // A record handed over by address (`m_queue.send(reinterpret_cast<U8*>(&entry), sizeof(entry))`)
-      // is kept only by something that can keep it: a non-const member function of an object in
-      // non-local storage.  Any other call given the address (a comparison, a checksum) may just
-      // read the record.
+      // is kept only by something that can keep it: a non-const member function, named as one
+      // that takes an entry in (`send`, `enqueue`, `push`, `put`, `insert`, `emplace`), of an
+      // object in non-local storage.  Any other call given the address (a comparison, a
+      // checksum `update`, a `stats`) may just read the record.
       const auto *MC = dyn_cast<CXXMemberCallExpr>(C);
-      bool Keeps = MC && MC->getMethodDecl() && !MC->getMethodDecl()->isConst() && thisField(MC->getImplicitObjectArgument());
+      bool Keeps = MC && MC->getMethodDecl() && !MC->getMethodDecl()->isConst() && keeperName(MC->getMethodDecl()) &&
+                   thisField(MC->getImplicitObjectArgument());
       for (const Expr *A : C->arguments()) {
         const Expr *E = peel(A);
         if (const auto *U = dyn_cast<UnaryOperator>(E); U && U->getOpcode() == UO_AddrOf) {

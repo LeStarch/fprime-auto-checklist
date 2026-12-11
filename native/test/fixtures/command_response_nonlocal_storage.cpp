@@ -91,3 +91,15 @@ class Whole : public Base {
   FwOpcodeType m_deadOp; U32 m_deadSeq;
   FwOpcodeType m_liveOp; U32 m_liveSeq;
 };
+
+// Review round 2, row 1: by address, only a member whose method takes an entry in keeps the record.
+struct Crc { void update(const U8* data, unsigned long size); };
+struct Fifo { void stats(const U8* data, unsigned long size); int enqueue(const U8* data, unsigned long size); void pushBack(const U8* data); };
+struct Readers {
+  void cmdResponse_out(FwOpcodeType opCode, U32 cmdSeq, Fw::CmdResponse::T response);
+  Crc m_crc; Fifo m_fifo;
+  void N19_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; m_crc.update(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  void N20_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; m_fifo.stats(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  void L_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; (void)m_fifo.enqueue(reinterpret_cast<U8*>(&e), sizeof(e)); }
+  void M_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; m_fifo.pushBack(reinterpret_cast<U8*>(&e)); }
+};
