@@ -28,25 +28,40 @@ def line_percent_txt(text: str):
     """Line percentage from gcovr text output: the ``--txt`` table's ``TOTAL lines exec cover%``
     row (exact ratio) or a ``--print-summary`` ``lines: 98.7% (...)`` line; None when either counts no lines."""
     total = _TOTAL_RE.search(text)
-    if total and int(total.group(1)) > 0:
+    if total and 0 < int(total.group(1)) >= int(total.group(2)):
         return round(100.0 * int(total.group(2)) / int(total.group(1)), 2)
     if total:
-        return None
+        return None  # no lines, or more lines run than there are
     match = _LINES_RE.search(text)
     if not match or (match.group(2) is not None and int(match.group(2)) == 0):
         return None  # "lines: 0.0% (0 out of 0)": nothing was measured
-    return float(match.group(1))
+    return _percent(float(match.group(1)))
 
 
-def line_percent(doc: dict):
-    """Line percentage of a gcovr ``--json-summary`` document; None when it counts no lines."""
-    total = int(doc.get("line_total", 0) or 0)
-    covered = int(doc.get("line_covered", 0) or 0)
-    if total > 0:
-        return round(100.0 * covered / total, 2)
-    if "line_total" in doc or doc.get("line_percent") is None:
+def _count(value):
+    """A line count: a whole number that is not negative; None for anything else."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _percent(value):
+    """A percentage between 0 and 100; None for anything else (text, NaN, 200)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(doc["line_percent"])
+    return float(value) if 0.0 <= value <= 100.0 else None
+
+
+def line_percent(doc):
+    """Line percentage of a gcovr ``--json-summary`` document; None when it measured nothing:
+    not an object, no lines counted, or counts that cannot be (text, negative, more lines
+    covered than there are)."""
+    if not isinstance(doc, dict):
+        return None
+    if "line_total" in doc or "line_covered" in doc:
+        total, covered = _count(doc.get("line_total")), _count(doc.get("line_covered"))
+        if not total or covered is None or covered > total:
+            return None
+        return round(100.0 * covered / total, 2)
+    return _percent(doc.get("line_percent"))
 
 
 _TOOL_ERROR_RE = re.compile(
@@ -96,7 +111,7 @@ def main(argv=None) -> int:
         try:
             pct = line_percent(json.loads(args.summary_json.read_text(encoding="utf-8")))
             if pct is None:
-                skipped_reason = not_measured(f"{args.summary_json} counts no lines")
+                skipped_reason = not_measured(f"{args.summary_json} holds no usable line count")
         except (OSError, json.JSONDecodeError) as exc:
             failures.append(f"cannot read coverage summary {args.summary_json}: {exc}")
     elif shutil.which("fprime-util") is None or shutil.which("gcovr") is None:

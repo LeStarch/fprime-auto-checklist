@@ -140,3 +140,65 @@ def test_a_print_summary_of_zero_lines_is_not_measured(tmp_path):
     first, second = (json.loads(row) for row in records.read_text().splitlines())
     assert first["status"] == "skip" and "not measured" in first["detail"]
     assert second["status"] == "fail"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[]",
+        '"98%"',
+        "null",
+        "12",
+        '{"line_total":10,"line_covered":20}',
+        '{"line_total":10,"line_covered":-1}',
+        '{"line_total":-10,"line_covered":-20}',
+        '{"line_total":"ten","line_covered":5}',
+        '{"line_total":[10],"line_covered":5}',
+        '{"line_total":10,"line_covered":null}',
+        '{"line_total":10}',
+        '{"line_total":true,"line_covered":true}',
+        '{"line_total":10.5,"line_covered":10.5}',
+        '{"line_percent":200.0}',
+        '{"line_percent":-1}',
+        '{"line_percent":"high"}',
+        '{"line_percent":NaN}',
+    ],
+)
+def test_a_malformed_json_summary_is_not_measured(tmp_path, text):
+    """Review round 3, row 7: a summary that is not a count of lines measured nothing."""
+    records = tmp_path / "records.jsonl"
+    summary = tmp_path / "summary.json"
+    summary.write_text(text)
+    assert cov.main(["--module", str(tmp_path), "--summary-json", str(summary), "--json-output", str(records)]) == 0
+    record = json.loads(records.read_text().splitlines()[-1])
+    assert record["status"] == "skip" and "not measured" in record["detail"]
+
+
+def test_a_well_formed_json_summary_is_still_judged(tmp_path):
+    records = tmp_path / "records.jsonl"
+    summary = tmp_path / "summary.json"
+    for text, code in (
+        ('{"line_total":10,"line_covered":10}', 0),
+        ('{"line_total":10,"line_covered":1}', 1),
+        ('{"line_total":10,"line_covered":0}', 1),
+        ('{"line_percent":12.5}', 1),
+        ('{"line_percent":100}', 0),
+    ):
+        summary.write_text(text)
+        assert (
+            cov.main(["--module", str(tmp_path), "--summary-json", str(summary), "--json-output", str(records)]) == code
+        ), text
+    assert [json.loads(row)["status"] for row in records.read_text().splitlines()] == [
+        "pass",
+        "fail",
+        "fail",
+        "fail",
+        "pass",
+    ]
+
+
+def test_impossible_text_counts_are_not_measured():
+    assert cov.line_percent_txt("TOTAL 10 20 200%\n") is None
+    assert cov.line_percent_txt("lines: 200.0% (20 out of 10)\n") is None
+    assert cov.line_percent_txt("lines: 250.0%\n") is None
+    assert cov.line_percent_txt("TOTAL 10 10 100%\n") == 100.0
