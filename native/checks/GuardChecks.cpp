@@ -1094,50 +1094,160 @@ private:
     } else {
       return false;
     }
-    llvm::SmallPtrSet<const FunctionDecl *, 8> Seen;
-    return leftAlone(F->getBody(), It, C, Seen, 0);
+    Walk W;
+    W.It = It;
+    W.C = C;
+    W.Held = canon(C->getType().getNonReferenceType()->getAsCXXRecordDecl());
+    W.Iter = canon(ItVar->getType()->getAsCXXRecordDecl());
+    if (!W.Held)
+      return false;
+    if (const auto *Spec = dyn_cast<ClassTemplateSpecializationDecl>(W.Held))
+      for (const TemplateArgument &A : Spec->getTemplateArgs().asArray())
+        if (A.getKind() == TemplateArgument::Type)
+          if (const CXXRecordDecl *RD = canon(A.getAsType()->getAsCXXRecordDecl()))
+            W.Elems.insert(RD);
+    if (W.Iter)
+      for (const CXXMethodDecl *M : W.Iter->methods())
+        if (M->getOverloadedOperator() == OO_Star || M->getOverloadedOperator() == OO_Arrow) {
+          QualType T = M->getReturnType();
+          if (T->isReferenceType() || T->isPointerType())
+            T = T->getPointeeType();
+          if (const CXXRecordDecl *RD = canon(T->getAsCXXRecordDecl()); RD && !W.Elems.count(RD))
+            W.Entry.insert(RD);
+        }
+    return clean(F->getBody(), W, Component, 0);
   }
-  // The container can be reached other than by its name: it is a member, a global, or a
-  // reference.  (A local object can only be reached by naming it.)
-  static bool reachable(const ValueDecl *C) {
-    const auto *V = dyn_cast<VarDecl>(C);
-    return !V || !V->hasLocalStorage() || V->getType()->isReferenceType() || V->getType()->isPointerType();
+  // ---- what the body of a walk may hold ----
+  // The body is accepted only if every statement in it is of a kind listed here and is shown
+  // unable to change the container; anything else refuses the walk.  The container is taken
+  // to be reachable by any pointer, reference or callee, whatever its storage.
+  struct Walk {
+    const ValueDecl *It = nullptr;
+    const ValueDecl *C = nullptr;
+    const CXXRecordDecl *Held = nullptr;                // the container's class
+    const CXXRecordDecl *Iter = nullptr;                // the iterator's class
+    llvm::SmallPtrSet<const CXXRecordDecl *, 4> Entry;  // what `*it` / `it->` give, if not an element
+    llvm::SmallPtrSet<const CXXRecordDecl *, 4> Elems;  // the container's element, key and value classes
+    llvm::SmallSet<std::pair<const FunctionDecl *, unsigned>, 8> Seen;
+  };
+  // What a function body's `this` is: the object the walk runs in, an object the body may write
+  // (its writes stay inside an object shown not to be the container), or neither.
+  enum Self { Component, Own, Other };
+  static const CXXRecordDecl *canon(const CXXRecordDecl *RD) {
+    return RD && RD->hasDefinition() ? RD->getDefinition()->getCanonicalDecl() : nullptr;
+  }
+  static bool related(const CXXRecordDecl *A, const CXXRecordDecl *B) {
+    A = canon(A);
+    B = canon(B);
+    return A && B && (A == B || A->isDerivedFrom(B) || B->isDerivedFrom(A));
+  }
+  // A class of the container library whose const member functions are trusted unseen: the
+  // container (and its bases), its iterator, and the entry the iterator gives.
+  static bool library(const CXXRecordDecl *P, const Walk &W) {
+    P = canon(P);
+    if (!P || W.Elems.count(P))
+      return false;
+    if (related(P, W.Held) || P == W.Iter)
+      return true;
+    for (const CXXRecordDecl *E : W.Entry)
+      if (E == P || E->isDerivedFrom(P))
+        return true;
+    return false;
+  }
+  // An object of type T holds nothing through which code could reach another object: no
+  // pointer, reference, member pointer or function pointer, no `mutable` member, in itself, its
+  // bases or its member objects.  A member that is the container is allowed only where the
+  // caller says so (a const function cannot change it).
+  static bool sealed(QualType T, const Walk &W, bool MayHold, unsigned Depth = 0) {
+    T = T.getCanonicalType();
+    while (const auto *A = dyn_cast<ArrayType>(T.getTypePtr()))
+      T = A->getElementType().getCanonicalType();
+    if (T->isDependentType())
+      return false;
+    if (T->isArithmeticType() || T->isEnumeralType())
+      return true;
+    const CXXRecordDecl *RD = canon(T->getAsCXXRecordDecl());
+    if (!RD || Depth > 8 || RD->isUnion() || RD->isLambda())
+      return false;
+    if (related(RD, W.Held))
+      return MayHold;
+    for (const CXXBaseSpecifier &B : RD->bases())
+      if (!sealed(B.getType(), W, MayHold, Depth + 1))
+        return false;
+    for (const FieldDecl *F : RD->fields())
+      if (F->isMutable() || !sealed(F->getType(), W, MayHold, Depth + 1))
+        return false;
+    return true;
   }
   // No parameter gives the callee something to write through.
   static bool takesNothingToWrite(const FunctionDecl *F) {
+    if (F->isVariadic())
+      return false;
     for (const ParmVarDecl *P : F->parameters()) {
       QualType T = P->getType();
+      if (T->isDependentType() || T->isMemberPointerType() || T->isFunctionPointerType())
+        return false;
       if ((T->isReferenceType() || T->isPointerType()) && !T->getPointeeType().isConstQualified() && !T->isRValueReferenceType())
+        return false;
+      if ((T->isReferenceType() || T->isPointerType()) && (T->getPointeeType()->isPointerType() || T->getPointeeType()->isFunctionType()))
         return false;
     }
     return true;
   }
-  static bool followed(const FunctionDecl *F, const ValueDecl *C, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
-    const FunctionDecl *Def = nullptr;
-    if (Depth > 4 || !F->hasBody(Def))
-      return false;
-    return !Seen.insert(Def).second || leftAlone(Def->getBody(), nullptr, C, Seen, Depth + 1);
+  // Storage the body may write: a local object named directly (not a reference), an element of a
+  // local array, a member of such an object; a scalar member of `this`; anything in `this` when
+  // the body's object is one it may write.
+  static bool ownStorage(const Expr *E, const Walk &W, Self Me) {
+    E = E->IgnoreParens();
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+      const auto *V = dyn_cast<VarDecl>(DRE->getDecl());
+      return V && V->hasLocalStorage() && !V->getType()->isReferenceType() && V != W.It && V != W.C;
+    }
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
+      if (!F || F == W.C || F->getType()->isReferenceType() || related(F->getType()->getAsCXXRecordDecl(), W.Held))
+        return false;
+      const Expr *Base = ME->getBase()->IgnoreParenImpCasts();
+      if (isa<CXXThisExpr>(Base))
+        return Me == Own || (Me == Component && (F->getType()->isArithmeticType() || F->getType()->isEnumeralType()));
+      return !ME->isArrow() && ownStorage(ME->getBase(), W, Me);
+    }
+    if (const auto *AS = dyn_cast<ArraySubscriptExpr>(E)) {
+      const Expr *Base = AS->getBase()->IgnoreParenImpCasts();
+      return Base->getType()->isArrayType() && ownStorage(Base, W, Me);
+    }
+    return false;
   }
-  // A call that cannot change a container reachable other than by its name:
-  //  - a const member function;
-  //  - a non-virtual member function called on `this` whose body is visible and leaves it alone;
-  //  - a member function of a local object (not a reference or pointer);
-  //  - the compiler's own copy of a record of another class (`out = *it`);
-  //  - a free or static function taking nothing to write through, whose body, if visible, leaves it alone.
-  // Anything else (a call through a reference, a pointer or another member object, a virtual
-  // call, a function whose body is not visible, a callee given something to write through)
-  // may change it.
-  static bool harmlessCall(const CallExpr *Call, const ValueDecl *C, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
+  static bool followed(const FunctionDecl *F, Walk &W, Self Me, unsigned Depth) {
+    const FunctionDecl *Def = nullptr;
+    if (Depth > 4 || !F->hasBody(Def) || Def->isDependentContext())
+      return false;
+    if (!W.Seen.insert({Def, static_cast<unsigned>(Me)}).second)
+      return true;
+    if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Def))
+      for (const CXXCtorInitializer *I : Ctor->inits())
+        if (!clean(I->getInit(), W, Own, Depth + 1))
+          return false;
+    return clean(Def->getBody(), W, Me, Depth + 1);
+  }
+  // A call that cannot change the container:
+  //  - a const member function of the container library (see library);
+  //  - a function whose body is visible and is itself accepted: a free or static function, a
+  //    non-virtual const member function, a non-virtual member function of the walk's own object;
+  //  - a non-virtual const member function with no visible body, of a sealed class;
+  //  - a non-virtual member function called on storage the body may write, or on an object
+  //    of the container's element class, when that class is sealed and does not hold the container.
+  // No callee may be given something to write through, and none may be virtual, a builtin, or
+  // reached through a pointer to function.
+  static bool harmlessCall(const CallExpr *Call, Walk &W, Self Me, unsigned Depth) {
     if (Call->isTypeDependent() || Call->isValueDependent())
       return false;
     const FunctionDecl *F = Call->getDirectCallee();
-    if (!F)
+    if (!F || F->getBuiltinID() != 0 || !takesNothingToWrite(F))
       return false;
     const auto *M = dyn_cast<CXXMethodDecl>(F);
     if (!M || M->isStatic())
-      return takesNothingToWrite(F) && (!F->hasBody() || followed(F, C, Seen, Depth));
-    if (M->isConst())
-      return true;
+      return followed(F, W, Other, Depth);
     const Expr *Obj = nullptr;
     if (const auto *MC = dyn_cast<CXXMemberCallExpr>(Call))
       Obj = MC->getImplicitObjectArgument();
@@ -1145,72 +1255,119 @@ private:
       Obj = Call->getArg(0);
     if (!Obj)
       return false;
+    if (M->isConst() && library(M->getParent(), W))
+      return true;
+    if (M->isVirtual())
+      return false;
     Obj = Obj->IgnoreParenImpCasts();
-    if (isa<CXXThisExpr>(Obj))
-      return !M->isVirtual() && followed(M, C, Seen, Depth);
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(Obj))
-      if (const auto *V = dyn_cast<VarDecl>(DRE->getDecl());
-          V && V->hasLocalStorage() && !V->getType()->isReferenceType() && !V->getType()->isPointerType())
-        return true;
-    if ((M->isCopyAssignmentOperator() || M->isMoveAssignmentOperator()) && (M->isImplicit() || M->isDefaulted())) {
-      const CXXRecordDecl *Target = M->getParent();
-      const CXXRecordDecl *Held = C->getType().getNonReferenceType()->getPointeeCXXRecordDecl();
-      if (!Held)
-        Held = C->getType().getNonReferenceType()->getAsCXXRecordDecl();
-      if (!Held || !Held->hasDefinition() || !Target->hasDefinition())
-        return false;
-      return Target->getCanonicalDecl() != Held->getCanonicalDecl() && !Held->isDerivedFrom(Target) && !Target->isDerivedFrom(Held);
+    const bool OnThis = isa<CXXThisExpr>(Obj);
+    const bool Visible = M->hasBody() && !(M->isImplicit() || M->isDefaulted());
+    if (M->isConst()) {
+      if (Visible)
+        return followed(M, W, OnThis ? (Me == Own ? Other : Me) : Other, Depth);
+      return sealed(QualType(M->getParent()->getTypeForDecl(), 0), W, true);
     }
-    return false;
+    if (OnThis && Me == Component)
+      return Visible && followed(M, W, Component, Depth);
+    QualType T = OnThis ? QualType(M->getParent()->getTypeForDecl(), 0) : Obj->getType();
+    if (OnThis ? Me != Own : !(ownStorage(Obj, W, Me) || W.Elems.count(canon(T->getAsCXXRecordDecl()))))
+      return false;
+    if (!T->getAsCXXRecordDecl() || !sealed(T, W, false))
+      return false;
+    return !Visible || followed(M, W, Own, Depth);
   }
-    // Nothing in S can change the iterator or the container: the iterator is only dereferenced
-  // (`*it`, `it->`), the container is only the object of const member calls, `this` is not handed
-  // out, and every call is one that cannot change the container (see harmlessCall).
-  static bool leftAlone(const Stmt *S, const ValueDecl *It, const ValueDecl *C, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen,
-                        unsigned Depth) {
+  // Nothing in S can change the iterator or the container.  S is accepted only if it is one of
+  // the statements and expressions listed here; the iterator is only dereferenced, the container
+  // is only the object of the library's const calls, `this` is not handed out, every write is to
+  // storage the body may write (see ownStorage) and every call is harmless (see harmlessCall).
+  static bool clean(const Stmt *S, Walk &W, Self Me, unsigned Depth) {
     if (!S)
       return true;
-    if (isa<LambdaExpr>(S))
-      return false;
-    const auto ChildrenFrom = [&](const Stmt *Parent, const Stmt *Skip) {
+    const auto Rest = [&](const Stmt *Parent, const Stmt *Skip = nullptr, const Stmt *Skip2 = nullptr) {
       for (const Stmt *Child : Parent->children())
-        if (Child != Skip && !leftAlone(Child, It, C, Seen, Depth))
+        if (Child != Skip && Child != Skip2 && !clean(Child, W, Me, Depth))
           return false;
       return true;
     };
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(S))
-      return DRE->getDecl() != It && DRE->getDecl() != C;
-    if (const auto *Call = dyn_cast<CallExpr>(S); Call && reachable(C) && !harmlessCall(Call, C, Seen, Depth))
-      return false;
-    if (const auto *Ctor = dyn_cast<CXXConstructExpr>(S); Ctor && reachable(C) && !takesNothingToWrite(Ctor->getConstructor()))
-      return false;
-    if (const auto *O = dyn_cast<CXXOperatorCallExpr>(S)) {
-      const auto *M = dyn_cast_or_null<CXXMethodDecl>(O->getDirectCallee());
-      if (It && (O->getOperator() == OO_Star || O->getOperator() == OO_Arrow) && O->getNumArgs() == 1 && M && M->isConst() &&
-          refersTo(O->getArg(0), It))
-        return leftAlone(O->getCallee(), nullptr, C, Seen, Depth);
+    if (const auto *DS = dyn_cast<DeclStmt>(S)) {
+      for (const Decl *D : DS->decls()) {
+        const auto *V = dyn_cast<VarDecl>(D);
+        if (!V || !V->hasLocalStorage() || isa<DecompositionDecl>(V))
+          return false;
+      }
+      return Rest(S);
     }
-    if (const auto *U = dyn_cast<UnaryOperator>(S); U && It && U->getOpcode() == UO_Deref && refersTo(U->getSubExpr(), It))
+    if (isa<CompoundStmt>(S) || isa<IfStmt>(S) || isa<ForStmt>(S) || isa<WhileStmt>(S) || isa<DoStmt>(S) || isa<ReturnStmt>(S) ||
+        isa<BreakStmt>(S) || isa<ContinueStmt>(S) || isa<NullStmt>(S) || isa<SwitchStmt>(S) || isa<SwitchCase>(S))
+      return Rest(S);
+    const auto *E = dyn_cast<Expr>(S);
+    if (!E || E->isTypeDependent() || E->isValueDependent())
+      return false;
+    if (isa<IntegerLiteral>(E) || isa<FloatingLiteral>(E) || isa<CharacterLiteral>(E) || isa<StringLiteral>(E) ||
+        isa<CXXBoolLiteralExpr>(E) || isa<CXXNullPtrLiteralExpr>(E) || isa<UnaryExprOrTypeTraitExpr>(E) ||
+        isa<ImplicitValueInitExpr>(E) || isa<CXXScalarValueInitExpr>(E))
       return true;
-    if (const auto *ME = dyn_cast<MemberExpr>(S)) {
-      if (It && ME->isArrow() && refersTo(ME->getBase(), It))
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+      const ValueDecl *D = DRE->getDecl();
+      return D != W.It && D != W.C && (isa<VarDecl>(D) || isa<EnumConstantDecl>(D)) && !isa<DecompositionDecl>(D);
+    }
+    if (const auto *Call = dyn_cast<CallExpr>(E)) {
+      if (!harmlessCall(Call, W, Me, Depth))
+        return false;
+      const Expr *Obj = nullptr;
+      if (const auto *MC = dyn_cast<CXXMemberCallExpr>(Call))
+        Obj = MC->getImplicitObjectArgument();
+      else if (const auto *O = dyn_cast<CXXOperatorCallExpr>(Call); O && isa<CXXMethodDecl>(O->getDirectCallee()) && O->getNumArgs() > 0)
+        Obj = O->getArg(0);
+      // the object of an accepted call: `this`, the iterator (`*it`, `it->`) and the container
+      // (`c.size()`) are not read further
+      const auto *M = dyn_cast<CXXMethodDecl>(Call->getDirectCallee());
+      const Stmt *Skip = nullptr;
+      if (Obj && M && (isa<CXXThisExpr>(Obj->IgnoreParenImpCasts()) ||
+                       (M->isConst() && library(M->getParent(), W) && (refersTo(Obj, W.It) || container(Obj) == W.C))))
+        Skip = Obj;
+      if (isa<CXXMemberCallExpr>(Call)) {
+        // the callee is a MemberExpr holding the object
+        if (!Skip && !clean(Obj, W, Me, Depth))
+          return false;
+        return Rest(Call, Call->getCallee());
+      }
+      return Rest(Call, Call->getCallee(), Skip);
+    }
+    if (const auto *Ctor = dyn_cast<CXXConstructExpr>(E))
+      return takesNothingToWrite(Ctor->getConstructor()) && sealed(Ctor->getType(), W, true) && Rest(E);
+    if (const auto *U = dyn_cast<UnaryOperator>(E)) {
+      if (W.It && U->getOpcode() == UO_Deref && refersTo(U->getSubExpr(), W.It))
         return true;
-      if (ME->getMemberDecl() == C)
-        return false; // the container named on any object, other than for a const call
+      if (U->isIncrementDecrementOp() && !ownStorage(U->getSubExpr(), W, Me))
+        return false;
+      return Rest(E);
+    }
+    if (const auto *B = dyn_cast<BinaryOperator>(E)) {
+      if (B->isPtrMemOp() || (B->isAssignmentOp() && !ownStorage(B->getLHS(), W, Me)))
+        return false;
+      return Rest(E);
+    }
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      if (W.It && ME->isArrow() && refersTo(ME->getBase(), W.It))
+        return isa<FieldDecl>(ME->getMemberDecl());
+      if (ME->getMemberDecl() == W.C || !isa<FieldDecl>(ME->getMemberDecl()))
+        return false;
       if (isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()))
         return true; // `this->m_x`: `this` is not handed out
+      return Rest(E);
     }
-    if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S)) {
-      const CXXMethodDecl *M = Call->getMethodDecl();
-      const Expr *Obj = Call->getImplicitObjectArgument();
-      if (M && Obj && M->isConst() && container(Obj) == C) // `c.size()`
-        return ChildrenFrom(Call, Call->getCallee());
-      if (M && Obj && isa<CXXThisExpr>(Obj->IgnoreParenImpCasts()))
-        return ChildrenFrom(Call, Call->getCallee()); // judged by harmlessCall above
+    if (const auto *Cast = dyn_cast<CastExpr>(E)) {
+      if (isa<CXXReinterpretCastExpr>(E) || isa<CXXConstCastExpr>(E) || isa<CXXDynamicCastExpr>(E) || Cast->getCastKind() == CK_BitCast ||
+          Cast->getCastKind() == CK_IntegralToPointer || Cast->getCastKind() == CK_UserDefinedConversion)
+        return Cast->getCastKind() == CK_UserDefinedConversion && Rest(E);
+      return Rest(E);
     }
-    if (isa<CXXThisExpr>(S))
-      return !isa<FieldDecl>(C); // `this` handed to something that could reach the member
-    return ChildrenFrom(S, nullptr);
+    if (isa<ParenExpr>(E) || isa<ConditionalOperator>(E) || isa<ArraySubscriptExpr>(E) || isa<MaterializeTemporaryExpr>(E) ||
+        isa<ExprWithCleanups>(E) || isa<CXXBindTemporaryExpr>(E) || isa<CXXDefaultArgExpr>(E) || isa<CXXDefaultInitExpr>(E) ||
+        isa<InitListExpr>(E) || isa<ConstantExpr>(E) || isa<SubstNonTypeTemplateParmExpr>(E))
+      return Rest(E);
+    return false; // `this` handed out, a lambda, new/delete, goto, a label, try/throw, anything else
   }
 
   // ---- constant-capped bounds ----

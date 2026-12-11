@@ -39,3 +39,8 @@
 -316 iterator walk whose body calls a visible member function that leaves the container alone and a const base function; CodeQL sees no relational bound
 -317 iterator walk whose body calls a by-value free function and copies a record out; CodeQL sees no relational bound
 -318 iterator walk whose body uses a local object, a const call and a scalar member write; CodeQL sees no relational bound
+-352 iterator walk over a local container whose body calls a visible clean function; CodeQL sees no relational bound
+-359 iterator walk whose body calls a visible const member function that only reads; CodeQL sees no relational bound
+-360 iterator walk whose body calls an unseen const function of a class that holds no pointer; CodeQL sees no relational bound
+-366 iterator walk whose body uses a local object of a class that holds no pointer; CodeQL sees no relational bound
+-379 iterator walk whose body writes a local array and a scalar member and copies the element out; CodeQL sees no relational bound

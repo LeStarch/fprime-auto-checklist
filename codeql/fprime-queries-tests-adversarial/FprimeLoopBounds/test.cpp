@@ -69,7 +69,7 @@ struct Entry {
   const Entry& operator*() const { return *m_at; }
   const Entry* operator->() const { return m_at; }
 };
-struct ArraySet {
+template <class T, int N> struct ArraySet {
   Entry m_entries[8];
   U32 m_size;
   Iter begin() const { return Iter{m_entries}; }
@@ -77,7 +77,7 @@ struct ArraySet {
   U32 getSize() const { return m_size; }
   void insert(const Entry& e) { m_entries[m_size++] = e; }
   void clear() { m_size = 0; }
-}; } namespace walks { using Fw::Iter; using Fw::ArraySet; // an F Prime fixed-capacity container
+}; } namespace walks { using Fw::Iter; using ArraySet = Fw::ArraySet<Entry, 8>; // an F Prime fixed-capacity container
 void take(ArraySet& s);
 void advance(Iter& it);
 enum { MAX_ITEMS = 8 };
@@ -176,7 +176,7 @@ void touchPair(Pair& p);
 U32 g_count;
 struct Loops {
   U32 m_i;
-  Fw::ArraySet m_set;
+  walks::ArraySet m_set;
   Growable m_grow;
   void bump() { m_i = 0; }
   U32 peek() const { return m_i; }
@@ -214,7 +214,7 @@ struct Loops {
     for (Fw::Iter it = m_grow.begin(); it != m_grow.end(); ++it) { use(it->value); } // BAD
     nested::Fw::Local other;
     for (::Fw::Iter it = other.begin(); it != other.end(); ++it) { use(it->value); } // BAD: nested namespace named Fw
-    for (::Fw::Iter it = m_set.begin(); it != m_set.end(); ++it) { use(it->value); } // ok: Fw container
+    for (::Fw::Iter it = m_set.begin(); it != m_set.end(); ++it) { U32 v = it->value; (void)v; } // ok: Fw container
   }
   void caps(U32 n, unsigned long long big) {
     for (U32 i = 0; i < (n & ~0U); i++) { } // BAD: the mask keeps every bit
@@ -231,7 +231,7 @@ void notAContainer(const Fw::Pool& pool) {
 }
 namespace Fw { template <class T, int N> struct RedBlackTreeSet { walks::Entry m_e[N]; Iter begin() const { return Iter{m_e}; } Iter end() const { return Iter{m_e + N}; } }; }
 void reopenedNamespace(const Fw::RedBlackTreeSet<U32, 4>& set) {
-  for (Fw::Iter it = set.begin(); it != set.end(); ++it) { review::use(it->value); } // ok: a class template in a reopened Fw
+  for (Fw::Iter it = set.begin(); it != set.end(); ++it) { U32 v = it->value; (void)v; } // ok: a class template in a reopened Fw
 }
 namespace round2 {
 void use(U32);
@@ -284,9 +284,9 @@ void jumps(U32 k) {
 } // namespace round3
 namespace round3 {
 using walks::Entry;
-void freeValue(U32 v);
+inline void freeValue(U32 v) { (void)v; }
 void freeOut(U32* out);
-struct Helper { Fw::ArraySet* m_target; void poke() { m_target->clear(); } void set(U32 v); U32 get() const; };
+struct Plain { U32 m_v; void set(U32 v); U32 get() const; }; struct Helper { walks::ArraySet* m_target; void poke() { m_target->clear(); } void set(U32 v); U32 get() const; };
 struct AliasBase {
   virtual void handler(const Entry& e) = 0;
   void run_out(const Entry& e) { this->handler(e); }
@@ -294,15 +294,15 @@ struct AliasBase {
   U32 peek() const;
 };
 struct Alias : public AliasBase {
-  Fw::ArraySet m_map;
-  Fw::ArraySet* m_ptr;
+  walks::ArraySet m_map;
+  walks::ArraySet* m_ptr;
   Helper m_helper;
-  U32 m_count;
+  U32 m_count; Plain m_plain;
   void handler(const Entry& e) override { m_map.clear(); }
   void count(U32 v) { m_count += v; freeValue(v); }
-  void viaAlias() { Fw::ArraySet& m = m_map; m.clear(); }
-  void aliases(const Entry& e, Entry& out, Fw::ArraySet& ref) {
-    Fw::ArraySet& m = m_map;
+  void viaAlias() { walks::ArraySet& m = m_map; m.clear(); }
+  void aliases(const Entry& e, Entry& out, walks::ArraySet& ref) {
+    walks::ArraySet& m = m_map;
     for (auto it = m_map.begin(); it != m_map.end(); ++it) { m.insert(e); } // BAD: changed through a reference made before the loop
     for (auto it = m_map.begin(); it != m_map.end(); ++it) { m_ptr->clear(); } // BAD: through a member pointer
     for (auto it = m_map.begin(); it != m_map.end(); ++it) { m_helper.poke(); } // BAD: another member object may hold it
@@ -315,7 +315,68 @@ struct Alias : public AliasBase {
     for (auto it = ref.begin(); it != ref.end(); ++it) { this->log_out(it->value); } // BAD: a reference parameter may be the member
     for (auto it = m_map.begin(); it != m_map.end(); ++it) { count(it->value + this->peek()); } // ok: visible clean callee, const call
     for (auto it = m_map.begin(); it != m_map.end(); ++it) { freeValue(it->value); out = *it; } // ok: by-value free function, record copy
-    for (auto it = m_map.begin(); it != m_map.end(); ++it) { Helper h; h.set(m_helper.get()); m_count++; } // ok: local object, const call, scalar write
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { Plain h; h.set(m_plain.get()); m_count++; } // ok: local object, const call, scalar write
   }
 };
 } // namespace round3
+namespace round4 {
+using walks::Entry; using walks::ArraySet; using Fw::Iter;
+void opaque();
+void mutPtr(ArraySet* p);
+inline void seen(U32 v) { (void)v; }
+struct Helper { ArraySet* m_p; void poke() { m_p->insert(Entry{1}); } U32 peek() const { m_p->insert(Entry{1}); return 0; } U32 far() const; };
+struct Plain { U32 m_v; void set(U32 v) { m_v = v; } void far(U32 v); U32 get() const; };
+struct Links { U32 m_next[8]; void cut(); };
+ArraySet g_set;
+struct Comp {
+  ArraySet m_map;
+  ArraySet* m_alias;
+  Helper m_helper;
+  Plain m_plain;
+  Links m_links;
+  U32 m_store[8];
+  U32 m_count;
+  U32 cpriv() const { m_alias->insert(Entry{1}); return 0; }
+  U32 unseen() const;
+  U32 quiet() const { return m_count; }
+  void locals() {
+    ArraySet loc;
+    ArraySet* p = &loc;
+    ArraySet& r = loc;
+    Helper h{&loc};
+    for (Iter it = loc.begin(); it != loc.end(); ++it) { p->insert(*it); } // BAD: local container changed through a pointer to it
+    for (Iter it = loc.begin(); it != loc.end(); ++it) { r.insert(*it); } // BAD: through a reference to it
+    for (Iter it = loc.begin(); it != loc.end(); ++it) { mutPtr(p); } // BAD: callee given the pointer
+    for (Iter it = loc.begin(); it != loc.end(); ++it) { h.poke(); } // BAD: helper holding its address
+    for (Iter it = loc.begin(); it != loc.end(); ++it) { opaque(); } // BAD: a callee with no visible body
+    for (Iter it = loc.begin(); it != loc.end(); ++it) { seen(it->value); } // ok: local container, visible clean callee
+  }
+  void constCalls() {
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(cpriv()); } // BAD: const function writes through a pointer member
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(m_helper.peek()); } // BAD: const function of a member object does
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(m_helper.far()); } // BAD: unseen const function of a class holding a pointer
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(unseen()); } // BAD: unseen const function of this class, which holds a pointer
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(quiet()); } // ok: visible const function that only reads
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(m_plain.get()); } // ok: unseen const function of a class holding no pointer
+  }
+  void opaqueCalls(ArraySet& s) {
+    for (Iter it = g_set.begin(); it != g_set.end(); ++it) { opaque(); } // BAD: global container, unseen free function
+    for (Iter it = s.begin(); it != s.end(); ++it) { opaque(); } // BAD: reference container, unseen free function
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { Helper h = m_helper; h.poke(); } // BAD: local copy of a helper holding a pointer
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { Plain q = m_plain; q.set(it->value); q.far(1); } // ok: local object holding no pointer
+  }
+  void own(U32* raw, Entry& out, Plain& other) {
+    // attacks of our own
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { m_store[0] = 0; } // BAD: a member array may be the container's storage
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { *raw = 0; } // BAD: write through a pointer
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { U32& x = m_store[1]; x = 0; } // BAD: write through a reference
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { m_links.cut(); } // BAD: non-const call on a member object
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { other.set(1); } // BAD: non-const call through a reference to anything
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { m_plain.m_v = 1; } // BAD: write into a member object
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { U32 (Comp::*f)() const = &Comp::cpriv; seen((this->*f)()); } // BAD: pointer to member
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(__builtin_popcount(it->value)); } // BAD: a builtin
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { ArraySet* q = new ArraySet(); (void)q; } // BAD: new
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { U32 a[2] = {0, 0}; a[1] = it->value; m_count += a[1]; out = *it; } // ok: local array, scalar member, element copied out
+  }
+};
+} // namespace round4
