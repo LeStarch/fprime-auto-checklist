@@ -173,3 +173,11 @@ def test_an_id_table_with_a_verification_column_is_still_requirements(tmp_path):
         ("| ID | Requirements | Verification |\n|---|---|---|\n| BA-002 | The component shall Y | Inspection |\n"),
     )
     assert [(r.req_id, r.verification) for r in reqs] == [("BA-002", "Inspection")]
+
+
+def test_a_table_whose_first_column_is_id_is_still_a_requirements_table(tmp_path):
+    reqs = _load(
+        tmp_path,
+        "## Design\n\n| ID | Requirements |\n|---|---|\n| BA-002 | The component shall Y |\n",
+    )
+    assert [r.req_id for r in reqs] == ["BA-002"]

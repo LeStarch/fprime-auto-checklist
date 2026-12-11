@@ -41,3 +41,26 @@ def test_command_argument_names_are_collected(tmp_path: Path) -> None:
     model = load_module_model(tmp_path)
     assert model.commands == ["Dp", "Multi", "NoArgs"]
     assert model.command_args == ["reqType", "priority", "proc", "first", "second"]
+
+
+def test_comment_marks_inside_strings_do_not_hide_declarations(tmp_path: Path) -> None:
+    (tmp_path / "C.fpp").write_text(
+        "active component C {\n"
+        '    event A severity low format """Item #1"""\n'
+        "    sync command Mid()\n"
+        '    event B severity low format "at @ {}" # trailing "quote\n'
+        '    event Z severity low format """z"""\n'
+        '    event Y severity low format "product record Bogus: U32"\n'
+        "}\n"
+    )
+    model = load_module_model(tmp_path)
+    assert model.events == ["A", "B", "Z", "Y"]
+    assert model.commands == ["Mid"]
+    assert model.records == []
+
+
+def test_command_arguments_after_nested_parentheses(tmp_path: Path) -> None:
+    (tmp_path / "C.fpp").write_text(
+        "active component C {\n    sync command Dp(name: string size (4 + 2), $priority: U32)\n}\n"
+    )
+    assert load_module_model(tmp_path).command_args == ["name", "priority"]

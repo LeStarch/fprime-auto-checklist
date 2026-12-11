@@ -121,6 +121,7 @@ def _parse_markdown(path: Path) -> List[Requirement]:
             if (
                 named
                 and id_col is not None
+                and id_col > 0  # the item (command, record, ...) is named before its ID
                 and ver_col is None
                 and headers[id_col].strip().strip("*`").lower() == "id"
                 and not any("requirement" in h.lower() and h.strip().strip("*`").lower() != "requirements" for h in headers)

@@ -29,10 +29,10 @@ from typing import Dict, List, Tuple
 _COMMENT_RE = re.compile(r"(#|@<|@)[^\n]*")
 _COMMAND_RE = re.compile(r"\b(?:async|sync|guarded)\s+command\s+(\w+)")
 # The parenthesized formal parameters of a command, and the names in them (``$name: Type``).
-_COMMAND_ARGS_RE = re.compile(r"\b(?:async|sync|guarded)\s+command\s+\w+\s*\(([^)]*)\)")
+_COMMAND_OPEN_RE = re.compile(r"\b(?:async|sync|guarded)\s+command\s+\w+\s*\(")
 _ARG_NAME_RE = re.compile(r"\$?(\w+)\s*:")
 # A string literal; a word such as "event" inside a format string is not a declaration.
-_STRING_RE = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"')
+_LEX_RE = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|(?:#|@<|@)[^\n]*')
 _TELEMETRY_RE = re.compile(r"\btelemetry\s+(\w+)\s*:")
 _EVENT_RE = re.compile(r"\bevent\s+(?!port\b)(\w+)")
 _PARAM_RE = re.compile(r"\bparam\s+(\w+)\s*:")
@@ -110,6 +110,28 @@ def strip_comments(text: str) -> str:
     return _COMMENT_RE.sub("", text)
 
 
+def strip_comments_and_strings(text: str) -> str:
+    """Drop comments and empty every string literal, in one pass.
+
+    One pass, so that a ``#`` or ``@`` inside a string is not read as a comment and a
+    quote inside a comment is not read as a string.
+    """
+    return _LEX_RE.sub(lambda m: '""' if m.group(0).startswith('"') else "", text)
+
+
+def _formals(text: str, start: int) -> str:
+    """The formal parameters that begin at ``start``, up to the matching ``)``."""
+    depth = 1
+    for idx in range(start, len(text)):
+        if text[idx] == "(":
+            depth += 1
+        elif text[idx] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start:idx]
+    return ""
+
+
 def _dedupe(items):
     seen = set()
     out = []
@@ -151,14 +173,13 @@ def _parse_state_machines(text: str) -> List[StateMachine]:
 
 
 def parse_fpp_text(text: str, model: FppModel) -> None:
-    text = strip_comments(text)
-    names = _STRING_RE.sub('""', text)
-    model.commands.extend(_COMMAND_RE.findall(names))
-    for formals in _COMMAND_ARGS_RE.findall(names):
-        model.command_args.extend(_ARG_NAME_RE.findall(formals))
-    model.telemetry.extend(_TELEMETRY_RE.findall(names))
-    model.events.extend(_EVENT_RE.findall(names))
-    model.parameters.extend(_PARAM_RE.findall(names))
+    text = strip_comments_and_strings(text)
+    model.commands.extend(_COMMAND_RE.findall(text))
+    for match in _COMMAND_OPEN_RE.finditer(text):
+        model.command_args.extend(_ARG_NAME_RE.findall(_formals(text, match.end())))
+    model.telemetry.extend(_TELEMETRY_RE.findall(text))
+    model.events.extend(_EVENT_RE.findall(text))
+    model.parameters.extend(_PARAM_RE.findall(text))
     model.records.extend(_PRODUCT_RECORD_RE.findall(text))
     for match in _CONTAINER_STMT_RE.finditer(text):
         model.containers.append(

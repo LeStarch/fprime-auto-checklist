@@ -40,8 +40,11 @@ def main(argv=None) -> int:
         skipped_reason = "priorities managed by framework (--assume-managed)"
 
     # A command, a command argument (``Dp($priority: U32)``) or a parameter can carry the priority.
-    knobs = model.commands + model.command_args + model.parameters
-    generic_knob = any("priority" in knob.lower() for knob in knobs)
+    # An argument must be named exactly "priority": "threadPriority" is some other priority.
+    knobs = model.commands + model.parameters
+    generic_knob = any("priority" in knob.lower() for knob in knobs) or any(
+        arg.lower() == "priority" for arg in model.command_args
+    )
     failures = []
     if skipped_reason is None and not generic_knob:
         for container in model.containers:
