@@ -71,7 +71,9 @@ def leak_environment(base=None) -> dict:
     ``exitcode=0`` cannot switch the check off.
     """
     env = dict(os.environ if base is None else base)
-    forced = "detect_leaks=1:leak_check_at_exit=1:exitcode=" + _LSAN_EXIT
+    # log_path=stderr: an inherited log_path would send the leak report to a file, and the
+    # failing test would read as a test failure, not a leak.
+    forced = "detect_leaks=1:leak_check_at_exit=1:log_path=stderr:exitcode=" + _LSAN_EXIT
     for name in ("ASAN_OPTIONS", "LSAN_OPTIONS"):
         env[name] = ":".join(part for part in (_without(env.get(name, ""), _DROPPED), forced) if part)
     return env
@@ -79,7 +81,7 @@ def leak_environment(base=None) -> dict:
 
 # Inherited options that hide a leak: a suppression file may hold ``leak:*``, and an included
 # options file may hold anything.
-_DROPPED = ("suppressions", "print_suppressions", "include", "include_if_exists")
+_DROPPED = ("suppressions", "print_suppressions", "include", "include_if_exists", "log_path")
 
 
 def _without(options: str, names) -> str:

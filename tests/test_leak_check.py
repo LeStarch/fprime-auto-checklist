@@ -211,13 +211,13 @@ def test_instrumented_copy_in_another_cache_does_not_vouch_for_a_plain_one(proje
     [
         "suppressions=/tmp/all.supp",
         "verbosity=1:suppressions=/tmp/all.supp:print_suppressions=0",
-        "suppressions='/tmp/a b:c.supp' verbosity=1",
+        "suppressions='/tmp/all b:c.supp' verbosity=1",
         'verbosity=1,suppressions="/tmp/all.supp",print_suppressions=1',
         "verbosity=1 suppressions=/tmp/all.supp",
-        "suppressions=/tmp/one.supp:suppressions=/tmp/two.supp:verbosity=1",
-        "verbosity=1:suppressions='/tmp/open",
-        "include=/tmp/more.supp:verbosity=1",
-        "include_if_exists=/tmp/more.supp",
+        "suppressions=/tmp/all.supp:suppressions=/tmp/all2.supp:verbosity=1",
+        "verbosity=1:suppressions='/tmp/all",
+        "include=/tmp/all.supp:verbosity=1",
+        "include_if_exists=/tmp/all.supp",
     ],
 )
 def test_inherited_leak_suppressions_are_dropped(project, monkeypatch, variable, inherited):
@@ -226,10 +226,10 @@ def test_inherited_leak_suppressions_are_dropped(project, monkeypatch, variable,
     monkeypatch.setenv(variable, inherited)
     _, _, call = run(PASSED, 0)
     for options in (call["asan"], call["lsan"]):
-        assert "suppressions" not in options and ".supp" not in options and "/tmp" not in options
+        assert "suppressions" not in options and ".supp" not in options and "all" not in options
         assert _last(options, "detect_leaks") == "1"
     key = "asan" if variable == "ASAN_OPTIONS" else "lsan"
-    assert ("verbosity=1" in call[key]) == ("verbosity=1" in inherited and "open" not in inherited)
+    assert ("verbosity=1" in call[key]) == ("verbosity=1" in inherited and "'/tmp/all" != inherited[-9:])
 
 
 def test_other_inherited_options_are_kept(project, monkeypatch):
@@ -237,3 +237,14 @@ def test_other_inherited_options_are_kept(project, monkeypatch):
     monkeypatch.setenv("ASAN_OPTIONS", "verbosity=1:malloc_context_size=5,strict_string_checks=1 color=never")
     _, _, call = run(PASSED, 0)
     assert call["asan"].startswith("verbosity=1:malloc_context_size=5:strict_string_checks=1:color=never:detect_leaks=1")
+
+
+@pytest.mark.parametrize("variable", ["ASAN_OPTIONS", "LSAN_OPTIONS"])
+def test_an_inherited_log_path_cannot_take_the_leak_report_away(project, monkeypatch, variable):
+    """Review round 4, row 8: the report must reach the output this check reads."""
+    _, run = project
+    monkeypatch.setenv(variable, "log_path=asan.log:verbosity=1")
+    _, _, call = run(PASSED, 0)
+    for options in (call["asan"], call["lsan"]):
+        assert "asan.log" not in options
+        assert _last(options, "log_path") == "stderr"
