@@ -17,10 +17,20 @@ void accepted(F32 x) {
   sink(1e0);
   sink(-1.0f);
   sink(-1.0);
+  sink(-0.0);
+  sink(0e0);
+  sink(10);   // integer powers of ten keep their exemption
+  sink(1000);
   sink(x * -1.0f + 1.0);
 }
 void reported(F32 x, U32 n) {
   sink(2.0f);  // flagged
+  sink(10.0f);  // flagged
+  sink(20.0);   // flagged
+  sink(100.0f); // flagged
+  sink(1e3f);   // flagged
+  sink(-10.0);  // flagged
+  sink(x / 1000.0f); // flagged
   sink(-2.0f); // flagged
   sink(0.5f);  // flagged
   sink(1.5);   // flagged
