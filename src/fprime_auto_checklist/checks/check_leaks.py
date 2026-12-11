@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """U4 -- Memory leak check passes.
 
-Runs the component's unit-test executable under a leak checker and verifies it
-passes with no leaks or memory errors.  F Prime native unit-test builds are
-AddressSanitizer-instrumented (incompatible with valgrind), so those run with
-LeakSanitizer enabled (``ASAN_OPTIONS=detect_leaks=1``); uninstrumented
-executables run under valgrind (``--leak-check=full --error-exitcode=1``).
-The executable is located in the project's unit-test build cache
-(``build-fprime-*-ut/bin/<platform>/<module>_ut_exe``); when missing it is
-built with ``fprime-util build --ut`` first.  Exits non-zero with the failing
-output when leaks, memory errors or test failures are detected.
+Runs the component's unit tests with ``fprime-util check`` from the module
+directory, so the tests that run, their names and their working directories
+are the ones CMake registered with CTest (``register_fprime_ut``), and looks
+for leaks the sanitizer reports.  F Prime native unit-test builds are
+AddressSanitizer builds; LeakSanitizer is switched on through the environment
+(``ASAN_OPTIONS=detect_leaks=1``) and a leaking test exits with a code of its
+own.  The result separates three outcomes: a leak or memory error (fail), a
+unit test that fails without one (fail, reported as a test failure), and a
+run that could not have detected a leak -- no test ran, or a test executable
+is not a sanitizer build -- which is skipped (not checked), never passed.
 """
 
 import os
@@ -18,17 +19,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from ._report import finish, make_parser
 
-_LEAK_RE = re.compile(
-    r"(definitely lost:\s*[1-9][\d,]*|indirectly lost:\s*[1-9][\d,]*|ERROR SUMMARY:\s*[1-9][\d,]*\s+errors)",
-    re.IGNORECASE,
-)
-_VALGRIND = ["valgrind", "--leak-check=full", "--error-exitcode=1", "--errors-for-leak-kinds=definite,indirect"]
 _SANITIZER_RE = re.compile(r"(ERROR: (?:Leak|Address)Sanitizer: [^\n]*|SUMMARY: (?:Leak|Address)Sanitizer: [^\n]*)")
 _LSAN_EXIT = "23"
+# CTest result line: "1/2 Test #7: Svc_FileWorker_ut_exe .....   Passed   0.42 sec" / "***Failed" / "***Exception: ..."
+_RESULT_RE = re.compile(r"^\s*\d+/\d+\s+Test\s+#(\d+):\s+(\S+)\s+\.+\s*(.*?)\s+[\d.]+\s+sec", re.MULTILINE)
 
 
 def is_asan_instrumented(exe: Path) -> bool:
@@ -46,25 +44,66 @@ def project_root(module: Path) -> Optional[Path]:
     return None
 
 
-def ut_executables(module: Path) -> List[Path]:
+def test_executables(module: Path, name: str) -> List[Path]:
+    """The executable(s) built for the CTest test ``name`` (CTest names the test after its target)."""
     root = project_root(module)
-    if root is None:
-        return []
-    target = module.resolve().relative_to(root).as_posix().replace("/", "_")
-    return sorted(root.glob(f"build-fprime-*-ut/bin/*/{target}_ut_exe"))
+    return sorted(root.glob(f"build-fprime-*-ut/bin/*/{name}")) if root is not None else []
 
 
 def leaks_in(output: str) -> List[str]:
-    return sorted(set(_LEAK_RE.findall(output)) | set(_SANITIZER_RE.findall(output)))
+    return sorted(set(_SANITIZER_RE.findall(output)))
 
 
-def run_leak_check(exe: Path) -> "subprocess.CompletedProcess[str]":
-    if is_asan_instrumented(exe):
-        env = dict(os.environ)
-        env["ASAN_OPTIONS"] = "detect_leaks=1:exitcode=" + _LSAN_EXIT + ":" + env.get("ASAN_OPTIONS", "")
-        env["LSAN_OPTIONS"] = "exitcode=" + _LSAN_EXIT + ":" + env.get("LSAN_OPTIONS", "")
-        return subprocess.run([str(exe)], cwd=exe.parent, capture_output=True, text=True, env=env)
-    return subprocess.run(_VALGRIND + [str(exe)], cwd=exe.parent, capture_output=True, text=True)
+def ctest_results(output: str) -> Dict[str, dict]:
+    """Per test of a CTest run: its result word(s) and the output CTest echoed for it (``N: ...`` lines)."""
+    results = {}
+    for number, name, result in _RESULT_RE.findall(output):
+        lines = re.findall(rf"^{number}: (.*)$", output, re.MULTILINE)
+        results[name] = {"passed": result.strip() == "Passed", "result": result.strip(), "output": "\n".join(lines)}
+    return results
+
+
+def leak_environment(base=None) -> dict:
+    env = dict(os.environ if base is None else base)
+    env["ASAN_OPTIONS"] = "detect_leaks=1:exitcode=" + _LSAN_EXIT + ":" + env.get("ASAN_OPTIONS", "")
+    env["LSAN_OPTIONS"] = "exitcode=" + _LSAN_EXIT + ":" + env.get("LSAN_OPTIONS", "")
+    return env
+
+
+def judge(module: Path, returncode: int, output: str):
+    """(failures, skipped_reason, detail) for one ``fprime-util check`` run."""
+    results = ctest_results(output)
+    if not results:
+        if returncode != 0:
+            return [f"'fprime-util check' failed before any unit test ran:\n{output[-4000:]}"], None, ""
+        return [], "'fprime-util check' ran no unit test for the module, so no leak check was made", ""
+    failures = []
+    for name, result in results.items():
+        leaks = leaks_in(result["output"])
+        failures.extend(f"{name}: {leak}" for leak in leaks)
+        if not result["passed"] and not leaks:
+            failures.append(
+                f"{name}: unit test failure, not a leak ({result['result'].strip('*')}); no leak or memory error "
+                f"was reported, and the leak check is not complete until the test passes:\n{result['output'][-4000:]}"
+            )
+    if not failures and returncode != 0:
+        failures.append(f"'fprime-util check' exited {returncode} with every unit test passing:\n{output[-4000:]}")
+    if failures:
+        return failures, None, ""
+    unproven = [
+        name for name in results if not any(is_asan_instrumented(exe) for exe in test_executables(module, name))
+    ]
+    if unproven:
+        return (
+            [],
+            (
+                f"{', '.join(sorted(unproven))}: not found as an AddressSanitizer build in the unit-test build cache, "
+                "so the run could not detect a leak (generate the unit-test build with ENABLE_SANITIZER_ADDRESS=ON)"
+            ),
+            "",
+        )
+    names = ", ".join(sorted(results))
+    return [], None, f"{len(results)} CTest unit test(s) clean under LeakSanitizer via 'fprime-util check': {names}"
 
 
 def main(argv=None) -> int:
@@ -72,34 +111,17 @@ def main(argv=None) -> int:
     parser.add_argument("--jobs", type=int, default=None, help="Parallel jobs for the unit-test build")
     args = parser.parse_args(argv)
 
+    failures: List[str] = []
     skipped_reason = None
-    failures = []
     detail = ""
-    exes = ut_executables(args.module)
-    if shutil.which("valgrind") is None and not all(is_asan_instrumented(e) for e in exes):
-        skipped_reason = "valgrind not found on PATH (needed for uninstrumented unit-test executables)"
+    if shutil.which("fprime-util") is None:
+        skipped_reason = "fprime-util not found on PATH (needed to build and run the unit tests)"
     else:
-        if not exes:
-            if shutil.which("fprime-util") is None:
-                skipped_reason = "no unit-test executable found and fprime-util not on PATH to build one"
-            else:
-                cmd = ["fprime-util", "build", "--ut"] + (["-j", str(args.jobs)] if args.jobs else [])
-                proc = subprocess.run(cmd, cwd=args.module, capture_output=True, text=True)
-                if proc.returncode != 0:
-                    failures.append(f"'fprime-util build --ut' failed:\n{((proc.stdout or '') + (proc.stderr or ''))[-4000:]}")
-                exes = ut_executables(args.module)
-                if not exes and not failures:
-                    failures.append("unit-test executable not found after 'fprime-util build --ut'")
-        for exe in exes:
-            proc = run_leak_check(exe)
-            output = (proc.stdout or "") + (proc.stderr or "")
-            leaks = leaks_in(output)
-            if proc.returncode != 0 and not leaks:
-                failures.append(f"{exe.name} failed under the leak checker (exit {proc.returncode}):\n{output[-4000:]}")
-            failures.extend(f"{exe.name}: {leak}" for leak in leaks)
-        if exes and not failures:
-            tool = "LeakSanitizer" if all(is_asan_instrumented(e) for e in exes) else "valgrind"
-            detail = f"{len(exes)} unit-test executable(s) clean under {tool}"
+        cmd = ["fprime-util", "check"] + (["-j", str(args.jobs)] if args.jobs else [])
+        proc = subprocess.run(cmd, cwd=args.module, capture_output=True, text=True, env=leak_environment())
+        failures, skipped_reason, detail = judge(
+            args.module, proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+        )
     return finish(
         check_id="U4",
         name="Memory leak check passes",

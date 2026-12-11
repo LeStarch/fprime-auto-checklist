@@ -200,6 +200,15 @@ bound expression alone (`first + entry.count`, `(i + CHUNK) <= dataSize`,
 iterator, and `it != other.end()`.  CodeQL reports all of these; the
 differences are listed in the fixture's `divergence.txt`.
 
+`U4` (leak check, `--build`) runs `fprime-util check` in the module
+directory with LeakSanitizer switched on (`ASAN_OPTIONS=detect_leaks=1`), so
+the tests, their names and their working directories are the ones CMake
+registered with CTest.  A leak or memory error the sanitizer reports is a
+failure; a unit test that fails without one is a failure reported as a test
+failure, not a leak; a run that could not have found a leak (no test ran, or
+a test executable is not an AddressSanitizer build) is UNCHECKED.  valgrind
+is no longer used.
+
 `unchecked-array-index` (clang-tidy) accepts three more proofs that an index
 is inside the array.  (a) `arr[x.e]` where `x` is an FPP enum object, an
 `FW_ASSERT(x.isValid())` comes before the access on every path, nothing in

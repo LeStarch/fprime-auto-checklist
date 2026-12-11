@@ -301,7 +301,7 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
             "U4",
             "Unit tests pass a memory leak check",
             "unit-test",
-            "the leak check (unit-test executable under LeakSanitizer/valgrind) has not been run",
+            "the leak check ('fprime-util check' with LeakSanitizer on) has not been run",
         )
         if _topology.ci_projects(_repo_root(opts.module) or opts.project):
             _invoke(check_topology_build, base, records_file, log)
