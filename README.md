@@ -182,13 +182,21 @@ template-instantiation literals at the template's line (`magic-numbers`).  A lit
 the whole array subscript (`a[14]`) is not a magic number; `a[n + 14]` is.
 
 `command-response` accepts a handler that responds on every path, stores the
-opcode and sequence number in two members, or passes a record holding both
-to a call (such as a state machine `sendSignal`) or stores it in a member.  The
-record may be built from both, or be a local filled in with both by setters or
-field assignments before it is passed on.  It shows that the pair leaves the handler,
-not that a response is later sent: a callee that drops the record, or members
-that are never read back, are not detected.  A pair stored in an array slot
-(`m_slots[i].m_op = opCode`) or passed by pointer is reported although it is kept.
+opcode and sequence number in two places of non-local storage, or passes a
+record holding both to a call (such as a state machine `sendSignal` or a queue
+`send`), by value or by address (`&entry`), or stores it in non-local storage.
+Non-local storage is a member of the component, an element of or a field
+reached from one (`m_slots[i].m_op`, `m_cur.m_op`, `m_next->m_op`), a variable
+with static storage, or any of these through a local reference bound to it.
+The record may be built from both, or be a local filled in with both by setters
+or field assignments before it is passed on.  Still reported: a pair kept only
+in a local (or a local array or a reference to a local), only one of the two
+kept, both stored to the same place, a path that neither keeps nor answers,
+and a record passed only to an event or telemetry call.  It shows that the
+pair leaves the handler, not that a response is later sent: a callee that
+drops the record, or storage that is never read back, are not detected.  The
+CodeQL query has not been widened: with `--analyzer codeql` an array slot or a
+record passed by address is still reported.
 
 ## CodeQL licensing
 

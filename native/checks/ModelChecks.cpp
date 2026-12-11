@@ -402,19 +402,19 @@ private:
     const ParmVarDecl *OpParam = H->getParamDecl(0), *SeqParam = H->getParamDecl(1);
     // Fields this handler saves opCode and cmdSeq into.  The saved pair answers the command later;
     // the response itself is commonly sent from another translation unit, so no reader is required.
-    std::set<const FieldDecl *> DeferredOp, DeferredSeq;
+    std::set<const ValueDecl *> DeferredOp, DeferredSeq;
     llvm::SmallVector<const Stmt *, 8> Nodes;
     collect<Stmt>(H->getBody(), Nodes);
     for (const Stmt *N : Nodes) {
-      if (const FieldDecl *F = storedField(N, OpParam, Model))
+      if (const ValueDecl *F = storedField(N, OpParam, Model))
         DeferredOp.insert(F);
-      if (const FieldDecl *F = storedField(N, SeqParam, Model))
+      if (const ValueDecl *F = storedField(N, SeqParam, Model))
         DeferredSeq.insert(F);
     }
     // The pair needs two members: one member cannot hold both values.
     bool Distinct = false;
-    for (const FieldDecl *FOp : DeferredOp)
-      for (const FieldDecl *FSeq : DeferredSeq)
+    for (const ValueDecl *FOp : DeferredOp)
+      for (const ValueDecl *FSeq : DeferredSeq)
         Distinct |= FOp != FSeq;
     if (!Distinct) {
       DeferredOp.clear();
@@ -427,7 +427,7 @@ private:
       if (handsOff(S, OpParam, SeqParam))
         return true;
       const auto &Fields = Op ? DeferredOp : DeferredSeq;
-      for (const FieldDecl *F : Fields)
+      for (const ValueDecl *F : Fields)
         if (storesParamToField(S, Op ? OpParam : SeqParam, F, Model))
           return true;
       return false;
@@ -443,8 +443,8 @@ private:
     // Functions forwarding (opCode, cmdSeq) parameters to cmdResponse_out: param indices.
     std::map<const FunctionDecl *, std::set<std::pair<unsigned, unsigned>>> Forwarders;
     // Functions storing a parameter into a field: (param index, field).
-    std::map<const FunctionDecl *, std::set<std::pair<unsigned, const FieldDecl *>>> Storers;
-    std::set<std::pair<const FieldDecl *, const FieldDecl *>> DeferredReads;
+    std::map<const FunctionDecl *, std::set<std::pair<unsigned, const ValueDecl *>>> Storers;
+    std::set<std::pair<const ValueDecl *, const ValueDecl *>> DeferredReads;
   };
 
   static bool isCmdResponseOut(const CallExpr *C) {
@@ -487,15 +487,33 @@ private:
     }
     return E;
   }
-  // A member of the function's own object: `m_x`, `this->m_x` or `this->m_rec.m_x`; not a field of a local.
-  static const FieldDecl *thisField(const Expr *E) {
-    const auto *ME = dyn_cast<MemberExpr>(E->IgnoreParenImpCasts());
-    if (!ME)
+  // The declaration naming the non-local storage E designates, else null: a member of the
+  // function's own object (`m_x`, `this->m_rec.m_x`), an element of or a member reached from
+  // such storage (`m_slots[i]`, `m_slots[i].m_op`, `m_ptr->m_op`), a variable with static
+  // storage, or the same through a local reference bound to it.  A local, or a field or an
+  // element of a local, is not.  For an element the declaration is that of the array.
+  static const ValueDecl *thisField(const Expr *E, unsigned Depth = 0) {
+    if (!E || Depth > 8)
       return nullptr;
-    const Expr *Base = ME->getBase()->IgnoreParenImpCasts();
-    if (!isa<CXXThisExpr>(Base) && !thisField(Base))
-      return nullptr;
-    return dyn_cast<FieldDecl>(ME->getMemberDecl());
+    E = E->IgnoreParenImpCasts();
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      const Expr *Base = ME->getBase()->IgnoreParenImpCasts();
+      if (!isa<CXXThisExpr>(Base) && !thisField(Base, Depth + 1))
+        return nullptr;
+      return dyn_cast<FieldDecl>(ME->getMemberDecl());
+    }
+    if (const auto *AS = dyn_cast<ArraySubscriptExpr>(E))
+      return thisField(AS->getBase(), Depth + 1);
+    if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(E))
+      return OC->getOperator() == OO_Subscript && OC->getNumArgs() == 2 ? thisField(OC->getArg(0), Depth + 1) : nullptr;
+    if (const auto *R = dyn_cast<DeclRefExpr>(E))
+      if (const auto *V = dyn_cast<VarDecl>(R->getDecl())) {
+        if (V->hasGlobalStorage() && !V->getType()->isReferenceType())
+          return V;
+        if (V->getType()->isReferenceType() && !isa<ParmVarDecl>(V) && !V->getType().getNonReferenceType().isConstQualified())
+          return thisField(V->getInit(), Depth + 1);
+      }
+    return nullptr;
   }
   // Is local record V filled in after its declaration with both opCode and cmdSeq: each is an
   // argument of a member function called on V (a setter) or is assigned to a field of V, or a
@@ -542,6 +560,9 @@ private:
     if (!E || Depth > 8)
       return false;
     E = peel(E);
+    // `&entry`, as in `m_queue.send(reinterpret_cast<U8*>(&entry), sizeof(entry))`: the record itself.
+    if (const auto *U = dyn_cast<UnaryOperator>(E); U && U->getOpcode() == UO_AddrOf)
+      E = peel(U->getSubExpr());
     auto Built = [&](llvm::iterator_range<Stmt::const_child_iterator> Parts) {
       bool HasOp = false, HasSeq = false, Wraps = false;
       for (const Stmt *Part : Parts)
@@ -584,7 +605,7 @@ private:
   }
 
   // The field that statement S stores parameter P into (directly or through a storer call), else null.
-  static const FieldDecl *storedField(const Stmt *S, const ParmVarDecl *P, const ClassModel &M) {
+  static const ValueDecl *storedField(const Stmt *S, const ParmVarDecl *P, const ClassModel &M) {
     if (const auto *B = dyn_cast<BinaryOperator>(S); B && B->getOpcode() == BO_Assign)
       return paramOf(B->getRHS()) == P ? thisField(B->getLHS()) : nullptr;
     if (const auto *C = dyn_cast<CallExpr>(S))
@@ -595,7 +616,7 @@ private:
               return Field;
     return nullptr;
   }
-  static bool storesParamToField(const Stmt *S, const ParmVarDecl *P, const FieldDecl *F, const ClassModel &M) {
+  static bool storesParamToField(const Stmt *S, const ParmVarDecl *P, const ValueDecl *F, const ClassModel &M) {
     if (const auto *B = dyn_cast<BinaryOperator>(S); B && B->getOpcode() == BO_Assign)
       return thisField(B->getLHS()) == F && paramOf(B->getRHS()) == P;
     if (const auto *C = dyn_cast<CallExpr>(S))
@@ -625,7 +646,7 @@ private:
         collect<Stmt>(G->getBody(), Nodes);
         for (const Stmt *N : Nodes)
           for (const ParmVarDecl *P : G->parameters())
-            if (const FieldDecl *F = storedField(N, P, M))
+            if (const ValueDecl *F = storedField(N, P, M))
               Changed |= M.Storers[G->getCanonicalDecl()].insert({P->getFunctionScopeIndex(), F}).second;
       }
     }
