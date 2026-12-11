@@ -110,10 +110,21 @@ def test_status_cell_stamps_round_trip(tmp_path):
     verdicts = _fresh()
     by_id = {v.item.id: v for v in verdicts}
     by_id["1.4"].status, by_id["1.4"].kind, by_id["1.4"].commit = results.YES, results.BY_REVIEW, "1111111111111111"
-    by_id["2.12"].status, by_id["2.12"].kind, by_id["2.12"].notes = results.YES, results.OVERRIDE, ["D4 false positive."]
+    by_id["2.12"].status, by_id["2.12"].kind, by_id["2.12"].notes = (
+        results.YES,
+        results.OVERRIDE,
+        ["D4 false positive."],
+    )
     path = tmp_path / "cl.md"
-    path.write_text(render.render_markdown(verdicts, component="X", module_rel="Svc/X", commit="2222222222222222",
-                                           codeql=results.CodeqlEvidence(ran=False, reason="skipped")))
+    path.write_text(
+        render.render_markdown(
+            verdicts,
+            component="X",
+            module_rel="Svc/X",
+            commit="2222222222222222",
+            codeql=results.CodeqlEvidence(ran=False, reason="skipped"),
+        )
+    )
     text = path.read_text(encoding="utf-8")
     assert "| 🟢 YES @111111111111 by review |" in text and "| 🟢 YES @222222222222 overridden by reviewer |" in text
     doc = carry.parse_document(path)
@@ -130,8 +141,15 @@ def test_note_with_a_pipe_round_trips(tmp_path):
     by_id["5.4"].status, by_id["5.4"].kind = results.NO, results.BY_REVIEW
     by_id["5.4"].notes = ["SDD table header `| Name | Description |` has no port column."]
     path = tmp_path / "cl.md"
-    path.write_text(render.render_markdown(verdicts, component="X", module_rel="Svc/X", commit="2222222222222222",
-                                           codeql=results.CodeqlEvidence(ran=False, reason="skipped")))
+    path.write_text(
+        render.render_markdown(
+            verdicts,
+            component="X",
+            module_rel="Svc/X",
+            commit="2222222222222222",
+            codeql=results.CodeqlEvidence(ran=False, reason="skipped"),
+        )
+    )
     row = {v.item.id: v for v in carry.parse_document(path).verdicts}["5.4"]
     assert row.status == results.NO
     assert row.notes == ["SDD table header `| Name | Description |` has no port column."]

@@ -206,6 +206,10 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
     for rule in rules:
         findings.setdefault(rule, [])
     return CodeqlEvidence(
-        ran=True, tool=tool, findings=findings, rules_run=sorted(set(rules_run)), autocode_findings=autocode,
+        ran=True,
+        tool=tool,
+        findings=findings,
+        rules_run=sorted(set(rules_run)),
+        autocode_findings=autocode,
         suppressed=suppressed,
     )

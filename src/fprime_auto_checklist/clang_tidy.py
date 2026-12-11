@@ -16,8 +16,8 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import shlex
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -424,7 +424,9 @@ def nolint_overlay(module: Path, work_dir: Path, files: Iterable[Path] = ()) -> 
             continue
         for alias in (name, real):
             by_dir.setdefault(os.path.dirname(alias), {})[os.path.basename(alias)] = {
-                "name": os.path.basename(alias), "type": "file", "external-contents": copies[real]
+                "name": os.path.basename(alias),
+                "type": "file",
+                "external-contents": copies[real],
             }
     if not by_dir:
         return None
@@ -479,7 +481,12 @@ def comment_spans(text: str) -> Dict[int, List[Tuple[int, int, str]]]:
             end = n if end < 0 else end + 2
             add(i, end, "block")
             i = end
-        elif c == '"' and i and text[i - 1] == "R" and (i < 2 or not (text[i - 2].isalnum() or text[i - 2] == "_") or text[i - 2] in "uUL8"):
+        elif (
+            c == '"'
+            and i
+            and text[i - 1] == "R"
+            and (i < 2 or not (text[i - 2].isalnum() or text[i - 2] == "_") or text[i - 2] in "uUL8")
+        ):
             paren = text.find("(", i)
             close = -1 if paren < 0 else text.find(")" + text[i + 1 : paren] + '"', paren)
             end = n if close < 0 else close + (paren - i) + 1
@@ -583,22 +590,42 @@ def apply_suppressions(
                 col = m.start() + 1
                 exact = [n for n in (names or []) if n in tool]
                 if span[2] != "line":
-                    issue(path, number, col, f"NOLINT{kind} in a block comment is not an accepted suppression for "
-                          f"{_some(covered)}; use `// NOLINTNEXTLINE(<check>): <reason>` on the line above the finding.")
+                    issue(
+                        path,
+                        number,
+                        col,
+                        f"NOLINT{kind} in a block comment is not an accepted suppression for "
+                        f"{_some(covered)}; use `// NOLINTNEXTLINE(<check>): <reason>` on the line above the finding.",
+                    )
                     continue
                 if kind != "NEXTLINE":
-                    issue(path, number, col, f"NOLINT{kind} is not an accepted suppression for "
-                          f"{_some(covered)}; use `// NOLINTNEXTLINE(<check>): <reason>` on the line above the finding.")
+                    issue(
+                        path,
+                        number,
+                        col,
+                        f"NOLINT{kind} is not an accepted suppression for "
+                        f"{_some(covered)}; use `// NOLINTNEXTLINE(<check>): <reason>` on the line above the finding.",
+                    )
                     continue
                 if names is None or len(exact) != len(covered):
-                    issue(path, number, col, "NOLINTNEXTLINE must name each suppressed check exactly "
-                          f"(no empty list, no glob); as written it would cover {_some(covered)}.")
+                    issue(
+                        path,
+                        number,
+                        col,
+                        "NOLINTNEXTLINE must name each suppressed check exactly "
+                        f"(no empty list, no glob); as written it would cover {_some(covered)}.",
+                    )
                     continue
                 r = _REASON.match(d.group("rest"))
                 reason = r.group("reason") if r else ""
                 if len(reason) < MIN_REASON_CHARS:
-                    issue(path, number, col, f"NOLINTNEXTLINE({', '.join(exact)}) has no reason; "
-                          "write `// NOLINTNEXTLINE(<check>): <reason>`.")
+                    issue(
+                        path,
+                        number,
+                        col,
+                        f"NOLINTNEXTLINE({', '.join(exact)}) has no reason; "
+                        "write `// NOLINTNEXTLINE(<check>): <reason>`.",
+                    )
                     continue
                 slot = directives.setdefault(str(path), {}).setdefault(number, {})
                 for name in exact:
@@ -624,8 +651,13 @@ def apply_suppressions(
             for number, checks in sorted(lines.items()):
                 for name in sorted(checks):
                     if (file, number, name) not in used:
-                        issue(Path(file), number, 1, f"Unused suppression: NOLINTNEXTLINE({name}) "
-                              f"but {name} reports nothing on the next line; remove it.")
+                        issue(
+                            Path(file),
+                            number,
+                            1,
+                            f"Unused suppression: NOLINTNEXTLINE({name}) "
+                            f"but {name} reports nothing on the next line; remove it.",
+                        )
     return standing, suppressed, issues
 
 
@@ -765,8 +797,8 @@ def to_sarif(
                                 "level": "warning",
                                 "descriptor": {"id": "translation-unit-failed"},
                                 "message": {
-                                    "text": f"{_rel(Path(f), project)} was not analyzed completely (clang-tidy could not parse "
-                                    "it, or its included files could not be listed); findings may be missing"
+                                    "text": f"{_rel(Path(f), project)} was not analyzed completely (clang-tidy could "
+                                    "not parse it, or its included files could not be listed); findings may be missing"
                                 },
                             }
                             for f in failed_sources
@@ -793,7 +825,7 @@ def _clang_beside(clang_tidy: str) -> Optional[str]:
     """The clang++ that ships with this clang-tidy (same directory, same version suffix), if any."""
     resolved = shutil.which(clang_tidy) or clang_tidy
     for path in (Path(resolved), Path(os.path.realpath(resolved))):
-        suffix = path.name[len("clang-tidy"):] if path.name.startswith("clang-tidy") else ""
+        suffix = path.name[len("clang-tidy") :] if path.name.startswith("clang-tidy") else ""
         for name in (f"clang++{suffix}", "clang++", f"clang{suffix}"):
             if (path.parent / name).exists():
                 return str(path.parent / name)
@@ -837,7 +869,11 @@ def analyze(
             module,
             work_dir,
             included_files(
-                compdb, sources, work_dir / "include-scan.log", failures=scan_failed, fallback_compiler=_clang_beside(tidy)
+                compdb,
+                sources,
+                work_dir / "include-scan.log",
+                failures=scan_failed,
+                fallback_compiler=_clang_beside(tidy),
             ),
         ),
     )

@@ -107,18 +107,23 @@ def parse_previous(path: Path, json_path: Optional[Path] = None) -> PreviousChec
     return previous
 
 
-def section_sources_changed(project: Path, module: Path, section: str, since: Optional[str], current: Optional[str]) -> Optional[bool]:
+def section_sources_changed(
+    project: Path, module: Path, section: str, since: Optional[str], current: Optional[str]
+) -> Optional[bool]:
     """Did the files ``section`` judges change between ``since`` and ``current``? (git; None when it cannot tell)."""
     if not since or not current:
         return None
     if since == current or current.startswith(since) or since.startswith(current):
         return False
     from .fingerprint import section_inputs
+
     paths = section_inputs(module).get(section) or []
     rels = [str(q.resolve().relative_to(project.resolve())) for q in paths if q.exists()]
     if not rels:
         return None
-    proc = subprocess.run(["git", "diff", "--quiet", since, current, "--", *rels], cwd=project, capture_output=True, text=True)
+    proc = subprocess.run(
+        ["git", "diff", "--quiet", since, current, "--", *rels], cwd=project, capture_output=True, text=True
+    )
     return False if proc.returncode == 0 else True if proc.returncode == 1 else None
 
 
@@ -259,12 +264,15 @@ class Document:
 
 
 def parse_document(path: Path) -> Document:
-    from .results import get_item, judge_all, CodeqlEvidence
+    from .results import CodeqlEvidence, judge_all
+
     previous = parse_previous(path)
     text = path.read_text(encoding="utf-8", errors="replace")
+
     def _m(rx, default=""):
         m = rx.search(text)
         return m.group(1).strip() if m else default
+
     verdicts: List[Verdict] = []
     for verdict in judge_all({}, CodeqlEvidence(ran=False, reason="")):  # the item list, in order
         row = previous.rows.get(verdict.item.id)

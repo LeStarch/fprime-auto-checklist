@@ -49,7 +49,8 @@ ignore = ["S603", "S607"]  # subprocess runs list-form argv with no shell; call 
 # Checklist item texts are quoted verbatim from the checklist document.
 "src/fprime_auto_checklist/checklist.py" = ["E501"]
 # Vendored from nasa/fprime-actions unchanged apart from import rewriting.
-"src/fprime_auto_checklist/checks/*" = ["E501", "B007", "B023"]
+# S105 there is a false positive on a variable named `token` compared with a brace.
+"src/fprime_auto_checklist/checks/*" = ["E501", "B007", "B023", "B905", "I001", "S105"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

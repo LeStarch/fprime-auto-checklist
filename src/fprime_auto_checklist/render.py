@@ -9,7 +9,19 @@ from typing import Dict, List, Optional
 from . import __version__
 from .checklist import CHECKLIST_VERSION, SECTIONS
 from .fingerprint import format_fingerprints
-from .results import NA, NO, REVIEW, STATUS_LABELS, UNCHECKED, YES, CodeqlEvidence, Verdict, status_cell, summarize, verdicts_to_json
+from .results import (
+    NA,
+    NO,
+    REVIEW,
+    STATUS_LABELS,
+    UNCHECKED,
+    YES,
+    CodeqlEvidence,
+    Verdict,
+    status_cell,
+    summarize,
+    verdicts_to_json,
+)
 from .stages import STAGES, Decision, QueueEntry, rule_text
 
 LEGEND = (
@@ -83,8 +95,9 @@ def render_markdown(
     lines += [
         "",
         f"**Note:** Any status other than **{STATUS_LABELS[YES]}** requires an explanation in the **Notes** column. "
-        "A Status cell reads `<status> @<commit>`: decided by the tool at that commit; `by review` when a reviewer decided a "
-        "row the tool left open; `overridden by reviewer` when a reviewer replaced the tool's verdict (reason in Notes).",
+        "A Status cell reads `<status> @<commit>`: decided by the tool at that commit; `by review` when a reviewer "
+        "decided a row the tool left open; `overridden by reviewer` when a reviewer replaced the tool's verdict "
+        "(reason in Notes).",
         "",
         "## Definitions",
         "",
@@ -122,8 +135,11 @@ def render_markdown(
             )
             lines.append("")
             for entry in queue:
-                why = {"review": "review", "stale": "re-review (inputs changed)",
-                       "read": "read the tool's finding; override only if it is wrong"}[entry.reason]
+                why = {
+                    "review": "review",
+                    "stale": "re-review (inputs changed)",
+                    "read": "read the tool's finding; override only if it is wrong",
+                }[entry.reason]
                 rule = f" [{entry.rule}]" if entry.rule else ""
                 lines.append(f"- **{entry.id}** ({why}{rule}) \u2014 {STATUS_LABELS[entry.status]}")
         else:

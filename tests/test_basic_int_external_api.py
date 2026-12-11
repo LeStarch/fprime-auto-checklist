@@ -27,9 +27,19 @@ def test_only_declarations_not_dictated_by_an_external_api_are_reported():
         if "// flagged" in line
     }
     proc = subprocess.run(
-        [_clang_tidy(), f"--load={PLUGIN}", "--config={}", "--checks=-*,fprime-basic-int-types", "--quiet",
-         str(FIXTURE), "--", "-std=c++14"],
-        capture_output=True, text=True, check=False,
+        [
+            _clang_tidy(),
+            f"--load={PLUGIN}",
+            "--config={}",
+            "--checks=-*,fprime-basic-int-types",
+            "--quiet",
+            str(FIXTURE),
+            "--",
+            "-std=c++14",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     reported = {int(m.group(1)) for m in re.finditer(r"\.cpp:(\d+):\d+: warning: .*basic integral type", proc.stdout)}
     assert expected and reported == expected
