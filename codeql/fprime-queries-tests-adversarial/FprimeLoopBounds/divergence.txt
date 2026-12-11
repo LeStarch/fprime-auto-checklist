@@ -29,3 +29,10 @@
 -223 bound masked by a constant that keeps half the bits; CodeQL accepts only a constant or a variable as the bound
 -224 64-bit value reduced modulo a 32-bit constant; CodeQL accepts only a constant or a variable as the bound
 -234 iterator walk over an Fw fixed-capacity class template declared in a reopened namespace; CodeQL sees no relational bound
++207 counter stepped again in the body (`i++; i += 2`) on top of the for-increment; CodeQL only asks that an increment exists
++240 second step in the body (`i += 2`) on top of the for-increment; CodeQL only asks that an increment exists
++241 body adds a constant that wraps the counter back (`i += 0xFFFFFFFFU`); CodeQL only asks that an increment exists
++242 conditional extra step in the body; CodeQL only asks that an increment exists
++244 counter stepped twice in the for-increment (`i++, i++`); CodeQL only asks that an increment exists
++246 while counter stepped twice in the body; CodeQL only asks that an increment exists
++248 while counter with a conditional extra step after its step; CodeQL only asks that an increment exists

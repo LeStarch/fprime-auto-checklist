@@ -204,7 +204,7 @@ struct Loops {
     for (U32 i = MAX_ITEMS; i > 0; i--) { i++; } // BAD: stepped up while counting down
   }
   void untouched() {
-    for (U32 i = 0; i < MAX_ITEMS; i++) { use(i); look(i); (void)i; i++; i += 2; } // ok: read, const reference, extra steps forward
+    for (U32 i = 0; i < MAX_ITEMS; i++) { use(i); look(i); (void)i; i++; i += 2; } // BAD: stepped again in the body
     for (m_i = 0; m_i < MAX_ITEMS; m_i++) { use(peek()); use(this->m_i); } // ok: const member call
     for (U32 i = MAX_ITEMS; i > 0; i--) { use(i); } // ok: counts down
   }
@@ -233,3 +233,26 @@ namespace Fw { template <class T, int N> struct RedBlackTreeSet { walks::Entry m
 void reopenedNamespace(const Fw::RedBlackTreeSet<U32, 4>& set) {
   for (Fw::Iter it = set.begin(); it != set.end(); ++it) { review::use(it->value); } // ok: a class template in a reopened Fw
 }
+namespace round2 {
+void use(U32);
+void look(const U32&);
+void steps(bool c) {
+  for (U32 i = 0; i < 10; i++) { i += 2; } // BAD: second step in the body
+  for (U32 i = 0; i < 10; i++) { i += 0xFFFFFFFFU; } // BAD: wraps, never ends
+  for (U32 i = 0; i < 10; i++) { if (c) { i++; } } // BAD: conditional extra step
+  for (U32 i = 0; i < 10; i += 0xFFFFFFFFU) { use(i); } // BAD: the step wraps the counter back
+  for (U32 i = 0; i < 10; i++, i++) { use(i); } // BAD: stepped twice in the increment
+  U32 w = 0;
+  while (w < 10) { w++; w += 3; } // BAD: stepped twice
+  U32 x = 0;
+  while (x < 10) { use(x); x++; if (c) { x += 1; } } // BAD: conditional extra step
+  for (U32 i = 0; i < 10; i++) { use(i); look(i); (void)i; } // ok: read only
+  for (U32 i = 0; i < 10; i += 2) { use(i); } // ok: constant step in the increment
+  for (U32 i = 0; i < 10; i = i + 3) { use(i); } // ok
+  U32 y = 0;
+  while (y < 10) { use(y); y++; } // ok: the one unconditional step
+  U32 z = 0;
+  while (z < 10) { use(z); z += 2; } // ok
+  for (U32 i = 0; i < 10;) { use(i); i++; } // ok: stepped in the body only
+}
+} // namespace round2

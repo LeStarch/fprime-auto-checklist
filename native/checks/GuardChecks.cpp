@@ -1203,16 +1203,65 @@ private:
   static bool unchangedIn(const ValueDecl *V, const Scope &W) {
     return neverEscapes(V, W) && untouchedIn(W.Loop, V, nullptr, false, *W.Ctx);
   }
-  // The loop changes the counter V only by stepping it in its direction.  The for-init is the
-  // counter's start, not a change.
+  // The loop changes the counter V only by its one step: the for-increment when that steps it,
+  // else the unconditional top-level body statement `alwaysStepped` found.  Any other write,
+  // a second step in the body included (`i += 2` can skip the bound or wrap), is a change.
+  // The for-init is the counter's start, not a change.
   static bool onlySteppedIn(const ValueDecl *V, bool Upper, const Scope &W) {
     if (!neverEscapes(V, W))
       return false;
-    const auto *F = dyn_cast<ForStmt>(W.Loop);
-    for (const Stmt *C : W.Loop->children())
-      if (!(F && C == F->getInit()) && !untouchedIn(C, V, &Upper, false, *W.Ctx))
+    ASTContext &Ctx = *W.Ctx;
+    const Stmt *Init = nullptr, *Body = nullptr;
+    const Expr *Inc = nullptr;
+    if (const auto *F = dyn_cast<ForStmt>(W.Loop)) {
+      Init = F->getInit();
+      Inc = F->getInc();
+      Body = F->getBody();
+    } else if (const auto *Wh = dyn_cast<WhileStmt>(W.Loop)) {
+      Body = Wh->getBody();
+    } else if (const auto *D = dyn_cast<DoStmt>(W.Loop)) {
+      Body = D->getBody();
+    }
+    const Stmt *Holder = nullptr;
+    if (Inc && (isStep(Inc->IgnoreParenImpCasts(), V, Upper, Ctx) || stepInCommaList(Inc, V, Upper, Ctx))) {
+      Holder = Inc;
+    } else if (const auto *CS = dyn_cast_or_null<CompoundStmt>(Body)) {
+      for (const Stmt *S : CS->body())
+        if (isa<Expr>(S) && containsStep(S, V, Upper, Ctx)) {
+          Holder = S;
+          break;
+        }
+    } else if (Body && isa<Expr>(Body) && containsStep(Body, V, Upper, Ctx)) {
+      Holder = Body;
+    }
+    if (!Holder || countSteps(Holder, V, Upper, Ctx) != 1)
+      return false;
+    return onlyHolderSteps(W.Loop, Init, Body, Holder, V, Upper, Ctx);
+  }
+  static bool onlyHolderSteps(const Stmt *S, const Stmt *Init, const Stmt *Body, const Stmt *Holder, const ValueDecl *V, bool Upper,
+                              ASTContext &Ctx) {
+    for (const Stmt *C : S->children()) {
+      if (!C || C == Init)
+        continue;
+      if (C == Holder) {
+        if (!untouchedIn(C, V, &Upper, false, Ctx))
+          return false;
+      } else if (C == Body && isa<CompoundStmt>(C)) {
+        if (!onlyHolderSteps(C, Init, Body, Holder, V, Upper, Ctx))
+          return false;
+      } else if (!untouchedIn(C, V, nullptr, false, Ctx)) {
         return false;
+      }
+    }
     return true;
+  }
+  static unsigned countSteps(const Stmt *S, const ValueDecl *V, bool Upper, ASTContext &Ctx) {
+    if (!S || isa<LambdaExpr>(S))
+      return 0;
+    unsigned N = isStep(S, V, Upper, Ctx) ? 1 : 0;
+    for (const Stmt *C : S->children())
+      N += countSteps(C, V, Upper, Ctx);
+    return N;
   }
   // A value that cannot change while the loop runs: a constant, or a variable the loop leaves alone.
   static bool stable(const Expr *E, const Scope &W) {
@@ -1297,6 +1346,12 @@ private:
         return true;
     return false;
   }
+  // A positive constant under half the counter's range: `i += 0xFFFFFFFFU` on a U32 wraps and
+  // steps the counter back.
+  static bool forwardStep(const Expr::EvalResult &Res, const ValueDecl *V, ASTContext &Ctx) {
+    const llvm::APSInt &Step = Res.Val.getInt();
+    return Step > 0 && V->getType()->isIntegerType() && Step.getActiveBits() < Ctx.getIntWidth(V->getType());
+  }
   static bool isStep(const Stmt *S, const ValueDecl *V, bool Upper, ASTContext &Ctx) {
     if (!S)
       return false;
@@ -1307,16 +1362,16 @@ private:
         return false;
       Expr::EvalResult Res;
       if (B->getOpcode() == (Upper ? BO_AddAssign : BO_SubAssign))
-        return B->getRHS()->EvaluateAsInt(Res, Ctx) && Res.Val.getInt() > 0;
+        return B->getRHS()->EvaluateAsInt(Res, Ctx) && forwardStep(Res, V, Ctx);
       if (B->getOpcode() == BO_Assign) {
         const auto *Inner = dyn_cast<BinaryOperator>(B->getRHS()->IgnoreParenImpCasts());
         if (!Inner || Inner->getOpcode() != (Upper ? BO_Add : BO_Sub))
           return false;
         const Expr *L = Inner->getLHS()->IgnoreParenImpCasts(), *Rr = Inner->getRHS()->IgnoreParenImpCasts();
         if (Upper)
-          return (accessedDecl(L) == V && Rr->EvaluateAsInt(Res, Ctx) && Res.Val.getInt() > 0) ||
-                 (accessedDecl(Rr) == V && L->EvaluateAsInt(Res, Ctx) && Res.Val.getInt() > 0);
-        return accessedDecl(L) == V && Rr->EvaluateAsInt(Res, Ctx) && Res.Val.getInt() > 0;
+          return (accessedDecl(L) == V && Rr->EvaluateAsInt(Res, Ctx) && forwardStep(Res, V, Ctx)) ||
+                 (accessedDecl(Rr) == V && L->EvaluateAsInt(Res, Ctx) && forwardStep(Res, V, Ctx));
+        return accessedDecl(L) == V && Rr->EvaluateAsInt(Res, Ctx) && forwardStep(Res, V, Ctx);
       }
     }
     return false;
