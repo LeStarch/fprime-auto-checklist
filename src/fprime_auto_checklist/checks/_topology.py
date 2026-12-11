@@ -187,16 +187,20 @@ def ci_built_uses(root: Path, module: Path) -> List[str]:
         return []
     model = load(root)
     lines = []
-    for name, chain in sorted(uses(model, components).items()):
+    found = uses(model, components)
+    # Topologies a deployment found here reaches: those are named by the deployment's own line.
+    imported = {link for name, chain in found.items() if model.topologies[name].deployment for link in chain[1:-1]}
+    for name, chain in sorted(found.items()):
         top = model.topologies[name]
         workflow = projects.get(_project_of(top.path.resolve().parent, root))
         if workflow is None or not registered(top.path):
             continue
         kind = "deployment" if top.deployment else "topology"
+        alone = "" if top.deployment or name in imported else "; no deployment in the repository includes this topology"
         via = f" through {' -> '.join(chain[1:-1])}" if len(chain) > 2 else ""
         lines.append(
             f"{kind} {name} ({top.path.resolve().relative_to(root).as_posix()}) instantiates "
-            f"{chain[-1]}{via}; built by CI workflow {workflow}"
+            f"{chain[-1]}{via}; built by CI workflow {workflow}{alone}"
         )
     # Deployments first: they are the stronger evidence.
     return sorted(lines, key=lambda line: not line.startswith("deployment"))

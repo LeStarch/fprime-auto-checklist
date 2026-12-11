@@ -77,6 +77,19 @@ def test_component_reached_through_a_subtopology_names_the_deployment(tmp_path):
     assert "not built by this run" in record["detail"]
 
 
+def test_subtopology_no_deployment_includes_is_accepted_and_says_so(tmp_path):
+    repo = _repo(tmp_path)
+    assert "no deployment in the repository" not in _c1(repo, "Thing", tmp_path)["detail"]
+    top = repo / "Deployments" / "Dep" / "Top" / "topology.fpp"
+    top.write_text(top.read_text().replace("    instance Sub.Subtopology\n", ""))
+    record = _c1(repo, "Thing", tmp_path)
+    assert record["status"] == "pass"
+    assert record["detail"].startswith(
+        "topology Sub.Subtopology (Svc/Subtopologies/Sub/Sub.fpp) instantiates Sub.thing"
+    )
+    assert "no deployment in the repository includes this topology" in record["detail"]
+
+
 def test_component_instantiated_directly_in_the_deployment(tmp_path):
     record = _c1(_repo(tmp_path), "Other", tmp_path)
     assert record["status"] == "pass"
