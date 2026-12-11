@@ -21,7 +21,18 @@ typedef unsigned char U8;
 typedef unsigned short U16;
 typedef unsigned int U32;
 typedef unsigned long long U64;
-namespace std { typedef long ptrdiff_t; }
+namespace std {
+typedef long ptrdiff_t;
+typedef unsigned long size_t;
+typedef int int32_t;
+typedef long long int64_t;
+typedef unsigned short uint16_t;
+}
+// As a platform and a project configuration define them.
+typedef int PlatformIntType;
+typedef PlatformIntType FwIndexType;
+typedef I64 FwSignedSizeType;
+typedef I32 FwEnumStoreType;
 """
 
 HEADERS = {
@@ -37,6 +48,7 @@ struct Mod {
     static constexpr I64 US_PER_MINUTE = 60 * US_PER_SECOND;
     static constexpr I64 HUGE_SCALE = 17179869184LL * 4;
     static constexpr I32 SMALL = 1000;
+    static constexpr long long PLAIN_TYPED = 1000;
     static constexpr I64 FROM_CONFIG = CFG_SCALE;
     static constexpr I64 FROM_MACRO = MACRO_SCALE;
     static constexpr I64 FROM_SIZEOF = sizeof(I64);
@@ -56,6 +68,7 @@ template <typename T> struct Tmpl { static constexpr I64 VALUE = sizeof(T) > 4 ?
     "config/Cfg.hpp": """
 #include "Mod/Types.hpp"
 constexpr I64 CFG_SCALE = 1000000;
+constexpr FwSignedSizeType CFG_TYPED = 1000;
 enum CfgEnum { CFG_ENUM_SCALE = 1000000 };
 """,
     # Another module's header: not the component's own source.
@@ -134,9 +147,6 @@ I64 bothWidened(I32 a, I32 b) {
 }
 I64 oneWidened(I32 a, I32 b) {
     return static_cast<I64>(a) * b;  // OK
-}
-I32 promoted(I16 a, I16 b) {
-    return a * b;  // OK
 }
 I32 smallTimesConstant(I16 a) {
     return a * Mod::SMALL;  // OK
@@ -226,8 +236,8 @@ I64 guardedByEarlierCondition(U32 s, I64 offset) {
     if (offset == 0) {
         return 0;
     }
-    // Existing rule, unchanged: an operand tested in an earlier condition counts as range-checked.
-    return static_cast<I64>(s) * Mod::US_PER_SECOND + offset;  // OK
+    // The product is accepted by its range, so the sum must be too: the guard shortcut is off.
+    return static_cast<I64>(s) * Mod::US_PER_SECOND + offset;  // BAD
 }
 I64 nestedProduct(U32 a, U32 b, U32 c) {
     return static_cast<I64>(a) * Mod::SMALL  // OK
@@ -318,9 +328,265 @@ I64 constantWithoutVisibleValue(U32 s) {
     )
 
 
-@pytest.mark.parametrize("directory", ["config", "Config/Sub", "MyConfig"])
+@pytest.mark.parametrize("directory", ["config", "Config/Sub", "MyConfig", "cfg", "FlightCfg/Sub"])
 def test_component_that_is_itself_configuration_is_not_trusted(tmp_path, directory):
     source = (
         '#include "Mod/Types.hpp"\nconstexpr I64 K = 1000000;\nI64 f(U32 s) {\n    return static_cast<I64>(s) * K;\n}\n'
     )
     assert _reported(tmp_path, {**HEADERS, f"{directory}/A.cpp": source}, module=directory) == {("A.cpp", 4)}
+
+
+def test_expression_enclosing_a_proved_one_is_proved_or_reported(tmp_path):
+    _check(
+        tmp_path,
+        """
+I64 literalAfterProvedProduct(I32 a, I32 b) {
+    return static_cast<I64>(a) * b  // OK
+        * 2;  // BAD
+}
+I64 literalBeforeProvedProduct(I32 a, I32 b) {
+    return 2 * (static_cast<I64>(a) * b);  // BAD
+}
+I64 literalMinusProvedProduct(I32 a, I32 b) {
+    return -2 - static_cast<I64>(a) * b;  // BAD
+}
+I64 literalThatStillFits(I32 a, I32 b) {
+    return static_cast<I64>(a) * b + 1;  // OK
+}
+I64 scaledTwiceWithinRange(U32 s) {
+    return static_cast<I64>(s) * Mod::US_PER_SECOND * 1000;  // OK
+}
+I64 scaledTwiceOutOfRange(U32 s) {
+    return static_cast<I64>(s) * Mod::US_PER_SECOND  // OK
+        * 10000;  // BAD
+}
+""",
+    )
+
+
+def test_result_must_fit_the_type_it_ends_up_in(tmp_path):
+    _check(
+        tmp_path,
+        """
+void take(I32 v);
+I32 narrowedByReturn(I32 a, I32 b) {
+    return static_cast<I64>(a) * static_cast<I64>(b);  // BAD
+}
+I16 narrowedByInitialisation(I16 a, I16 b) {
+    I16 r = a * b;  // BAD
+    return r;
+}
+I32 narrowedFromWideByInitialisation(I32 a, I32 b) {
+    I32 r = static_cast<I64>(a) * b;  // BAD
+    return r;
+}
+void narrowedByAssignment(I32& out, I32 a, I32 b) {
+    out = static_cast<I64>(a) * b;  // BAD
+}
+void narrowedByArgument(I32 a, I32 b) {
+    take(static_cast<I64>(a) * b);  // BAD
+}
+I32 narrowedByCast(I32 a, I32 b) {
+    return static_cast<I32>(static_cast<I64>(a) * b);  // BAD
+}
+I32 narrowedByOldCast(I32 a, I32 b) {
+    return (I32)(static_cast<I64>(a) * b);  // BAD
+}
+I32 narrowedThroughConditional(bool c, I32 a, I32 b) {
+    return c ? static_cast<I64>(a) * b : static_cast<I64>(a);  // BAD
+}
+I32 narrowedThroughComma(I32 a, I32 b) {
+    return (take(a), static_cast<I64>(a) * b);  // BAD
+}
+U64 convertedToUnsigned(I32 a, I32 b) {
+    // The signed product is exact; converting it to unsigned is defined and is not this row.
+    return static_cast<I64>(a) * b;  // OK
+}
+FwSignedSizeType narrowedToConfiguredType(I32 a, I32 b) {
+    return static_cast<I32>(static_cast<I64>(a) * b);  // BAD
+}
+I32 narrowedButFits(I16 a, I16 b) {
+    return static_cast<I64>(a) * static_cast<I64>(b);  // OK
+}
+I64 notNarrowed(I32 a, I32 b) {
+    const I64 r = static_cast<I64>(a) * b;  // OK
+    return r;
+}
+""",
+    )
+
+
+def test_constant_selected_by_the_preprocessor_is_not_trusted(tmp_path):
+    select = """
+#ifndef MOD_SELECT_HPP
+#define MOD_SELECT_HPP
+#include "Mod/Types.hpp"
+constexpr I64 GUARDED_ONLY = 1000;
+#ifdef CFG_X
+constexpr I64 SELECTED = 1000;
+#else
+constexpr I64 SELECTED = 1000000;
+#endif
+#if 1
+constexpr I64 IN_IF = 1000;
+#endif
+#ifndef CFG_Y
+constexpr I64 IN_IFNDEF = 1000;
+#endif
+#if defined(CFG_X)
+#elif !defined(CFG_Z)
+constexpr I64 IN_ELIF = 1000;
+#endif
+#define K_INIT 1000
+#define K_TYPE I64
+constexpr I64 MACRO_INIT = K_INIT;
+constexpr I64 MACRO_PART = 10 * K_INIT;
+constexpr K_TYPE MACRO_TYPE = 1000;
+constexpr I64 VIA_SELECTED = SELECTED * 2;
+constexpr I64 VIA_MACRO = MACRO_PART * 2;
+enum Selected {
+    PLAIN = 1000,
+#ifdef CFG_X
+    EXTRA = 1,
+#endif
+};
+enum MacroPart { FIRST = 1000, SECOND = K_INIT };
+constexpr I64 SELECTED_INSIDE =
+#ifdef CFG_X
+    1000 *
+#endif
+    1000;
+#endif
+"""
+    text = (
+        '#include "Mod/Select.hpp"\n'
+        + """
+I64 guardedOnly(U32 s) {
+    return static_cast<I64>(s) * GUARDED_ONLY;  // OK
+}
+I64 selected(U32 s) {
+    return static_cast<I64>(s) * SELECTED;  // BAD
+}
+I64 inIf(U32 s) {
+    return static_cast<I64>(s) * IN_IF;  // BAD
+}
+I64 inIfndef(U32 s) {
+    return static_cast<I64>(s) * IN_IFNDEF;  // BAD
+}
+I64 inElif(U32 s) {
+    return static_cast<I64>(s) * IN_ELIF;  // BAD
+}
+I64 macroInit(U32 s) {
+    return static_cast<I64>(s) * MACRO_INIT;  // BAD
+}
+I64 macroPart(U32 s) {
+    return static_cast<I64>(s) * MACRO_PART;  // BAD
+}
+I64 macroType(U32 s) {
+    return static_cast<I64>(s) * MACRO_TYPE;  // BAD
+}
+I64 viaSelected(U32 s) {
+    return static_cast<I64>(s) * VIA_SELECTED;  // BAD
+}
+I64 viaMacro(U32 s) {
+    return static_cast<I64>(s) * VIA_MACRO;  // BAD
+}
+I64 enumWithSelectedMember(U32 s) {
+    return static_cast<I64>(s) * PLAIN;  // BAD
+}
+I64 selectedInside(U32 s) {
+    return static_cast<I64>(s) * SELECTED_INSIDE;  // BAD
+}
+I64 enumWithMacroMember(U32 s) {
+    return static_cast<I64>(s) * FIRST;  // BAD
+}
+#ifdef CFG_X
+const I64 LOCAL_SELECTED = 10;
+#else
+const I64 LOCAL_SELECTED = 1000;
+#endif
+I64 selectedInSource(U32 s) {
+    return static_cast<I64>(s) * LOCAL_SELECTED;  // BAD
+}
+"""
+    )
+    got = _reported(tmp_path, {**HEADERS, "Mod/Select.hpp": select, "Mod/A.cpp": text})
+    assert got == {("A.cpp", n) for n in _tagged(text, "BAD")}
+
+
+def test_only_fixed_width_types_carry_a_range(tmp_path):
+    _check(
+        tmp_path,
+        """
+I64 configuredIndex(FwIndexType i) {
+    return static_cast<I64>(i) * Mod::US_PER_SECOND;  // BAD
+}
+I64 configuredAliasOfFixedWidth(FwEnumStoreType e) {
+    return static_cast<I64>(e) * Mod::US_PER_SECOND;  // BAD
+}
+I64 platformType(PlatformIntType i) {
+    return static_cast<I64>(i) * Mod::US_PER_SECOND;  // BAD
+}
+I64 plainInt(int i) {
+    return static_cast<I64>(i) * Mod::US_PER_SECOND;  // BAD
+}
+I64 plainUnsigned(unsigned i) {
+    return static_cast<I64>(i) * Mod::US_PER_SECOND;  // BAD
+}
+I64 plainShort(short i) {
+    return static_cast<I64>(i) * Mod::US_PER_SECOND;  // BAD
+}
+I64 plainChar(unsigned char i) {
+    return static_cast<I64>(i) * Mod::US_PER_SECOND;  // BAD
+}
+I64 plainLong(long a, I32 b) {
+    return a * b;  // BAD
+}
+I64 sizeType(std::size_t n, U16 b) {
+    return static_cast<I64>(n) * b;  // BAD
+}
+I64 pointerDifferenceType(std::ptrdiff_t d, U16 b) {
+    return d * b;  // BAD
+}
+long long computedInPlainType(U32 s) {
+    return static_cast<long long>(s) * Mod::SMALL;  // BAD
+}
+FwSignedSizeType computedInConfiguredType(U32 s) {
+    return static_cast<FwSignedSizeType>(s) * Mod::SMALL;  // BAD
+}
+int promotedToInt(I16 a, I16 b) {
+    return a * b;  // BAD
+}
+I32 promotedToIntNamedFixed(I16 a, I16 b) {
+    return a * b;  // BAD
+}
+I64 configuredConstant(U32 s) {
+    return static_cast<I64>(s) * CFG_TYPED;  // BAD
+}
+I64 plainTypedConstant(U32 s) {
+    return static_cast<I64>(s) * Mod::PLAIN_TYPED;  // BAD
+}
+std::int64_t standardFixedWidth(std::int32_t a, std::uint16_t b) {
+    return static_cast<std::int64_t>(a) * b;  // OK
+}
+""",
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"Mod/settings.ini": "[fprime]\n"},
+        {"Mod/project.cmake": ""},
+        {"Mod/CMakeLists.txt": 'register_fprime_config(\n  HEADERS "K.hpp"\n)\n'},
+        {"Mod/sub/CMakeLists.txt": "register_fprime_config(Mod_sub)\n"},
+    ],
+)
+def test_constant_below_a_project_root_or_in_a_config_module_is_not_trusted(tmp_path, extra):
+    files = {
+        **HEADERS,
+        "Mod/sub/K.hpp": '#include "Mod/Types.hpp"\nconstexpr I64 K = 1000000;\n',
+        "Mod/A.cpp": '#include "Mod/sub/K.hpp"\nI64 f(U32 s) {\n    return static_cast<I64>(s) * K;\n}\n',
+    }
+    assert _reported(tmp_path, files) == set()
+    assert _reported(tmp_path, {**files, **extra}) == {("A.cpp", 3)}

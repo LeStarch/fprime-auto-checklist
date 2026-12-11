@@ -1,4 +1,3 @@
 # Deliberate divergences from the CodeQL oracle (CodeQL is wrong here).
 # -N reason: CodeQL reports line N, this port does not.  +N reason: the reverse.
--19 I16 * I16 is computed in int and is at most 2^30; CodeQL does not bound a product of two variables
 -24 I32 widened to I64 times I32 is at most 2^62; CodeQL does not bound a product of two variables

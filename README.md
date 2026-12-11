@@ -166,16 +166,40 @@ template-instantiation literals at the template's line (`magic-numbers`).  A lit
 the whole array subscript (`a[14]`) is not a magic number; `a[n + 14]` is.
 
 `signed-overflow` (clang-tidy mode) does not report a signed `+`, `-` or `*`
-whose exact worst-case range fits the type it is computed in.  An operand's
-range is its type's (through value-preserving integer conversions and nested
-`+ - *`), or the single value of an integer literal, or of a `const`/`constexpr`
-integer or enumerator that is defined, with an initialiser built only from
-literals and other such constants, in a file under the analysed source's own
-directory.  A parameter, a non-const or volatile or weak variable, a member
-field, a template-dependent value, anything spelled through a macro, and a
-constant defined outside that directory or on a path containing `config` are
-bounded by their type only.  Shifts, division, calls and pointer differences
-are never narrowed below their type, so `ptr - base` is always reported.
+whose exact worst-case range fits the type it is computed in and every integer
+type the result is then converted to (return, initialisation, assignment,
+argument, cast; also through `?:` and the comma operator).  The rules:
+
+* Only a type spelled with a fixed-width name (`I8`..`I64`, `U8`..`U64`,
+  `[u]intN_t`, `bool`) has a range.  `int`, `long`, `size_t`, `ptrdiff_t`,
+  enumerations and configurable typedefs (`FwIndexType`, `FwSizeType`,
+  `PlatformIntType`, ...) have none, also when they alias a fixed-width type,
+  so arithmetic on them or computed in them is never proved.
+* An operand is narrowed below its type only when it is an integer literal, or
+  a `const`/`constexpr` fixed-width integer or an enumerator whose initialiser
+  is built from literals and other such constants with `+ - *`.
+* Such a constant is trusted only when it is written in a file under the
+  analysed source's own directory, outside any macro and any `#if`/`#ifdef`
+  region (an include guard aside), with no conditional inside its declaration.
+  It is not trusted when the path contains `config` or `cfg`, when its
+  directory or a parent up to the analysed one registers a configuration
+  module (`register_fprime_config`), or when the analysed directory is a
+  project or repository root (`settings.ini`, `project.cmake`, `.git`).
+* A parameter, a non-const, volatile or weak variable, a member field, a
+  template-dependent value, a call result, a shift, a division and a
+  conditional are bounded by their type only.
+* An expression that contains an operation accepted this way must itself be
+  accepted this way or it is reported: the shortcuts below do not apply to it.
+
+Known limits, inherited from the CodeQL query and unchanged: an operation is
+not reported when an operand is an integer or character literal (`a + 1`,
+`a * 1000000`), when it is a compound assignment (`+=`, `*=`), an increment
+or decrement, a unary minus, or a shift, when its result is converted to an
+unsigned type, when both operands are narrower than the result or are
+constants, or when an operand was read in an earlier condition or assertion
+on the way to it.  The last is why a pointer difference `ptr - base` is
+reported unless one of the two pointers was tested or asserted beforehand; it
+is never proved by range.
 
 `command-response` accepts a handler that responds on every path, stores the
 opcode and sequence number in two members, or passes a record holding both

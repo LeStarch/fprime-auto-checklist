@@ -6,6 +6,11 @@
 
 #include "clang/AST/ParentMapContext.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Lex/HeaderSearch.h"
+#include "clang/Lex/PPCallbacks.h"
+#include "clang/Lex/Preprocessor.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 
 using namespace clang::ast_matchers;
@@ -42,19 +47,78 @@ template <typename NodeT> void collect(const Stmt *S, llvm::SmallVectorImpl<cons
     collect<NodeT>(C, Out);
 }
 
-// Worst-case value ranges for cpp/fprime/signed-overflow: an operand is bounded by its type, or by
-// a constant fixed in the component's own sources; anything else keeps its full type range.
+// Source ranges of the preprocessor conditionals of a translation unit, include guards apart.
+class ConditionalRegions : public PPCallbacks {
+public:
+  struct Region {
+    SourceLocation If, Endif;
+    const IdentifierInfo *Ifndef; // the macro of an `#ifndef`, which may be an include guard
+  };
+  ConditionalRegions(std::vector<Region> &Out) : Out(Out) {}
+  void Ifndef(SourceLocation Loc, const Token &Name, const MacroDefinition &) override {
+    Macros[Loc] = Name.getIdentifierInfo();
+  }
+  void Endif(SourceLocation Loc, SourceLocation IfLoc) override { Out.push_back({IfLoc, Loc, Macros.lookup(IfLoc)}); }
+
+private:
+  std::vector<Region> &Out;
+  llvm::DenseMap<SourceLocation, const IdentifierInfo *> Macros;
+};
+
+// Worst-case value ranges for cpp/fprime/signed-overflow.  Only a fixed-width type (I8..I64,
+// U8..U64, [u]intN_t, bool) has a range; a value is narrowed below its type only when it is an
+// integer literal or a constant fixed in the component's own sources.
 class RangeProof {
 public:
-  explicit RangeProof(ASTContext &Ctx) : Ctx(Ctx), SM(Ctx.getSourceManager()) {}
+  RangeProof(ASTContext &Ctx, Preprocessor *PP, const std::vector<ConditionalRegions::Region> &Regions)
+      : Ctx(Ctx), SM(Ctx.getSourceManager()), PP(PP), Regions(Regions) {}
 
-  // True when the exact result of this signed + - * fits its type for every operand value.
+  // True when the exact result of this signed + - * fits its type for every operand value, and
+  // every integer type the result is then converted to.
   bool fits(const BinaryOperator *Op) const {
-    llvm::Optional<Range> Type = typeRange(Op->getType());
-    if (!Type || !Op->getType()->isSignedIntegerType())
+    llvm::Optional<Range> Type = computedIn(Op);
+    if (!PP || !Type || !Op->getType()->isSignedIntegerType())
       return false;
     llvm::Optional<Range> Result = arithmetic(Op);
-    return Result && within(*Result, *Type);
+    if (!Result || !within(*Result, *Type))
+      return false;
+    const Stmt *Cur = Op;
+    while (true) {
+      const auto &Parents = Ctx.getParents(*Cur);
+      const Stmt *P = Parents.empty() ? nullptr : Parents[0].get<Stmt>();
+      const auto *C = dyn_cast_or_null<CastExpr>(P);
+      if (C && C->getCastKind() == CK_IntegralCast) {
+        llvm::Optional<Range> To = typeRange(C->getType());
+        if (!To || !within(*Result, *To))
+          return false;
+      } else if (!P || !forwards(P, Cur)) {
+        return true;
+      }
+      Cur = P;
+    }
+  }
+  // True when the value of Child is, or may be, the value of its parent P.
+  static bool forwards(const Stmt *P, const Stmt *Child) {
+    if (const auto *C = dyn_cast<CastExpr>(P))
+      return C->getCastKind() == CK_NoOp;
+    if (const auto *Cond = dyn_cast<AbstractConditionalOperator>(P))
+      return Cond->getCond() != Child;
+    if (const auto *B = dyn_cast<BinaryOperator>(P))
+      return B->getOpcode() == BO_Comma && B->getRHS() == Child;
+    return isa<ParenExpr>(P) || isa<FullExpr>(P);
+  }
+  // True when a signed + - * below E is one that `fits` accepts.
+  bool provedBelow(const Stmt *E) const {
+    for (const Stmt *Child : E->children()) {
+      if (!Child)
+        continue;
+      if (const auto *B = dyn_cast<BinaryOperator>(Child); B && (B->isAdditiveOp() || B->getOpcode() == BO_Mul))
+        if (fits(B))
+          return true;
+      if (provedBelow(Child))
+        return true;
+    }
+    return false;
   }
 
 private:
@@ -66,28 +130,76 @@ private:
   static constexpr unsigned MaxDepth = 64;
   ASTContext &Ctx;
   const SourceManager &SM;
+  Preprocessor *PP;
+  const std::vector<ConditionalRegions::Region> &Regions;
+  mutable llvm::SmallPtrSet<const EnumDecl *, 4> Checking;
 
   static bool within(const Range &Inner, const Range &Outer) { return Inner.Lo.sge(Outer.Lo) && Inner.Hi.sle(Outer.Hi); }
   static Range point(const llvm::APSInt &V) {
     llvm::APInt Wide = V.isSigned() ? V.sext(Bits) : V.zext(Bits);
     return {Wide, Wide};
   }
+  // The range of a type spelled as a fixed-width name; a width that the platform or the
+  // configuration chooses (int, long, size_t, FwSizeType, an enumeration, ...) has none.
   llvm::Optional<Range> typeRange(QualType T) const {
-    T = T.getCanonicalType();
-    if (const auto *ET = T->getAs<EnumType>(); ET && ET->getDecl()->getIntegerType().isNull())
+    if (T.isNull())
       return llvm::None;
-    if (!T->isIntegralOrEnumerationType())
+    if (T->isBooleanType())
+      return Range{llvm::APInt(Bits, 0), llvm::APInt(Bits, 1)};
+    const Type *P = T.getTypePtr();
+    const TypedefType *Named = nullptr;
+    while (!(Named = dyn_cast<TypedefType>(P))) {
+      QualType Inner;
+      if (const auto *E = dyn_cast<ElaboratedType>(P))
+        Inner = E->getNamedType();
+      else if (const auto *A = dyn_cast<AutoType>(P))
+        Inner = A->getDeducedType();
+      if (Inner.isNull())
+        return llvm::None;
+      P = Inner.getTypePtr();
+    }
+    const TypedefNameDecl *D = Named->getDecl();
+    const DeclContext *Scope = D->getDeclContext()->getRedeclContext();
+    if (!Scope->isTranslationUnit() && !Scope->isStdNamespace())
       return llvm::None;
-    unsigned Width = Ctx.getIntWidth(T);
-    if (Width == 0 || Width > 64)
+    StringRef Name = D->getName();
+    bool Unsigned = Name.consume_front("U") || Name.consume_front("uint");
+    if (!Unsigned && !Name.consume_front("I") && !Name.consume_front("int"))
       return llvm::None;
-    if (T->isSignedIntegerOrEnumerationType())
-      return Range{llvm::APInt::getSignedMinValue(Width).sext(Bits), llvm::APInt::getSignedMaxValue(Width).sext(Bits)};
-    return Range{llvm::APInt(Bits, 0), llvm::APInt::getMaxValue(Width).zext(Bits)};
+    if (D->getName().size() > 3)
+      if (!Name.consume_back("_t"))
+        return llvm::None;
+    unsigned Width = 0;
+    if (Name.getAsInteger(10, Width) || (Width != 8 && Width != 16 && Width != 32 && Width != 64))
+      return llvm::None;
+    if (!T->isIntegerType() || T->isEnumeralType() || Ctx.getIntWidth(T) != Width ||
+        T->isUnsignedIntegerType() != Unsigned)
+      return llvm::None;
+    if (Unsigned)
+      return Range{llvm::APInt(Bits, 0), llvm::APInt::getMaxValue(Width).zext(Bits)};
+    return Range{llvm::APInt::getSignedMinValue(Width).sext(Bits), llvm::APInt::getSignedMaxValue(Width).sext(Bits)};
+  }
+  // The range of the type an operation is computed in.  Clang drops the spelling from the
+  // result, so it is taken from an operand converted to that same type.
+  llvm::Optional<Range> computedIn(const BinaryOperator *Op) const {
+    if (!Op->isAdditiveOp() && Op->getOpcode() != BO_Mul)
+      return llvm::None;
+    for (const Expr *Side : {Op->getLHS(), Op->getRHS()}) {
+      if (!Ctx.hasSameUnqualifiedType(Side->getType(), Op->getType()))
+        continue;
+      if (llvm::Optional<Range> Type = typeRange(Side->getType()))
+        return Type;
+      if (const auto *Inner = dyn_cast<BinaryOperator>(Side->IgnoreParens()))
+        if (llvm::Optional<Range> Type = computedIn(Inner))
+          return Type;
+    }
+    return llvm::None;
   }
   llvm::Optional<Range> arithmetic(const BinaryOperator *Op, unsigned Depth = 0) const {
-    llvm::Optional<Range> L = rangeOf(Op->getLHS(), Depth + 1);
-    llvm::Optional<Range> R = rangeOf(Op->getRHS(), Depth + 1);
+    // Both operands were converted to the type the operation is computed in.
+    llvm::Optional<Range> In = computedIn(Op);
+    llvm::Optional<Range> L = rangeOf(Op->getLHS(), Depth + 1, In);
+    llvm::Optional<Range> R = rangeOf(Op->getRHS(), Depth + 1, In);
     if (!L || !R)
       return llvm::None;
     switch (Op->getOpcode()) {
@@ -108,39 +220,83 @@ private:
       return llvm::None;
     }
   }
-  // The range of E's value; None when E is not an integer of at most 64 bits.
-  llvm::Optional<Range> rangeOf(const Expr *E, unsigned Depth) const {
+  // The range of E's value; None when neither its type nor its value bounds it.  `As` is the
+  // range of E's type when the caller knows it and the type's spelling does not show it.
+  llvm::Optional<Range> rangeOf(const Expr *E, unsigned Depth, llvm::Optional<Range> As = llvm::None) const {
     llvm::Optional<Range> Type = typeRange(E->getType());
-    if (!Type || Depth > MaxDepth || spelledInMacro(E->getSourceRange()))
+    if (!Type)
+      Type = As;
+    if (Depth > MaxDepth || spelledInMacro(E->getSourceRange()))
       return Type;
-    if (const auto *P = dyn_cast<ParenExpr>(E))
-      return narrowed(rangeOf(P->getSubExpr(), Depth + 1), Type);
-    if (const auto *L = dyn_cast<IntegerLiteral>(E))
-      return narrowed(point(llvm::APSInt(L->getValue(), E->getType()->isUnsignedIntegerType())), Type);
-    if (const auto *C = dyn_cast<CastExpr>(E)) {
-      // A conversion keeps the value only when the operand's whole range is representable.
-      if (C->getCastKind() == CK_LValueToRValue || C->getCastKind() == CK_NoOp || C->getCastKind() == CK_IntegralCast)
-        return narrowed(rangeOf(C->getSubExpr(), Depth + 1), Type);
-      return Type;
+    if (const auto *L = dyn_cast<IntegerLiteral>(E)) {
+      if (L->getValue().getBitWidth() > 64)
+        return llvm::None;
+      return point(llvm::APSInt(L->getValue(), E->getType()->isUnsignedIntegerType()));
     }
-    if (const auto *B = dyn_cast<BinaryOperator>(E))
-      return narrowed(arithmetic(B, Depth), Type);
     if (isa<DeclRefExpr>(E) || isa<MemberExpr>(E)) {
       const ValueDecl *D = isa<DeclRefExpr>(E) ? cast<DeclRefExpr>(E)->getDecl() : cast<MemberExpr>(E)->getMemberDecl();
       if (llvm::Optional<llvm::APSInt> V = fixedConstant(D, Depth + 1))
-        return narrowed(point(*V), Type);
+        return point(*V);
+      return Type;
+    }
+    if (const auto *P = dyn_cast<ParenExpr>(E))
+      return rangeOf(P->getSubExpr(), Depth + 1, Type);
+    if (const auto *C = dyn_cast<CastExpr>(E)) {
+      const Expr *Sub = C->getSubExpr();
+      if (C->getCastKind() == CK_LValueToRValue || C->getCastKind() == CK_NoOp)
+        return rangeOf(Sub, Depth + 1);
+      if (C->getCastKind() != CK_IntegralCast)
+        return Type;
+      // A conversion keeps the value only when the operand's whole range is representable.
+      if (Type)
+        return narrowed(rangeOf(Sub, Depth + 1), *Type);
+      // An integral promotion keeps every value on every platform.
+      if (isa<ImplicitCastExpr>(C) && Sub->getType()->isPromotableIntegerType() &&
+          Ctx.hasSameType(Ctx.getPromotedIntegerType(Sub->getType()), C->getType()))
+        return rangeOf(Sub, Depth + 1);
+      return llvm::None;
+    }
+    if (const auto *B = dyn_cast<BinaryOperator>(E)) {
+      llvm::Optional<Range> In = computedIn(B);
+      return In ? narrowed(arithmetic(B, Depth), *In) : Type;
     }
     return Type;
   }
   // `Sub` when every value of it is representable in the type, else the whole type.
-  static llvm::Optional<Range> narrowed(llvm::Optional<Range> Sub, llvm::Optional<Range> Type) {
-    return Sub && within(*Sub, *Type) ? Sub : Type;
-  }
+  static Range narrowed(llvm::Optional<Range> Sub, const Range &Type) { return Sub && within(*Sub, Type) ? *Sub : Type; }
 
   bool spelledInMacro(SourceRange R) const { return R.getBegin().isMacroID() || R.getEnd().isMacroID(); }
-  // Written in the directory of the file being analysed (the component), never under config/.
+  // Inside `#if`/`#ifdef`/`#ifndef` ... `#endif`, other than the include guard of its file.
+  bool conditionallyCompiled(SourceLocation Loc) const {
+    for (const ConditionalRegions::Region &R : Regions) {
+      if (!SM.isWrittenInSameFile(R.If, Loc) || !SM.isBeforeInTranslationUnit(R.If, Loc) ||
+          !SM.isBeforeInTranslationUnit(Loc, R.Endif))
+        continue;
+      const FileEntry *File = SM.getFileEntryForID(SM.getFileID(R.If));
+      if (R.Ifndef && File && PP->getHeaderSearchInfo().getFileInfo(File).getControllingMacro(nullptr) == R.Ifndef)
+        continue;
+      return true;
+    }
+    return false;
+  }
+  // A preprocessor conditional starts or ends inside the declaration.
+  bool conditionalWithin(SourceRange Decl) const {
+    auto Inside = [&](SourceLocation Loc) {
+      return SM.isWrittenInSameFile(Decl.getBegin(), Loc) && SM.isBeforeInTranslationUnit(Decl.getBegin(), Loc) &&
+             SM.isBeforeInTranslationUnit(Loc, Decl.getEnd());
+    };
+    return llvm::any_of(Regions, [&](const ConditionalRegions::Region &R) { return Inside(R.If) || Inside(R.Endif); });
+  }
+  static bool configName(StringRef Name) { return Name.contains_insensitive("config") || Name.contains_insensitive("cfg"); }
+  static bool contains(const Twine &File, StringRef Text) {
+    auto Buffer = llvm::MemoryBuffer::getFile(File);
+    return Buffer && (*Buffer)->getBuffer().contains(Text);
+  }
+  // Written under the directory of the file being analysed (the component).  Not trusted: a
+  // path naming config/cfg, a directory that registers an F Prime config module, an analysed
+  // directory that is a project or repository root, conditionally compiled text.
   bool inComponentSources(SourceLocation Loc) const {
-    if (Loc.isInvalid() || Loc.isMacroID())
+    if (Loc.isInvalid() || Loc.isMacroID() || conditionallyCompiled(Loc))
       return false;
     const FileEntry *Main = SM.getFileEntryForID(SM.getMainFileID());
     const FileEntry *File = SM.getFileEntryForID(SM.getFileID(Loc));
@@ -148,22 +304,43 @@ private:
       return false;
     StringRef Dir = llvm::sys::path::parent_path(Main->tryGetRealPathName());
     StringRef Path = File->tryGetRealPathName();
-    if (Dir.empty() || !Path.consume_front(Dir) || !Path.startswith("/"))
+    if (Dir.empty() || configName(Path) || !Path.consume_front(Dir) || !Path.startswith("/"))
       return false;
-    return !File->tryGetRealPathName().contains_insensitive("config");
+    for (const char *Root : {"settings.ini", "project.cmake", ".git", "fprime-code.cmake"})
+      if (llvm::sys::fs::exists(Dir + "/" + Root))
+        return false;
+    StringRef Sub = llvm::sys::path::parent_path(Path);
+    while (true) {
+      if (contains(Dir + Sub + "/CMakeLists.txt", "register_fprime_config"))
+        return false;
+      if (Sub.empty())
+        return true;
+      Sub = llvm::sys::path::parent_path(Sub);
+    }
   }
-  // The value of a const integer or enumerator whose initialiser is built only from literals
-  // and other such constants, all written in the component's own sources and outside macros.
+  // The value of a fixed-width const integer or of an enumerator whose initialiser is built
+  // only from literals and other such constants, all written in the component's own sources.
   llvm::Optional<llvm::APSInt> fixedConstant(const ValueDecl *D, unsigned Depth) const {
     if (Depth > MaxDepth)
       return llvm::None;
     if (const auto *EC = dyn_cast<EnumConstantDecl>(D)) {
       const auto *ED = cast<EnumDecl>(EC->getDeclContext());
-      if (ED->isDependentContext() || !inComponentSources(ED->getBeginLoc()) || !inComponentSources(ED->getEndLoc()))
+      if (ED->isDependentContext() || !inComponentSources(ED->getBeginLoc()) || !inComponentSources(ED->getEndLoc()) ||
+          conditionalWithin(ED->getSourceRange()))
         return llvm::None;
+      if (Checking.count(ED))
+        return EC->getInitVal(); // an earlier enumerator of the enumeration being checked
+      Checking.insert(ED);
+      bool Fixed = true;
       for (const EnumConstantDecl *Each : ED->enumerators())
-        if (spelledInMacro(Each->getSourceRange()) || (Each->getInitExpr() && !fixedInitialiser(Each->getInitExpr(), Depth + 1)))
-          return llvm::None;
+        if (!inComponentSources(Each->getBeginLoc()) || !inComponentSources(Each->getEndLoc()) ||
+            (Each->getInitExpr() && !fixedInitialiser(written(Each->getInitExpr()), Depth + 1)))
+          Fixed = false;
+      Checking.erase(ED);
+      if (!Fixed)
+        return llvm::None;
+      if (EC->getInitVal().getBitWidth() > 64)
+        return llvm::None;
       return EC->getInitVal();
     }
     const auto *VD = dyn_cast<VarDecl>(D);
@@ -172,14 +349,15 @@ private:
     const VarDecl *Def = nullptr;
     const Expr *Init = VD->getAnyInitializer(Def);
     QualType T = VD->getType();
-    if (!Init || !Def || !T.isConstQualified() || T.isVolatileQualified() || !T->isIntegralOrEnumerationType() ||
-        !typeRange(T))
+    if (!Init || !Def || !T.isConstQualified() || T.isVolatileQualified() || T->isBooleanType() || !typeRange(T))
       return llvm::None;
     if (Def->isWeak() || Def->getDeclContext()->isDependentContext() || Init->isValueDependent() ||
         isTemplateInstantiation(Def->getTemplateSpecializationKind()))
       return llvm::None;
     for (const VarDecl *Redecl : Def->redecls())
-      if (!inComponentSources(Redecl->getBeginLoc()) || !inComponentSources(Redecl->getEndLoc()))
+      if (!inComponentSources(Redecl->getBeginLoc()) || !inComponentSources(Redecl->getEndLoc()) ||
+          !inComponentSources(Redecl->getTypeSpecStartLoc()) || !inComponentSources(Redecl->getTypeSpecEndLoc()) ||
+          conditionalWithin(Redecl->getSourceRange()))
         return llvm::None;
     if (!fixedInitialiser(Init, Depth + 1))
       return llvm::None;
@@ -188,24 +366,43 @@ private:
       return llvm::None;
     return Value.Val.getInt();
   }
+  // An enumerator's initialiser without the conversion to the type the compiler chose to
+  // hold every enumerator, which keeps the value.
+  static const Expr *written(const Expr *Init) {
+    const auto *I = dyn_cast<ImplicitCastExpr>(Init);
+    return I && I->getCastKind() == CK_IntegralCast ? I->getSubExpr() : Init;
+  }
+  bool keepsValue(const CastExpr *C) const {
+    const auto *I = dyn_cast<ImplicitCastExpr>(C);
+    Expr::EvalResult From, To;
+    return I && !I->isPartOfExplicitCast() && C->getType()->isSignedIntegerType() &&
+           !C->isValueDependent() && C->getSubExpr()->EvaluateAsInt(From, Ctx) && C->EvaluateAsInt(To, Ctx) &&
+           llvm::APSInt::isSameValue(From.Val.getInt(), To.Val.getInt());
+  }
+  // Literals and fixed constants combined with + - *, outside macros, such that the value
+  // does not depend on the width of a type: arithmetic is signed (a constant expression that
+  // overflows does not compile) or fixed-width, a conversion is to a fixed-width type or is
+  // an implicit one to a signed type that keeps the value.
   bool fixedInitialiser(const Expr *E, unsigned Depth) const {
-    if (Depth > MaxDepth || spelledInMacro(E->getSourceRange()) || !typeRange(E->getType()))
+    if (Depth > MaxDepth || spelledInMacro(E->getSourceRange()))
       return false;
     if (const auto *F = dyn_cast<FullExpr>(E))
       return fixedInitialiser(F->getSubExpr(), Depth + 1);
     if (const auto *P = dyn_cast<ParenExpr>(E))
       return fixedInitialiser(P->getSubExpr(), Depth + 1);
-    if (isa<IntegerLiteral>(E))
-      return true;
-    if (const auto *C = dyn_cast<CastExpr>(E))
-      return (C->getCastKind() == CK_LValueToRValue || C->getCastKind() == CK_NoOp ||
-              C->getCastKind() == CK_IntegralCast) &&
-             fixedInitialiser(C->getSubExpr(), Depth + 1);
+    if (const auto *L = dyn_cast<IntegerLiteral>(E))
+      return L->getValue().getBitWidth() <= 64;
+    if (const auto *C = dyn_cast<CastExpr>(E)) {
+      bool Kept = C->getCastKind() == CK_LValueToRValue || C->getCastKind() == CK_NoOp ||
+                  (C->getCastKind() == CK_IntegralCast && (typeRange(C->getType()) || keepsValue(C)));
+      return Kept && fixedInitialiser(C->getSubExpr(), Depth + 1);
+    }
     if (const auto *U = dyn_cast<UnaryOperator>(E))
       return (U->getOpcode() == UO_Minus || U->getOpcode() == UO_Plus) && fixedInitialiser(U->getSubExpr(), Depth + 1);
     if (const auto *B = dyn_cast<BinaryOperator>(E))
       return (B->getOpcode() == BO_Add || B->getOpcode() == BO_Sub || B->getOpcode() == BO_Mul) &&
-             fixedInitialiser(B->getLHS(), Depth + 1) && fixedInitialiser(B->getRHS(), Depth + 1);
+             (computedIn(B) || B->getType()->isSignedIntegerType()) && fixedInitialiser(B->getLHS(), Depth + 1) &&
+             fixedInitialiser(B->getRHS(), Depth + 1);
     if (const auto *R = dyn_cast<DeclRefExpr>(E))
       return fixedConstant(R->getDecl(), Depth + 1).has_value();
     return false;
@@ -299,8 +496,14 @@ public:
     QualType T = fullyConvertedType(Op, *R.Context);
     if (!T->isSignedIntegerType() || T->isEnumeralType())
       return;
-    if (RangeProof(*R.Context).fits(Op))
+    RangeProof Proof(*R.Context, PP, Regions);
+    if (Proof.fits(Op))
       return; // the worst case over the operand types and component constants cannot overflow
+    if (Proof.provedBelow(Op)) {
+      // An operand was accepted by its range, so the shortcuts below no longer describe it.
+      report(Op, T);
+      return;
+    }
     const Expr *L = Op->getLHS()->IgnoreParenImpCasts();
     const Expr *Rr = Op->getRHS()->IgnoreParenImpCasts();
     if (isa<IntegerLiteral>(L) || isa<IntegerLiteral>(Rr) || isa<CharacterLiteral>(L) || isa<CharacterLiteral>(Rr))
@@ -313,11 +516,21 @@ public:
       return;
     if (operandGuarded(L, Op, Fn, *R.Context) || operandGuarded(Rr, Op, Fn, *R.Context))
       return;
-    diag(Op->getOperatorLoc(), "Signed %0 %1 may overflow; its operands are not range-checked beforehand.")
-        << T.getUnqualifiedType().getAsString() << Op->getOpcodeStr();
+    report(Op, T);
+  }
+  void registerPPCallbacks(const SourceManager &, Preprocessor *Pre, Preprocessor *) override {
+    PP = Pre;
+    Regions.clear();
+    Pre->addPPCallbacks(std::make_unique<ConditionalRegions>(Regions));
   }
 
 private:
+  Preprocessor *PP = nullptr;
+  std::vector<ConditionalRegions::Region> Regions;
+  void report(const BinaryOperator *Op, QualType T) {
+    diag(Op->getOperatorLoc(), "Signed %0 %1 may overflow; its operands are not range-checked beforehand.")
+        << T.getUnqualifiedType().getAsString() << Op->getOpcodeStr();
+  }
   // Mirrors what CodeQL's range analysis can bound: literals, enumerators and sizeof (but not
   // const variables), values promoted or cast from a narrower type, conditionals and arithmetic
   // of bounded operands.
