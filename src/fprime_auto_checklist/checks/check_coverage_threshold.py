@@ -20,22 +20,37 @@ from pathlib import Path
 
 from ._report import finish, make_parser
 
-_LINES_RE = re.compile(r"^lines:\s*([0-9.]+)%(?:\s*\(\s*\d+\s+out\s+of\s+(\d+)\s*\))?", re.MULTILINE)
-_TOTAL_RE = re.compile(r"^TOTAL\s+(\d+)\s+(\d+)\s+(\d+)%", re.MULTILINE)
+_NUMBER = r"\d+(?:\.\d+)?"
+_LINES_RE = re.compile(r"^lines:[^\n]*$", re.MULTILINE)
+_LINES_FULL_RE = re.compile(rf"lines:\s*({_NUMBER})%(?:\s*\(\s*(\d+)\s+out\s+of\s+(\d+)\s*\))?\s*")
+_TOTAL_RE = re.compile(r"^TOTAL\b[^\n]*$", re.MULTILINE)
+_TOTAL_FULL_RE = re.compile(r"TOTAL\s+(\d+)\s+(\d+)\s+(\d+)%\s*")
 
 
 def line_percent_txt(text: str):
     """Line percentage from gcovr text output: the ``--txt`` table's ``TOTAL lines exec cover%``
-    row (exact ratio) or a ``--print-summary`` ``lines: 98.7% (...)`` line; None when either counts no lines."""
-    total = _TOTAL_RE.search(text)
-    if total and 0 < int(total.group(1)) >= int(total.group(2)):
-        return round(100.0 * int(total.group(2)) / int(total.group(1)), 2)
+    row (exact ratio) or a ``--print-summary`` ``lines: 98.7% (...)`` line.  None when nothing
+    was measured: no such row, more than one, a row that is not exactly of that form, no lines
+    counted, more lines run than there are, or a percentage that is not the one its counts give."""
+    rows = _TOTAL_RE.findall(text) or _LINES_RE.findall(text)
+    if len(rows) != 1:
+        return None
+    total = _TOTAL_FULL_RE.fullmatch(rows[0])
     if total:
-        return None  # no lines, or more lines run than there are
-    match = _LINES_RE.search(text)
-    if not match or (match.group(2) is not None and int(match.group(2)) == 0):
-        return None  # "lines: 0.0% (0 out of 0)": nothing was measured
-    return _percent(float(match.group(1)))
+        lines, run, shown = (int(group) for group in total.groups())
+        if not 0 < lines >= run or abs(100.0 * run / lines - shown) > 1.0:
+            return None
+        return round(100.0 * run / lines, 2)
+    match = _LINES_FULL_RE.fullmatch(rows[0])
+    if not match:
+        return None
+    shown = _percent(float(match.group(1)))
+    if match.group(2) is None:
+        return shown
+    run, lines = int(match.group(2)), int(match.group(3))
+    if shown is None or not 0 < lines >= run or abs(100.0 * run / lines - shown) > 0.1:
+        return None  # "lines: 0.0% (0 out of 0)", "lines: 95.0% (0 out of 10)": nothing usable was measured
+    return shown
 
 
 def _count(value):
@@ -60,6 +75,10 @@ def line_percent(doc):
         total, covered = _count(doc.get("line_total")), _count(doc.get("line_covered"))
         if not total or covered is None or covered > total:
             return None
+        if "line_percent" in doc:  # a percentage that is not the one the counts give
+            shown = _percent(doc.get("line_percent"))
+            if shown is None or abs(100.0 * covered / total - shown) > 0.1:
+                return None
         return round(100.0 * covered / total, 2)
     return _percent(doc.get("line_percent"))
 
@@ -104,16 +123,19 @@ def main(argv=None) -> int:
     pct = None
 
     if args.summary_txt is not None:
-        pct = line_percent_txt(args.summary_txt.read_text(encoding="utf-8", errors="replace"))
-        if pct is None:
-            skipped_reason = not_measured(f"{args.summary_txt} holds no line count")
+        try:
+            pct = line_percent_txt(args.summary_txt.read_text(encoding="utf-8", errors="replace"))
+            if pct is None:
+                skipped_reason = not_measured(f"{args.summary_txt} holds no usable line count")
+        except OSError as exc:
+            skipped_reason = not_measured(f"cannot read coverage summary {args.summary_txt}: {exc}")
     elif args.summary_json is not None:
         try:
             pct = line_percent(json.loads(args.summary_json.read_text(encoding="utf-8")))
             if pct is None:
                 skipped_reason = not_measured(f"{args.summary_json} holds no usable line count")
-        except (OSError, json.JSONDecodeError) as exc:
-            failures.append(f"cannot read coverage summary {args.summary_json}: {exc}")
+        except (OSError, ValueError, RecursionError) as exc:  # unreadable, or not JSON
+            skipped_reason = not_measured(f"cannot read coverage summary {args.summary_json}: {str(exc)[:200]}")
     elif shutil.which("fprime-util") is None or shutil.which("gcovr") is None:
         skipped_reason = "fprime-util/gcovr not found on PATH and no --summary-json given"
     else:

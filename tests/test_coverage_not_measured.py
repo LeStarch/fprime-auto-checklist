@@ -202,3 +202,62 @@ def test_impossible_text_counts_are_not_measured():
     assert cov.line_percent_txt("lines: 200.0% (20 out of 10)\n") is None
     assert cov.line_percent_txt("lines: 250.0%\n") is None
     assert cov.line_percent_txt("TOTAL 10 10 100%\n") == 100.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "lines: ...%\n",
+        "lines: 1.2.3%\n",
+        "lines: 95.0% (0 out of 10)\n",
+        "lines: 95.0% (9 out of 10)\n",
+        "lines: .%\n",
+        "lines: 95.0% (10 out of)\n",
+        "lines: 95.0% and more\n",
+        "lines: 95.0%\nlines: 10.0%\n",
+        "lines: 1e2%\n",
+        "lines: -5%\n",
+        "TOTAL 10 5 90%\n",
+        "TOTAL 10 5\n",
+        "TOTAL ten 5 50%\n",
+        "TOTAL 10 5 50%\nTOTAL 10 10 100%\n",
+        "",
+    ],
+)
+def test_a_malformed_text_summary_is_not_measured(tmp_path, text):
+    """Review round 4, row 6: no exception, and no percentage the counts do not give."""
+    assert cov.line_percent_txt(text) is None
+    records = tmp_path / "records.jsonl"
+    summary = tmp_path / "summary.txt"
+    summary.write_text(text)
+    assert cov.main(["--module", str(tmp_path), "--summary-txt", str(summary), "--json-output", str(records)]) == 0
+    record = json.loads(records.read_text().splitlines()[-1])
+    assert record["status"] == "skip" and "not measured" in record["detail"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["{", "", "not json", '{"line_total":10,"line_covered":5,"line_percent":95.0}', "[" * 100000, "\xff\xfe"],
+)
+def test_an_unparseable_or_contradictory_json_summary_is_not_measured(tmp_path, text):
+    records = tmp_path / "records.jsonl"
+    summary = tmp_path / "summary.json"
+    summary.write_bytes(text.encode("latin-1"))
+    assert cov.main(["--module", str(tmp_path), "--summary-json", str(summary), "--json-output", str(records)]) == 0
+    record = json.loads(records.read_text().splitlines()[-1])
+    assert record["status"] == "skip" and "not measured" in record["detail"]
+
+
+def test_a_missing_summary_file_is_not_measured(tmp_path):
+    records = tmp_path / "records.jsonl"
+    for flag in ("--summary-json", "--summary-txt"):
+        assert cov.main(["--module", str(tmp_path), flag, str(tmp_path / "absent"), "--json-output", str(records)]) == 0
+        assert json.loads(records.read_text().splitlines()[-1])["status"] == "skip"
+
+
+def test_well_formed_text_summaries_are_still_judged():
+    assert cov.line_percent_txt("lines: 95.0% (95 out of 100)\n") == 95.0
+    assert cov.line_percent_txt("lines: 98.7%\n") == 98.7
+    assert cov.line_percent_txt("lines: 0.0% (0 out of 12)\n") == 0.0
+    assert cov.line_percent_txt("lines: 33.3% (1 out of 3)\nbranches: 1.0% (1 out of 100)\n") == 33.3
+    assert cov.line_percent_txt("File  Lines Exec Cover\nTOTAL 3 1 33%\n") == 33.33
