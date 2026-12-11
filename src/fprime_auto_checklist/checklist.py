@@ -76,8 +76,12 @@ REVIEW_RULES = {
     ),
     "CL-3": (
         "Units in names (3.33): every variable, member, parameter, telemetry channel and "
-        "command argument carrying a physical quantity must encode its unit in the name "
-        "(timeoutMs, angleRad, sizeBytes) or in an FPP annotation."
+        "command argument carrying a physical quantity (time, distance, angle, rate, "
+        "temperature, voltage, current) must encode its unit in the name (timeoutMs, "
+        "angleRad) or state it in an FPP annotation. 'ticks' is a unit (timeoutTicks, or "
+        "an annotation saying the value is in ticks). Sizes, lengths and offsets are "
+        "assumed to be in bytes and need no unit; only one that is not in bytes (words, "
+        "bits, records) must say so."
     ),
     "CL-4": (
         "Implementation matches requirements and design (3.38): for each requirement row "

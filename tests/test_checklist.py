@@ -121,3 +121,14 @@ def test_no_requirements_is_a_failure_not_na():
 def test_sarif_without_rule_metadata_is_unchecked():
     ev = results.CodeqlEvidence(ran=True, findings={}, rules_run=[])
     assert results.judge_item(checklist.ITEMS_BY_ID["3.3"], {}, ev).status == results.UNCHECKED
+
+
+def test_units_rule_accepts_ticks_and_assumes_sizes_are_bytes():
+    rule = checklist.REVIEW_RULES["CL-3"]
+    assert "'ticks' is a unit" in rule and "FPP annotation" in rule
+    assert "assumed to be in bytes and need no unit" in rule
+    # A byte size is no longer an example of a name that needs a unit...
+    assert "sizeBytes" not in rule
+    # ...while a physical quantity still must carry one, and so must a size not in bytes.
+    assert "must encode its unit in the name" in rule and "timeoutMs" in rule
+    assert "not in bytes (words, bits, records) must say so" in rule
