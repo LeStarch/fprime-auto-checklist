@@ -30,7 +30,7 @@ def _i3(tmp_path, above="", more="", cpp=""):
 
 
 def test_reasoned_suppression_on_unused_container_is_exempt(tmp_path):
-    record = _i3(tmp_path, above=f"    # NOLINTNEXTLINE(fprime-dp-priority): {_REASON}")
+    record = _i3(tmp_path, above=f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {_REASON}")
     assert record["status"] == "pass"
     assert f"container 'Dummy' exempt, suppressed in FPP ({_REASON})" in record["detail"]
 
@@ -40,7 +40,7 @@ def test_suppression_above_the_annotation_is_accepted(tmp_path):
     module.mkdir(parents=True)
     (module / "Proc.fpp").write_text(
         "module Svc {\n  passive component Proc {\n"
-        f"    # NOLINTNEXTLINE(fprime-dp-priority): {_REASON}\n"
+        f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {_REASON}\n"
         "    @ Dummy container\n    product container Dummy default priority 0\n  }\n}\n"
     )
     assert check_dp_priority_configurable.main(["--module", str(module)]) == 0
@@ -53,9 +53,9 @@ def test_no_suppression_is_reported(tmp_path):
 
 def test_suppression_without_reason_is_not_honored(tmp_path):
     for above in (
-        "    # NOLINTNEXTLINE(fprime-dp-priority)",
-        "    # NOLINTNEXTLINE(fprime-dp-priority):",
-        "    # NOLINTNEXTLINE(fprime-dp-priority): unused",
+        "    # NOLINTNEXTLINE(fprime-dp-priority-configurable)",
+        "    # NOLINTNEXTLINE(fprime-dp-priority-configurable):",
+        "    # NOLINTNEXTLINE(fprime-dp-priority-configurable): unused",
     ):
         record = _i3(tmp_path / above[-6:].strip(" :)"), above=above)
         assert record["status"] == "fail", above
@@ -66,7 +66,7 @@ def test_suppression_on_a_container_the_component_requests_is_not_honored(tmp_pa
     for use in ("this->dpRequest_Dummy(64);", "auto s = this->dpGet_Dummy(64, c);", "id = ContainerId::Dummy;"):
         record = _i3(
             tmp_path / str(len(use)),
-            above=f"    # NOLINTNEXTLINE(fprime-dp-priority): {_REASON}",
+            above=f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {_REASON}",
             cpp=f"void Proc::run() {{\n  {use}\n}}\n",
         )
         assert record["status"] == "fail", use
@@ -76,7 +76,7 @@ def test_suppression_on_a_container_the_component_requests_is_not_honored(tmp_pa
 def test_suppression_covers_only_the_container_below_it(tmp_path):
     record = _i3(
         tmp_path,
-        above=f"    # NOLINTNEXTLINE(fprime-dp-priority): {_REASON}",
+        above=f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {_REASON}",
         more="    product container Real default priority 1",
     )
     assert record["status"] == "fail"
@@ -84,7 +84,10 @@ def test_suppression_covers_only_the_container_below_it(tmp_path):
 
 
 def test_suppression_separated_from_the_declaration_is_not_honored(tmp_path):
-    record = _i3(tmp_path, above=f"    # NOLINTNEXTLINE(fprime-dp-priority): {_REASON}\n    product record Other: U32")
+    record = _i3(
+        tmp_path,
+        above=f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {_REASON}\n    product record Other: U32",
+    )
     assert record["status"] == "fail"
 
 
@@ -93,7 +96,13 @@ def test_other_check_name_or_a_use_in_a_comment(tmp_path):
     assert record["status"] == "fail"
     record = _i3(
         tmp_path / "b",
-        above=f"    # NOLINTNEXTLINE(fprime-dp-priority): {_REASON}",
+        above=f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {_REASON}",
         cpp="// dpRequest_Dummy is never called\n",
     )
     assert record["status"] == "pass"
+
+
+def test_suppression_naming_another_check_is_not_honored(tmp_path):
+    for other in ("fprime-dp-priority", "fprime-dp-priority-configurable-x", "fprime-loop-bounds"):
+        record = _i3(tmp_path / other, above=f"    # NOLINTNEXTLINE({other}): {_REASON}")
+        assert record["status"] == "fail", other

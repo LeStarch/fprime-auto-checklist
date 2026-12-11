@@ -12,7 +12,7 @@ exists.
 A container the component never requests or sends is exempt when its FPP
 declaration carries a reasoned suppression on the comment line above it::
 
-    # NOLINTNEXTLINE(fprime-dp-priority): never produced; FPP requires a container with a record
+    # NOLINTNEXTLINE(fprime-dp-priority-configurable): never produced; FPP requires a container with a record
     product container Dummy default priority 0
 
 The reason is required (10 characters or more).  A suppression without one,

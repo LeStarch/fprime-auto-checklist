@@ -144,7 +144,7 @@ when the comment line above its declaration (above its `@` annotation, if it
 has one) reads:
 
 ```
-# NOLINTNEXTLINE(fprime-dp-priority): never produced; FPP requires a container when a record is declared
+# NOLINTNEXTLINE(fprime-dp-priority-configurable): never produced; FPP requires a container when a record is declared
 @ Dummy container needed because a record is defined
 product container Dummy default priority 0
 ```
