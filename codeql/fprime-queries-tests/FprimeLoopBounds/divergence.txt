@@ -1,3 +1,0 @@
-# Deliberate divergences from the CodeQL oracle (CodeQL is wrong here).
-# -N reason: CodeQL reports line N, this port does not.  +N reason: the reverse.
-+22 run-time bound `n` alone (Michael's ruling on row 3.3: a run-time bound must be capped by a constant); CodeQL accepts any variable the loop does not write

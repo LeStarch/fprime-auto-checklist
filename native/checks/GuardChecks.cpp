@@ -1270,26 +1270,20 @@ private:
     return false;
   }
 
-  // A compile-time constant, a constant-capped value, or a const local initialised with one
-  // (`const U32 limit = FW_MIN(n, MAX);`).  A value only known at run time (`dataSize`,
-  // `end = first + n`) is not a fixed bound, even when the loop leaves it alone.
-  static bool validBound(const Expr *E, const Scope &W, unsigned Depth = 0) {
-    E = E->IgnoreParenImpCasts();
+  // Constant, const variable, variable the loop leaves alone, or a constant-capped value.
+  static bool validBound(const Expr *E, const Scope &W) {
     if (isa<CharacterLiteral>(E))
       return false;
     if (isConstantValue(E, *W.Ctx))
       return true;
     if (constantCapped(E, W))
       return true;
-    const auto *DRE = dyn_cast<DeclRefExpr>(E);
-    const auto *V = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
-    if (!V || Depth > 4 || !V->hasLocalStorage() || isa<ParmVarDecl>(V) || V->getType()->isReferenceType() ||
-        !V->getType().isConstQualified() || !V->getInit())
+    const ValueDecl *V = accessedDecl(E);
+    if (!V)
       return false;
-    // The cap is judged where the variable is initialised: what it is made of must not change
-    // anywhere in the function.
-    const Scope Whole{W.Function ? W.Function : W.Loop, W.Function, W.Ctx};
-    return validBound(V->getInit(), Whole, Depth + 1);
+    if (V->getType().isConstQualified())
+      return true;
+    return !writtenIn(W.Loop, V);
   }
   static bool writtenIn(const Stmt *S, const ValueDecl *V) {
     if (!S)

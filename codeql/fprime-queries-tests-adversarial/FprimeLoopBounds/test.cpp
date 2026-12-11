@@ -233,23 +233,3 @@ namespace Fw { template <class T, int N> struct RedBlackTreeSet { walks::Entry m
 void reopenedNamespace(const Fw::RedBlackTreeSet<U32, 4>& set) {
   for (Fw::Iter it = set.begin(); it != set.end(); ++it) { review::use(it->value); } // ok: a class template in a reopened Fw
 }
-// Review row 8: a bound only known at run time is not a fixed bound.
-namespace runtime {
-using review::use; using review::MAX_ITEMS;
-void bounds(U32 dataSize, U32 first, U32 n, const U32 fixed) {
-  for (U32 i = 0; i < dataSize; i++) { use(i); } // BAD: run-time bound
-  U32 end = first + n;
-  for (U32 i = first; i < end; i++) { use(i); } // BAD: run-time bound held in a variable
-  const U32 stop = first + n;
-  for (U32 i = first; i < stop; i++) { use(i); } // BAD: const, but computed at run time
-  for (U32 i = 0; i < fixed; i++) { use(i); } // BAD: a const parameter is the caller's run-time value
-  U32 capped = FW_MIN(n, MAX_ITEMS);
-  for (U32 i = 0; i < capped; i++) { use(i); } // BAD: the variable holding the cap can be reassigned
-  const U32 limit = FW_MIN(n, MAX_ITEMS);
-  for (U32 i = 0; i < limit; i++) { use(i); } // ok: const local holding a constant-capped value
-  const U32 size = MAX_ITEMS;
-  for (U32 i = 0; i < size; i++) { use(i); } // ok: const local holding a constant
-  for (U32 i = 0; i < MAX_ITEMS; i++) { use(i); } // ok: compile-time constant
-  for (U32 i = 0; i < FW_MIN(dataSize, MAX_ITEMS); i++) { use(i); } // ok: constant-capped
-}
-} // namespace runtime

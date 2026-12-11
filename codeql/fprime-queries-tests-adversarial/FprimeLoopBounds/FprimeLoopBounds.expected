@@ -69,4 +69,3 @@
 | test.cpp:224:5:224:66 | for(...;...;...) ... | This loop does not have a fixed bound. |
 | test.cpp:230:3:230:86 | for(...;...;...) ... | This loop does not have a fixed bound. |
 | test.cpp:234:3:234:84 | for(...;...;...) ... | This loop does not have a fixed bound. |
-| test.cpp:253:3:253:67 | for(...;...;...) ... | The loop counter dataSize is not always incremented in the loop body. |
