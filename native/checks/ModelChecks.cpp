@@ -499,14 +499,37 @@ private:
         Whole = B->getLHS();
         Value = B->getRHS();
       }
-      if (const auto *Field = dyn_cast<FieldDecl>(F); Field && Whole && thisField(Whole) && !mentions(Value, P))
-        if (const auto *RD = Whole->getType()->getAsRecordDecl())
-          Overwrites |= RD->getCanonicalDecl() == Field->getParent()->getCanonicalDecl();
+      // The record handed to a call that can write it wipes F too: its address or a non-const
+      // reference as an argument (`memset(&slot, 0, sizeof(slot))`, `reset(slot)`), or a
+      // non-const member function called on it (`slot.clear()`).
+      llvm::SmallVector<const Expr *, 4> Wholes;
+      if (Whole && !mentions(Value, P))
+        Wholes.push_back(Whole);
+      if (const auto *Call = dyn_cast<CallExpr>(N); Call && !isa<CXXOperatorCallExpr>(Call) && !mentions(Call, P)) {
+        if (const auto *MC = dyn_cast<CXXMemberCallExpr>(Call); MC && MC->getMethodDecl() && !MC->getMethodDecl()->isConst())
+          Wholes.push_back(MC->getImplicitObjectArgument());
+        const FunctionDecl *Callee = Call->getDirectCallee();
+        for (unsigned I = 0; I < Call->getNumArgs(); ++I) {
+          const Expr *Arg = Call->getArg(I)->IgnoreParenCasts();
+          if (const auto *U = dyn_cast<UnaryOperator>(Arg); U && U->getOpcode() == UO_AddrOf) {
+            if (!Call->getArg(I)->getType()->getPointeeType().isConstQualified())
+              Wholes.push_back(U->getSubExpr());
+          } else if (Callee && I < Callee->getNumParams()) {
+            QualType T = Callee->getParamDecl(I)->getType();
+            if (T->isLValueReferenceType() && !T->getPointeeType().isConstQualified())
+              Wholes.push_back(Arg);
+          }
+        }
+      }
+      if (const auto *Field = dyn_cast<FieldDecl>(F))
+        for (const Expr *W : Wholes)
+          if (const auto *RD = thisField(W) ? W->IgnoreParenImpCasts()->getType()->getAsRecordDecl() : nullptr)
+            Overwrites |= RD->getCanonicalDecl() == Field->getParent()->getCanonicalDecl();
       if (!Overwrites || storesParamToField(N, P, F, M))
         continue;
       auto Parents = Context.getParents(*N);
-      if (!Parents.empty() && Parents[0].get<ExprWithCleanups>())
-        Parents = Context.getParents(*Parents[0].get<ExprWithCleanups>());
+      while (!Parents.empty() && (Parents[0].get<ExprWithCleanups>() || Parents[0].get<CastExpr>() || Parents[0].get<ParenExpr>()))
+        Parents = Context.getParents(Parents[0]);
       const auto *Block = Parents.empty() ? nullptr : Parents[0].get<CompoundStmt>();
       if (!Block)
         continue;

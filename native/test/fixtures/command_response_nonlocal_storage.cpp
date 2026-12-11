@@ -116,3 +116,21 @@ struct Table {
   void P_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry& slot = m_table[0]; slot.opCode = opCode; slot.cmdSeq = cmdSeq; if (failed()) { slot = Entry(); cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } }
   void Q_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry& slot = m_table[0]; slot.opCode = opCode; slot.cmdSeq = cmdSeq; }
 };
+// Round 3: a record saved to, then wiped by memset or by a call that may change it.
+void* memset(void* dest, int value, unsigned long size);
+struct Rec { FwOpcodeType opCode; U32 cmdSeq; void clear(); U32 age() const; };
+void reset_(Rec& r);
+void inspect_(const Rec& r);
+struct Wiped {
+  void cmdResponse_out(FwOpcodeType op, U32 seq, Fw::CmdResponse::T r);
+  Rec m_table[4]; Rec m_one;
+  void N24_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { Rec& s = m_table[i]; s.opCode = opCode; s.cmdSeq = cmdSeq; memset(&s, 0, sizeof(s)); } // flagged
+  void N25_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { Rec& s = m_table[i]; s.opCode = opCode; s.cmdSeq = cmdSeq; s.clear(); } // flagged
+  void N26_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; memset(&m_one, 0, sizeof(m_one)); } // flagged
+  void N27_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; reset_(m_one); } // flagged
+  void N28_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; this->m_one.clear(); } // flagged
+  // Accepted: cleared before the save, read only, or wiped on a path that answers.
+  void R_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { Rec& s = m_table[i]; memset(&s, 0, sizeof(s)); s.clear(); s.opCode = opCode; s.cmdSeq = cmdSeq; }
+  void S_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; inspect_(m_one); (void)m_one.age(); }
+  void T_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; if (m_one.age() > 3) { m_one.clear(); cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } }
+};
