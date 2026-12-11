@@ -4,7 +4,9 @@ typedef unsigned char U8;
 typedef unsigned int FwOpcodeType;
 namespace Fw { struct CmdResponse { enum T { OK, EXECUTION_ERROR }; }; }
 struct Entry { FwOpcodeType opCode; U32 cmdSeq; U32 other; };
-struct Queue { int send(const U8* data, unsigned long size); };
+struct Queue { int send(const U8* data, unsigned long size); bool holds(const U8* data, unsigned long size) const; };
+int memcmp_(const void* a, const void* b, unsigned long size);
+int keep_(const void* a);
 static Entry g_pending;
 struct Comp {
   enum { SLOTS = 4 };
@@ -46,4 +48,9 @@ struct Comp {
   void N9_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, bool ok) { Entry entry; entry.opCode = opCode; entry.cmdSeq = cmdSeq; if (ok) { m_queue.send(reinterpret_cast<U8*>(&entry), sizeof(entry)); } } // flagged
   // Reported: an event call reports the entry, it does not keep it.
   void N10_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry entry; entry.opCode = opCode; entry.cmdSeq = cmdSeq; log_WARNING_HI_Lost(reinterpret_cast<U8*>(&entry)); } // flagged
+  // Reported: the address of the entry goes to something that only reads it, or to no member object.
+  void N11_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; (void)memcmp_(&e, &m_cur, sizeof(e)); } // flagged
+  void N12_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; (void)keep_(&e); } // flagged
+  void N13_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; (void)m_queue.holds(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  void N14_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; Queue q; q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
 };

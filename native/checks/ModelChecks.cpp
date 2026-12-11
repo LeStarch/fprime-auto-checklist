@@ -560,9 +560,6 @@ private:
     if (!E || Depth > 8)
       return false;
     E = peel(E);
-    // `&entry`, as in `m_queue.send(reinterpret_cast<U8*>(&entry), sizeof(entry))`: the record itself.
-    if (const auto *U = dyn_cast<UnaryOperator>(E); U && U->getOpcode() == UO_AddrOf)
-      E = peel(U->getSubExpr());
     auto Built = [&](llvm::iterator_range<Stmt::const_child_iterator> Parts) {
       bool HasOp = false, HasSeq = false, Wraps = false;
       for (const Stmt *Part : Parts)
@@ -584,7 +581,8 @@ private:
     return false;
   }
   // Statement S hands a request record on: it is an argument of a call (not an event or
-  // telemetry call, not an operator), or it is assigned to a member.  The hand-off is the call
+  // telemetry call, not an operator; by address only to a member object that can keep it), or
+  // it is assigned to a member.  The hand-off is the call
   // or the assignment, not the construction, so a record sent on one branch only does not
   // cover the other branch.
   static bool handsOff(const Stmt *S, const ParmVarDecl *Op, const ParmVarDecl *Seq) {
@@ -594,9 +592,21 @@ private:
     if (const auto *C = dyn_cast<CallExpr>(S)) {
       if (isReportingCall(C))
         return false;
-      for (const Expr *A : C->arguments())
-        if (isRequest(A, Op, Seq))
+      // A record handed over by address (`m_queue.send(reinterpret_cast<U8*>(&entry), sizeof(entry))`)
+      // is kept only by something that can keep it: a non-const member function of an object in
+      // non-local storage.  Any other call given the address (a comparison, a checksum) may just
+      // read the record.
+      const auto *MC = dyn_cast<CXXMemberCallExpr>(C);
+      bool Keeps = MC && MC->getMethodDecl() && !MC->getMethodDecl()->isConst() && thisField(MC->getImplicitObjectArgument());
+      for (const Expr *A : C->arguments()) {
+        const Expr *E = peel(A);
+        if (const auto *U = dyn_cast<UnaryOperator>(E); U && U->getOpcode() == UO_AddrOf) {
+          if (Keeps && isRequest(U->getSubExpr(), Op, Seq))
+            return true;
+        } else if (isRequest(A, Op, Seq)) {
           return true;
+        }
+      }
       return false;
     }
     if (const auto *B = dyn_cast<BinaryOperator>(S))
