@@ -178,8 +178,7 @@ def registered(path: Path) -> bool:
         return False
 
 
-def ci_built_uses(root: Path, module: Path) -> List[str]:
-    """Evidence lines, one per CI-built topology that instantiates the module's component."""
+def _ci_built(root: Path, module: Path, deployments: bool) -> List[str]:
     root = root.resolve()
     components = component_names(module)
     projects = ci_projects(root)
@@ -187,20 +186,28 @@ def ci_built_uses(root: Path, module: Path) -> List[str]:
         return []
     model = load(root)
     lines = []
-    found = uses(model, components)
-    # Topologies a deployment found here reaches: those are named by the deployment's own line.
-    imported = {link for name, chain in found.items() if model.topologies[name].deployment for link in chain[1:-1]}
-    for name, chain in sorted(found.items()):
+    for name, chain in sorted(uses(model, components).items()):
         top = model.topologies[name]
         workflow = projects.get(_project_of(top.path.resolve().parent, root))
-        if workflow is None or not registered(top.path):
+        if top.deployment != deployments or workflow is None or not registered(top.path):
             continue
         kind = "deployment" if top.deployment else "topology"
-        alone = "" if top.deployment or name in imported else "; no deployment in the repository includes this topology"
         via = f" through {' -> '.join(chain[1:-1])}" if len(chain) > 2 else ""
         lines.append(
             f"{kind} {name} ({top.path.resolve().relative_to(root).as_posix()}) instantiates "
-            f"{chain[-1]}{via}; built by CI workflow {workflow}{alone}"
+            f"{chain[-1]}{via}; built by CI workflow {workflow}"
         )
-    # Deployments first: they are the stronger evidence.
-    return sorted(lines, key=lambda line: not line.startswith("deployment"))
+    return lines
+
+
+def ci_built_uses(root: Path, module: Path) -> List[str]:
+    """Evidence lines, one per CI-built deployment that instantiates the module's component."""
+    return _ci_built(root, module, True)
+
+
+def ci_built_only_as_library(root: Path, module: Path) -> List[str]:
+    """CI-built topologies that instantiate the component but are not deployments.
+
+    These do not count as added to a topology; they explain a failure.
+    """
+    return _ci_built(root, module, False)

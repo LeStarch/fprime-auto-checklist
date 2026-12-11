@@ -1,4 +1,4 @@
-"""C1 (row 5.2): a component counts as added to a topology when a CI-built topology instantiates it."""
+"""C1 (row 5.2): a component counts as added to a topology when a CI-built deployment instantiates it."""
 
 import json
 from pathlib import Path
@@ -77,17 +77,36 @@ def test_component_reached_through_a_subtopology_names_the_deployment(tmp_path):
     assert "not built by this run" in record["detail"]
 
 
-def test_subtopology_no_deployment_includes_is_accepted_and_says_so(tmp_path):
+def test_subtopology_that_no_deployment_includes_does_not_count(tmp_path):
     repo = _repo(tmp_path)
-    assert "no deployment in the repository" not in _c1(repo, "Thing", tmp_path)["detail"]
     top = repo / "Deployments" / "Dep" / "Top" / "topology.fpp"
     top.write_text(top.read_text().replace("    instance Sub.Subtopology\n", ""))
     record = _c1(repo, "Thing", tmp_path)
-    assert record["status"] == "pass"
-    assert record["detail"].startswith(
-        "topology Sub.Subtopology (Svc/Subtopologies/Sub/Sub.fpp) instantiates Sub.thing"
-    )
-    assert "no deployment in the repository includes this topology" in record["detail"]
+    assert record["status"] == "fail"
+    failure = record["failures"][0]
+    assert "not instantiated in any deployment that the repository's CI builds" in failure
+    assert "topology Sub.Subtopology (Svc/Subtopologies/Sub/Sub.fpp) instantiates Sub.thing" in failure
+    assert "is not a deployment and no CI-built deployment includes it" in failure
+
+
+def test_topology_that_is_not_a_deployment_does_not_count(tmp_path):
+    repo = _repo(tmp_path)
+    top = repo / "Deployments" / "Dep" / "Top" / "topology.fpp"
+    top.write_text(top.read_text().replace("deployment topology Dep", "topology Dep"))
+    for name in ("Thing", "Other"):
+        record = _c1(repo, name, tmp_path)
+        assert record["status"] == "fail", name
+        assert "is not a deployment" in record["failures"][0]
+
+
+def test_given_deployment_without_the_component_fails_when_only_a_library_topology_has_it(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    top = repo / "Deployments" / "Dep" / "Top" / "topology.fpp"
+    top.write_text(top.read_text().replace("    instance Sub.Subtopology\n", ""))
+    monkeypatch.setattr(check_topology_build.shutil, "which", lambda name: "/usr/bin/fprime-util")
+    record = _c1(repo, "Thing", tmp_path, "--deployment", str(repo / "Scratch"))
+    assert record["status"] == "fail"
+    assert "nor in any deployment that the repository's CI builds" in record["failures"][0]
 
 
 def test_component_instantiated_directly_in_the_deployment(tmp_path):
@@ -99,7 +118,7 @@ def test_component_instantiated_directly_in_the_deployment(tmp_path):
 def test_component_in_no_topology_stays_no(tmp_path):
     record = _c1(_repo(tmp_path), "Unused", tmp_path)
     assert record["status"] == "fail"
-    assert "not instantiated in any topology that the repository's CI builds" in record["failures"][0]
+    assert "not instantiated in any deployment that the repository's CI builds" in record["failures"][0]
 
 
 def test_commented_out_instance_does_not_count(tmp_path):
@@ -144,4 +163,4 @@ def test_given_deployment_without_the_component_passes_on_ci_evidence(tmp_path, 
     assert record["status"] == "pass" and "deployment Dep.Dep" in record["detail"]
     record = _c1(repo, "Unused", tmp_path, "--deployment", str(repo / "Scratch"))
     assert record["status"] == "fail"
-    assert "nor in any topology that the repository's CI builds" in record["failures"][0]
+    assert "nor in any deployment that the repository's CI builds" in record["failures"][0]

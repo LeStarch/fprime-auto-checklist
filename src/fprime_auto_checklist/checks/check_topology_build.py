@@ -6,8 +6,9 @@ the topology by building the given deployment(s) with ``fprime-util build``
 for all requested target platforms.  Also confirms the component is
 actually instantiated in the deployment's topology FPP.  A component that a
 given deployment does not instantiate, or a run with no ``--deployment``,
-passes when a topology the repository's CI builds instantiates it (directly
-or through subtopologies); the evidence names that topology.  Exits non-zero
+passes when a deployment the repository's CI builds instantiates it (directly
+or through subtopologies); the evidence names that deployment.  A topology
+that is not a deployment does not count.  Exits non-zero
 on any failure.
 """
 
@@ -60,11 +61,18 @@ def main(argv=None) -> int:
     built = 0
     repository = args.repository or _repo_root(args.module)
     ci_uses = _topology.ci_built_uses(repository, args.module) if repository is not None else []
+    library = _topology.ci_built_only_as_library(repository, args.module) if repository is not None else []
+    only_library = (
+        f"; {library[0]}, but that topology is not a deployment and no CI-built deployment includes it"
+        if library and not ci_uses
+        else ""
+    )
 
     if not args.deployment:
         if not ci_uses:
             failures.append(
-                f"component '{component}' is not instantiated in any topology that the repository's CI builds"
+                f"component '{component}' is not instantiated in any deployment that the repository's CI builds"
+                f"{only_library}"
             )
     elif shutil.which("fprime-util") is None:
         skipped_reason = "fprime-util not found on PATH"
@@ -78,7 +86,7 @@ def main(argv=None) -> int:
                     continue
                 failures.append(
                     f"component '{component}' is not instantiated in any topology FPP "
-                    f"under {deployment}, nor in any topology that the repository's CI builds"
+                    f"under {deployment}, nor in any deployment that the repository's CI builds{only_library}"
                 )
                 continue
             built += 1
