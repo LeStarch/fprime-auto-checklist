@@ -71,7 +71,7 @@ namespace {
 // (CodeQL's checkingAccess): the guard node is the access itself.
 class GuardCollector : public RecursiveASTVisitor<GuardCollector> {
 public:
-  explicit GuardCollector(const ValueDecl *V) : V(V) {}
+  GuardCollector(const ValueDecl *V, bool CallArguments = true) : V(V), CallArguments(CallArguments) {}
 
   llvm::SmallVector<const Expr *, 8> Guards;
 
@@ -101,9 +101,9 @@ private:
     if (const auto *E = dyn_cast<Expr>(S))
       if (accessedDecl(E) == V && !llvm::is_contained(Guards, E))
         Guards.push_back(E);
-    // An argument of a call is handed to the callee, which may as well write it: not a check.
+    // An argument of a call is handed to the callee, which may as well write it: not a range check.
     const auto *Call = dyn_cast<CallExpr>(S);
-    if (Call && !isa<CXXOperatorCallExpr>(Call)) {
+    if (!CallArguments && Call && !isa<CXXOperatorCallExpr>(Call)) {
       collectReads(Call->getCallee());
       return;
     }
@@ -112,6 +112,7 @@ private:
         collectReads(Child);
   }
   const ValueDecl *V;
+  bool CallArguments;
 };
 
 
@@ -193,10 +194,11 @@ bool isCheckingAccess(const ValueDecl *V, const Expr *Access, const FunctionDecl
   return llvm::is_contained(Collector.Guards, Access);
 }
 
-bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict) {
+bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict,
+                   bool CallArguments) {
   if (!V || !Use || !F || !F->hasBody())
     return false;
-  GuardCollector Collector(V);
+  GuardCollector Collector(V, CallArguments);
   Collector.TraverseStmt(F->getBody());
   if (Collector.Guards.empty())
     return false;

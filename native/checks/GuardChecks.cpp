@@ -593,7 +593,8 @@ private:
   }
   static bool operandGuarded(const Expr *Operand, const Stmt *Use, const FunctionDecl *Fn, ASTContext &Ctx) {
     const ValueDecl *V = accessedDecl(Operand);
-    return V && guardedBefore(V, Use, Fn, Ctx);
+    // A value handed to a call in a condition (an out-argument, a predicate) is not range-checked.
+    return V && guardedBefore(V, Use, Fn, Ctx, /*Strict=*/true, /*CallArguments=*/false);
   }
 };
 

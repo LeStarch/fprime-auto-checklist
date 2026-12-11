@@ -79,7 +79,7 @@ constexpr I64 OTHER_SCALE = 1000000;
 }
 
 
-def _reported(root, files, module="Mod"):
+def _reported(root, files, module="Mod", rule=RULE):
     """Analyze root/<module>/A.cpp; returns {(file name, line)} of the rule's findings."""
     try:
         plugin = ct.find_plugin(None)
@@ -103,7 +103,7 @@ def _reported(root, files, module="Mod"):
     out = set()
     for r in run["results"]:
         where = r["locations"][0]["physicalLocation"]
-        if r["ruleId"] == RULE:
+        if r["ruleId"] == rule:
             assert not r.get("suppressions")
             out.add((where["artifactLocation"]["uri"].rsplit("/", 1)[-1], where["region"]["startLine"]))
     return out
@@ -619,3 +619,28 @@ def test_constant_below_a_project_root_or_in_a_config_module_is_not_trusted(tmp_
     }
     assert _reported(tmp_path, files) == set()
     assert _reported(tmp_path, {**files, **extra}) == {("A.cpp", 3)}
+
+
+def test_call_argument_guards_an_array_index_but_not_signed_arithmetic(tmp_path):
+    text = """#include "Mod/Types.hpp"
+enum Status { SUCCESS, FAILURE };
+Status toIndex(I32 sev, I64& index);
+struct Filter {
+    bool m_enabled[8];
+    I64 m_base;
+    void set(I32 sev, bool enabled) {
+        I64 index = 0;
+        if (toIndex(sev, index) == SUCCESS) {
+            this->m_enabled[index] = enabled;
+            this->m_base = this->m_base + index;
+        }
+    }
+    void unguarded(I64 index) {
+        I64 copy = index;
+        this->m_enabled[copy] = true;
+    }
+};
+"""
+    files = {**HEADERS, "Mod/A.cpp": text}
+    assert _reported(tmp_path, files, rule="cpp/fprime/unchecked-array-index") == {("A.cpp", 16)}
+    assert _reported(tmp_path, files) == {("A.cpp", 11)}

@@ -201,11 +201,12 @@ on the way to it.  The last is why a pointer difference `ptr - base` is
 reported unless one of the two pointers was tested or asserted beforehand; it
 is never proved by range.
 
-An operand of a condition counts as checked (for `signed-overflow`,
-`division-guard`, `float-division-guard`, `unchecked-array-index` and
-`checking-parameter-values`, clang-tidy mode) only when the condition reads
-it directly: an argument of a call in the condition, such as an out-argument
-or `ok(x)`, is not a check.  An assertion macro's operands still are.
+For `signed-overflow` (clang-tidy mode) an operand counts as read in an
+earlier condition only when the condition reads it directly: an argument of a
+call in the condition, such as an out-argument or `ok(x)`, is not a check.
+The other guard checks (`division-guard`, `float-division-guard`,
+`unchecked-array-index`, `checking-parameter-values`) still accept it, so
+`if (toIndex(sev, index) == OK) { a[index] = v; }` is not reported.
 
 `command-response` accepts a handler that responds on every path, stores the
 opcode and sequence number in two members, or passes a record holding both

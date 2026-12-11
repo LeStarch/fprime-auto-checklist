@@ -56,7 +56,9 @@ bool fromSource(SourceLocation Loc, const SourceManager &SM);
 // Is `Use` dominated by a condition or assertion that reads variable/field `V`?
 // Approximation of FprimeGuards.qll::guardedBefore within one function body.
 // `Strict` = false also accepts a guard in the same basic block after the use (CodeQL bbDominates).
-bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict = true);
+// `CallArguments` = false does not count a read that is an argument of a call in the condition.
+bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict = true,
+                   bool CallArguments = true);
 
 // Is `Access` (a read of V) itself part of a condition or asserted expression? (checkingAccess)
 bool isCheckingAccess(const ValueDecl *V, const Expr *Access, const FunctionDecl *F, ASTContext &Ctx);
