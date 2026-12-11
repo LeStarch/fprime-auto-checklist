@@ -976,9 +976,8 @@ private:
     const CXXRecordDecl *RD = T.getNonReferenceType()->getAsCXXRecordDecl();
     if (!RD || !RD->getIdentifier())
       return false;
-    const auto *NS = dyn_cast<NamespaceDecl>(RD->getDeclContext()->getEnclosingNamespaceContext());
-    if (!NS || !NS->getIdentifier() || NS->getName() != "Fw" || !NS->getParent()->isTranslationUnit() ||
-        RD->getDeclContext()->getRedeclContext() != NS)
+    const auto *NS = dyn_cast<NamespaceDecl>(RD->getDeclContext()); // directly in `::Fw`
+    if (!NS || !NS->getIdentifier() || NS->getName() != "Fw" || !NS->getParent()->getRedeclContext()->isTranslationUnit())
       return false;
     static const char *const Known[] = {"ArrayMap",        "ArraySet",        "ExternalArrayMap",        "ExternalArraySet",
                                         "RedBlackTreeMap", "RedBlackTreeSet", "ExternalRedBlackTreeMap", "ExternalRedBlackTreeSet",

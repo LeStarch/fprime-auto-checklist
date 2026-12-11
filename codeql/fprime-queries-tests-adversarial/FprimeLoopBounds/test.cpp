@@ -229,3 +229,7 @@ namespace Fw { struct Pool { walks::Entry m_e[2]; Iter begin() const { return It
 void notAContainer(const Fw::Pool& pool) {
   for (Fw::Iter it = pool.begin(); it != pool.end(); ++it) { review::use(it->value); } // BAD: in Fw, but not one of its fixed-capacity containers
 }
+namespace Fw { template <class T, int N> struct RedBlackTreeSet { walks::Entry m_e[N]; Iter begin() const { return Iter{m_e}; } Iter end() const { return Iter{m_e + N}; } }; }
+void reopenedNamespace(const Fw::RedBlackTreeSet<U32, 4>& set) {
+  for (Fw::Iter it = set.begin(); it != set.end(); ++it) { review::use(it->value); } // ok: a class template in a reopened Fw
+}
