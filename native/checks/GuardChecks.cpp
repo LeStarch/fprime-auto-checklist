@@ -943,8 +943,10 @@ public:
     }
     bool Safe = false;
     llvm::SmallVector<std::pair<const ValueDecl *, bool>, 4> Unsafe;
-    llvm::SmallVector<const ValueDecl *, 4> Changed;
+    llvm::SmallVector<const ValueDecl *, 4> Changed, Uppers;
     for (auto [V, Upper] : Counters) {
+      if (Upper)
+        Uppers.push_back(V);
       if (!alwaysStepped(V, Upper, Body, Inc, *R.Context))
         Unsafe.push_back({V, Upper});
       else if (!onlySteppedIn(V, Upper, Where))
@@ -954,8 +956,15 @@ public:
     }
     if (Safe)
       return;
-    for (const ValueDecl *V : Changed)
-      diag(Loop->getBeginLoc(), "The loop counter %0 is changed in the loop other than by its step.") << V->getName();
+    for (const ValueDecl *V : Changed) {
+      // Nothing that names the counter changes it: it is only within reach of a call.
+      if (!onlySteppedIn(V, llvm::is_contained(Uppers, V), Where, true))
+        diag(Loop->getBeginLoc(), "The loop counter %0 is changed in the loop other than by its step.") << V->getName();
+      else if (isa<FieldDecl>(V))
+        diag(Loop->getBeginLoc(), "The loop counter %0 may be changed: `this` escapes to a call.") << V->getName();
+      else
+        diag(Loop->getBeginLoc(), "The loop counter %0 may be changed: it is a global and the loop makes a call.") << V->getName();
+    }
     if (!Changed.empty())
       return; // the other candidates are the operands of the bound, not counters
     for (auto [V, Upper] : Unsafe)
@@ -1264,7 +1273,9 @@ private:
     }
   }
   // V is only read in S; with Step, steps of the counter in its direction are allowed too.
-  static bool untouchedIn(const Stmt *S, const ValueDecl *V, const bool *Upper, bool WritesAllowed, ASTContext &Ctx) {
+  // With Named, only uses that name V count: what could reach it unseen (a call on `this`,
+  // `this` handed out, any call for a global) is left out.
+  static bool untouchedIn(const Stmt *S, const ValueDecl *V, const bool *Upper, bool WritesAllowed, ASTContext &Ctx, bool Named = false) {
     if (!S)
       return true;
     if (const auto *E = dyn_cast<Expr>(S); E && accessedDecl(E) == V) {
@@ -1279,7 +1290,8 @@ private:
         return false;
       return true;
     }
-    if (isa<FieldDecl>(V)) {
+    if (Named) {
+    } else if (isa<FieldDecl>(V)) {
       // The object holding the member is reached through `this`: a non-const member function
       // called on it, or `this` handed out, can change the member.
       if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S);
@@ -1300,13 +1312,13 @@ private:
       return false; // a global: any call can change it
     }
     for (const Stmt *C : S->children())
-      if (!untouchedIn(C, V, Upper, WritesAllowed, Ctx))
+      if (!untouchedIn(C, V, Upper, WritesAllowed, Ctx, Named))
         return false;
     return true;
   }
   // Nothing in the function lets V be changed out of sight (address taken, reference bound).
-  static bool neverEscapes(const ValueDecl *V, const Scope &W) {
-    return !W.Function || untouchedIn(W.Function, V, nullptr, true, *W.Ctx);
+  static bool neverEscapes(const ValueDecl *V, const Scope &W, bool Named = false) {
+    return !W.Function || untouchedIn(W.Function, V, nullptr, true, *W.Ctx, Named);
   }
   // Nothing in the loop changes V, by any means.
   static bool unchangedIn(const ValueDecl *V, const Scope &W) {
@@ -1316,8 +1328,8 @@ private:
   // else the unconditional top-level body statement `alwaysStepped` found.  Any other write,
   // a second step in the body included (`i += 2` can skip the bound or wrap), is a change.
   // The for-init is the counter's start, not a change.
-  static bool onlySteppedIn(const ValueDecl *V, bool Upper, const Scope &W) {
-    if (!neverEscapes(V, W))
+  static bool onlySteppedIn(const ValueDecl *V, bool Upper, const Scope &W, bool Named = false) {
+    if (!neverEscapes(V, W, Named))
       return false;
     ASTContext &Ctx = *W.Ctx;
     const Stmt *Init = nullptr, *Body = nullptr;
@@ -1345,20 +1357,20 @@ private:
     }
     if (!Holder || countSteps(Holder, V, Upper, Ctx) != 1)
       return false;
-    return onlyHolderSteps(W.Loop, Init, Body, Holder, V, Upper, Ctx);
+    return onlyHolderSteps(W.Loop, Init, Body, Holder, V, Upper, Ctx, Named);
   }
   static bool onlyHolderSteps(const Stmt *S, const Stmt *Init, const Stmt *Body, const Stmt *Holder, const ValueDecl *V, bool Upper,
-                              ASTContext &Ctx) {
+                              ASTContext &Ctx, bool Named) {
     for (const Stmt *C : S->children()) {
       if (!C || C == Init)
         continue;
       if (C == Holder) {
-        if (!untouchedIn(C, V, &Upper, false, Ctx))
+        if (!untouchedIn(C, V, &Upper, false, Ctx, Named))
           return false;
       } else if (C == Body && isa<CompoundStmt>(C)) {
-        if (!onlyHolderSteps(C, Init, Body, Holder, V, Upper, Ctx))
+        if (!onlyHolderSteps(C, Init, Body, Holder, V, Upper, Ctx, Named))
           return false;
-      } else if (!untouchedIn(C, V, nullptr, false, Ctx)) {
+      } else if (!untouchedIn(C, V, nullptr, false, Ctx, Named)) {
         return false;
       }
     }
