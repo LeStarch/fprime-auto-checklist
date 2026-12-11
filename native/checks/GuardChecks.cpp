@@ -929,7 +929,7 @@ public:
       const Expr *Lesser = (LessOnLeft ? Rel->getLHS() : Rel->getRHS())->IgnoreParenImpCasts();
       const Expr *Greater = (LessOnLeft ? Rel->getRHS() : Rel->getLHS())->IgnoreParenImpCasts();
       bool OrEqual = Rel->getOpcode() == BO_LE || Rel->getOpcode() == BO_GE;
-      if (const ValueDecl *V = accessedDecl(Lesser); V && validBound(Greater, Where) && reaches(V, Greater, OrEqual, *R.Context)) {
+      if (const ValueDecl *V = accessedDecl(Lesser); V && validBound(Greater, Where) && reaches(V, Greater, OrEqual, Loop, *R.Context)) {
         AnyBound = true;
         Counters.push_back({V, true});
       }
@@ -1687,19 +1687,53 @@ private:
       return Constant(Call->getArg(0)->IgnoreImplicit()) || Constant(Call->getArg(1)->IgnoreImplicit());
     return false;
   }
-  // The integer counter V, counting up, can get past the bound: the largest value a constant
-  // lets the bound take is one V's type holds (`U8 i; i < p % 1000` never ends: i wraps at 255).
-  static bool reaches(const ValueDecl *V, const Expr *Bound, bool OrEqual, ASTContext &Ctx) {
+  // The largest constant step of V written in the loop (`i++` is 1, `i += 2` is 2), in the
+  // direction asked for.
+  static void widestStep(const Stmt *S, const ValueDecl *V, bool Upper, ASTContext &Ctx, llvm::APInt &Step) {
+    if (!S)
+      return;
+    const auto Take = [&](const Expr *K) {
+      Expr::EvalResult Res;
+      if (K && !K->isValueDependent() && K->EvaluateAsInt(Res, Ctx) && !Res.Val.getInt().isNegative()) {
+        llvm::APInt Wide = Res.Val.getInt().zext(128);
+        if (Wide.ugt(Step))
+          Step = Wide;
+      }
+    };
+    if (const auto *B = dyn_cast<BinaryOperator>(S); B && accessedDecl(B->getLHS()->IgnoreParenImpCasts()) == V) {
+      if (B->getOpcode() == (Upper ? BO_AddAssign : BO_SubAssign))
+        Take(B->getRHS());
+      const auto *Inner = dyn_cast<BinaryOperator>(B->getRHS()->IgnoreParenImpCasts());
+      if (B->getOpcode() == BO_Assign && Inner && Inner->getOpcode() == (Upper ? BO_Add : BO_Sub)) {
+        Take(Inner->getRHS()->IgnoreParenImpCasts());
+        Take(Inner->getLHS()->IgnoreParenImpCasts());
+      }
+    }
+    for (const Stmt *C : S->children())
+      widestStep(C, V, Upper, Ctx, Step);
+  }
+  static bool wrappingCounter(QualType T) { return T->isIntegerType() && !T->isEnumeralType() && !T->isBooleanType(); }
+  // The integer counter V, counting up by its step, gets past the bound without wrapping: the
+  // largest value a constant lets the bound take, plus the step, is one V's type holds.
+  // `U8 i; i < p % 1000` never ends (i wraps at 255); nor does `U8 i; i < p % 256; i += 2`
+  // (254 + 2 wraps to 0 under a bound of 255).
+  static bool reaches(const ValueDecl *V, const Expr *Bound, bool OrEqual, const Stmt *Loop, ASTContext &Ctx) {
     llvm::APSInt Most;
     QualType T = V->getType().getNonReferenceType();
-    if (!T->isIntegerType() || T->isEnumeralType() || T->isBooleanType() || !most(Bound, Ctx, Most))
+    if (!wrappingCounter(T) || !most(Bound, Ctx, Most))
       return true;
-    llvm::APSInt Top = Ctx.MakeIntValue(0, T);
-    Top = llvm::APSInt::getMaxValue(Ctx.getIntWidth(T), T->isUnsignedIntegerType());
-    // `i < K` ends when i reaches K; `i <= K` when it reaches K + 1.
-    return llvm::APSInt::compareValues(Most, Top) < (OrEqual ? 0 : 1);
+    if (Most.isNegative())
+      return true;
+    llvm::APInt Step(128, 1);
+    widestStep(Loop, V, true, Ctx, Step);
+    const llvm::APInt Top = llvm::APSInt::getMaxValue(Ctx.getIntWidth(T), T->isUnsignedIntegerType()).zext(128);
+    // The last value under `i < K` is K - 1, so the step must land at or under the top from
+    // there: K - 1 + step <= top.  Under `i <= K` it is K: K + step <= top.
+    llvm::APInt Last = Most.zext(128) + Step;
+    if (!OrEqual)
+      Last -= 1;
+    return Last.ule(Top);
   }
-
   // Constant, const variable, variable the loop leaves alone, or a constant-capped value.
   static bool validBound(const Expr *E, const Scope &W) {
     if (isa<CharacterLiteral>(E))

@@ -47,3 +47,8 @@
 -429 iterator walk whose body builds and copies a trivially constructed record; CodeQL sees no relational bound
 -430 iterator walk whose body builds an object whose constructor and destructor are visible and write only the object; CodeQL sees no relational bound
 -434 iterator walk whose body calls a visible const member function that only reads; CodeQL sees no relational bound
++445 constant bound the U8 counter steps over (`i < 255; i += 2`: 254 + 2 wraps to 0); CodeQL accepts any constant bound
+-448 remainder by a constant the counter reaches with its step (`p % 255`, step 2); CodeQL has no constant-cap rule
+-449 remainder by a constant the counter reaches with its step (`i <= p % 254`, step 2); CodeQL has no constant-cap rule
+-450 remainder by a constant the counter reaches with step 1 (`p % 256`); CodeQL has no constant-cap rule
+-451 remainder by a constant on a U32 counter with step 2; CodeQL has no constant-cap rule

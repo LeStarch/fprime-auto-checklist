@@ -436,3 +436,18 @@ struct Comp {
 };
 W1::W1() { g_c->m_set.clear(); }
 } // namespace round5
+namespace round5steps {
+typedef unsigned char U8s;
+void use(U32);
+void steps(U32 p) {
+  for (U8s i = 0; i < (p % 256); i += 2) { use(i); } // BAD: 254 + 2 wraps to 0 under a bound of 255
+  for (U8s i = 0; i <= (p % 255); i += 2) { use(i); } // BAD: 254 + 2 wraps to 0 under a bound of 254
+  for (U8s i = 0; i < 255; i += 2) { use(i); } // BAD: constant bound, 254 + 2 wraps
+  for (U8s i = 0; i < (p % 256); i = i + 3) { use(i); } // BAD: step written as an assignment
+  for (U8s i = 0; i < (p % 256); i++) { use(i); i += 2; } // BAD: the widest step in the loop counts
+  for (U8s i = 0; i < (p % 255); i += 2) { use(i); } // ok: 253 + 2 is still a U8
+  for (U8s i = 0; i <= (p % 254); i += 2) { use(i); } // ok: 253 + 2 is still a U8
+  for (U8s i = 0; i < (p % 256); i++) { use(i); } // ok: step 1 reaches 255
+  for (U32 i = 0; i < (p % 256); i += 2) { use(i); } // ok: U32 counter
+}
+} // namespace round5steps
