@@ -29,3 +29,13 @@
 -223 bound masked by a constant that keeps half the bits; CodeQL accepts only a constant or a variable as the bound
 -224 64-bit value reduced modulo a 32-bit constant; CodeQL accepts only a constant or a variable as the bound
 -234 iterator walk over an Fw fixed-capacity class template declared in a reopened namespace; CodeQL sees no relational bound
++7 run-time bound `n` alone; CodeQL accepts any variable the loop does not write
++25 run-time member bound `m_limit` alone; CodeQL accepts any variable the loop does not write
++43 inner loop bounded by the outer counter, a run-time value; CodeQL accepts any variable the loop does not write
++50 template whose bound is its run-time parameter, judged in the instantiation; CodeQL accepts any variable the loop does not write
++240 run-time bound `dataSize` alone; CodeQL accepts any variable the loop does not write
++242 run-time bound held in a variable (`end = first + n`); CodeQL accepts any variable the loop does not write
++244 const local computed at run time; CodeQL accepts any variable the loop does not write
++245 const parameter, the caller's run-time value; CodeQL accepts any variable the loop does not write
++247 non-const variable holding a capped value; CodeQL accepts any variable the loop does not write
+-253 bound capped by a constant through FW_MIN; CodeQL accepts only a constant or a variable as the bound
