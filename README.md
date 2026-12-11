@@ -138,6 +138,24 @@ is a suppression whose check reports nothing on the next line.  The tool
 hides `NOLINT` from clang-tidy through a VFS overlay and applies the
 suppressions itself; the sources are not modified.
 
+FPP has one suppression, for item 3.12 (I3, data product priority
+configurable).  A container the component never requests or sends is exempt
+when the comment line above its declaration (above its `@` annotation, if it
+has one) reads:
+
+```
+# NOLINTNEXTLINE(fprime-dp-priority): never produced; FPP requires a container when a record is declared
+@ Dummy container needed because a record is defined
+product container Dummy default priority 0
+```
+
+The same rules apply: exact name, reason of 10 characters or more.  It covers
+only the container declared directly below, and the row's note quotes the
+reason.  A suppression without a reason is not honored and is reported with
+the container, as is one on a container the component's C++ uses
+(`dpRequest_<Name>`, `dpGet_<Name>`, `dpRecv_<Name>_handler`,
+`ContainerId::<Name>`, `ContainerPriority::<Name>`).
+
 Convergence with CodeQL is tested three ways: `tests/test_convergence.py` runs
 every vendored CodeQL fixture (`codeql/fprime-queries-tests/*/test.cpp`)
 through the matching check and requires the same flagged lines (43/43); the

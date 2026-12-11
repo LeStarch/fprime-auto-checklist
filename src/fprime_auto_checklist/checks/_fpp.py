@@ -24,7 +24,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from functools import lru_cache
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 _COMMENT_RE = re.compile(r"(#|@<|@)[^\n]*")
 _COMMAND_RE = re.compile(r"\b(?:async|sync|guarded)\s+command\s+(\w+)")
@@ -46,6 +46,9 @@ _SCOPE_RE = re.compile(
     r"\b(module|interface|component|topology)\s+(\w+)\s*\{|[{}]|^[ \t]*import\s+([\w.]+)", re.MULTILINE
 )
 # "product container NAME id X default priority N" -- id clause optional
+# The FPP form of the tool's in-source suppression, on the comment line above the declaration.
+DP_PRIORITY_SUPPRESSION = "fprime-dp-priority"
+_SUPPRESSION_RE = re.compile(r"^\s*#\s*NOLINTNEXTLINE\(\s*" + DP_PRIORITY_SUPPRESSION + r"\s*\)\s*:?(.*)$")
 _CONTAINER_STMT_RE = re.compile(
     r"\bproduct\s+container\s+(\w+)((?:\s+id\s+\S+)?(?:\s+default\s+priority\s+\S+)?)"
 )
@@ -62,6 +65,8 @@ class Port:
 class Container:
     name: str
     has_default_priority: bool
+    #: Text after ``# NOLINTNEXTLINE(fprime-dp-priority):`` above the declaration; None without one.
+    priority_suppression: Optional[str] = None
 
 
 @dataclass
@@ -104,6 +109,25 @@ class FppModel:
     @property
     def ports(self) -> List[Port]:
         return self.input_ports + self.output_ports
+
+
+def container_suppressions(text: str) -> Dict[str, str]:
+    """``{container: reason}`` for each ``product container`` declared directly below a
+    ``# NOLINTNEXTLINE(fprime-dp-priority): reason`` comment; only the declaration's own
+    ``@`` annotation lines may stand between the two.  The reason may be empty."""
+    found: Dict[str, str] = {}
+    pending: Optional[str] = None
+    for line in text.splitlines():
+        suppression = _SUPPRESSION_RE.match(line)
+        if suppression:
+            pending = suppression.group(1).strip()
+            continue
+        if pending is not None and not line.lstrip().startswith("@"):
+            declared = re.match(r"\s*product\s+container\s+(\w+)", line)
+            if declared:
+                found.setdefault(declared.group(1), pending)
+            pending = None
+    return found
 
 
 def strip_comments(text: str) -> str:
@@ -173,6 +197,7 @@ def _parse_state_machines(text: str) -> List[StateMachine]:
 
 
 def parse_fpp_text(text: str, model: FppModel) -> None:
+    suppressions = container_suppressions(text)
     text = strip_comments_and_strings(text)
     model.commands.extend(_COMMAND_RE.findall(text))
     for match in _COMMAND_OPEN_RE.finditer(text):
@@ -186,6 +211,7 @@ def parse_fpp_text(text: str, model: FppModel) -> None:
             Container(
                 name=match.group(1),
                 has_default_priority="default priority" in re.sub(r"\s+", " ", match.group(2)),
+                priority_suppression=suppressions.get(match.group(1)),
             )
         )
     for kind, name in _INPUT_PORT_RE.findall(text):

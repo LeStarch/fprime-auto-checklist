@@ -9,15 +9,49 @@ mentions "priority" (a container-specific knob such as
 "priority").  Exits non-zero listing every container when no such knob
 exists.
 
+A container the component never requests or sends is exempt when its FPP
+declaration carries a reasoned suppression on the comment line above it::
+
+    # NOLINTNEXTLINE(fprime-dp-priority): never produced; FPP requires a container with a record
+    product container Dummy default priority 0
+
+The reason is required (10 characters or more).  A suppression without one,
+or on a container the C++ requests, gets or receives, is reported.
+
 Note: F´ ships ``Svc.DpCatalog``/``Svc.DpManager`` style deployments where
 priority is managed centrally; use ``--assume-managed`` to pass modules
 that only rely on the framework-level mechanism.
 """
 
+import re
 import sys
+from typing import Optional
 
-from ._fpp import load_module_model
+from ._fpp import DP_PRIORITY_SUPPRESSION, load_module_model
 from ._report import finish, make_parser
+from ._sources import impl_sources
+
+MIN_REASON = 10
+_FORM = f"# NOLINTNEXTLINE({DP_PRIORITY_SUPPRESSION}): <reason>"
+
+
+def container_use(name: str, module) -> Optional[str]:
+    """``file:line`` of the first place the component's C++ requests, gets or receives the
+    container (the generated ``dpRequest_``/``dpGet_``/``dpRecv_`` functions, or its
+    ``ContainerId``/``ContainerPriority`` constant), or None."""
+    used = re.compile(
+        rf"\b(?:dpRequest|dpGet|dpRecv)_{re.escape(name)}\b"
+        rf"|\bContainer(?:Id|Priority)\s*::\s*{re.escape(name)}\b"
+    )
+    for path in impl_sources(module):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for number, line in enumerate(lines, 1):
+            if used.search(line.split("//")[0]):
+                return f"{path.name}:{number}"
+    return None
 
 
 def main(argv=None) -> int:
@@ -46,13 +80,28 @@ def main(argv=None) -> int:
         arg.lower() == "priority" for arg in model.command_args
     )
     failures = []
+    exempt = []
     if skipped_reason is None and not generic_knob:
         for container in model.containers:
-            failures.append(
+            problem = (
                 f"container '{container.name}' priority is not configurable: no command, command "
                 f"argument or parameter mentioning 'priority' found"
             )
+            reason = container.priority_suppression
+            if reason is not None:
+                use = container_use(container.name, args.module)
+                if len(reason) < MIN_REASON:
+                    problem += f"; its suppression gives no reason and is not honored (accepted form: {_FORM})"
+                elif use is not None:
+                    problem += f"; its suppression is not honored because the component uses the container at {use}"
+                else:
+                    exempt.append(f"container '{container.name}' exempt, suppressed in FPP ({reason})")
+                    continue
+            failures.append(problem)
 
+    detail = f"{len(model.containers)} container(s) checked against {len(knobs)} command(s)/parameter(s)"
+    if exempt:
+        detail += "; " + "; ".join(exempt)
     return finish(
         check_id="I3",
         name="Data product priorities configurable",
@@ -60,7 +109,7 @@ def main(argv=None) -> int:
         module=args.module,
         failures=failures,
         skipped_reason=skipped_reason,
-        detail=f"{len(model.containers)} container(s) checked against {len(knobs)} command(s)/parameter(s)",
+        detail=detail,
         json_output=args.json_output,
     )
 
