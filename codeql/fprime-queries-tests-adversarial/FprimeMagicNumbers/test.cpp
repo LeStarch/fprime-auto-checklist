@@ -46,3 +46,45 @@ int literalIndex(int* arr, IndexBox& box, int n) {
   int e = arr[n] + 37;    // BAD
   return a + b + c + d + e;
 }
+
+// Floating 0, 1 and -1 are trivial values; nothing else becomes one.
+namespace float_unit {
+typedef float F32;
+typedef double F64;
+typedef unsigned int U32;
+void sink(F64);
+#define MY_STATIC_ASSERT(cond) static_assert(cond, "")
+F32 period(U32 samplesPerPeriod) {
+  return 1.0f / samplesPerPeriod; // the Ref/SignalGen shape
+}
+void accepted(F32 x) {
+  sink(0.0);
+  sink(0.0f);
+  sink(1.0);
+  sink(1.0f);
+  sink(1.0L);
+  sink(1.);
+  sink(1e0);
+  sink(-1.0f);
+  sink(-1.0);
+  sink(x * -1.0f + 1.0);
+}
+void reported(F32 x, U32 n) {
+  sink(2.0f);  // BAD
+  sink(-2.0f); // BAD
+  sink(0.5f);  // BAD
+  sink(1.5);   // BAD
+  sink(1.0001f); // BAD
+  sink(-0.999);  // BAD
+  sink(1.0f / 3.0f); // BAD
+  static_assert(sizeof(F32) * 3 == 12, "size"); // BAD
+  switch (n) {
+    case 1:
+      break;
+    case 17: // BAD
+      break;
+    default:
+      break;
+  }
+}
+} // namespace float_unit

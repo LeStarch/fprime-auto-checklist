@@ -61,7 +61,8 @@ private:
   static bool trivial(const Expr *Lit, ASTContext &Ctx) {
     if (const auto *FL = dyn_cast<FloatingLiteral>(Lit)) {
       double V = FL->getValueAsApproximateDouble();
-      return std::floor(V / 10.0) * 10.0 == V;
+      // 0 and multiples of ten, and exactly 1 (`1.0f`, `1.0`, `1e0`; `-1.0f` is a negated 1).
+      return std::floor(V / 10.0) * 10.0 == V || V == 1.0;
     }
     const auto *IL = cast<IntegerLiteral>(Lit);
     llvm::APInt Val = IL->getValue();

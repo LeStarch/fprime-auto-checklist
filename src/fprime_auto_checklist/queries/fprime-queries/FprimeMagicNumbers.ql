@@ -4,7 +4,7 @@
  *              variables should be given symbolic names via enum, static
  *              constexpr/const, or #define. Trivial values, powers of 2 up to
  *              4096, all-ones masks, powers of 10, multiples of 8 as shift
- *              amounts, floating-point multiples of 10, and a literal used as
+ *              amounts, floating-point multiples of 10, floating-point 1, and a literal used as
  *              the whole array subscript are permitted.
  * @kind problem
  * @id cpp/fprime/magic-numbers
@@ -51,6 +51,10 @@ predicate trivialValue(Literal l) {
   // Floating-point multiples of 10 (unit conversions)
   l.getUnspecifiedType() instanceof FloatingPointType and
   exists(float f | f = l.getValue().toFloat() | (f / 10.0).floor() * 10.0 = f)
+  or
+  // Floating-point 1 (`1.0f`, `1.0`, `1e0`); `-1.0f` is a negated 1 and 0 is a multiple of 10
+  l.getUnspecifiedType() instanceof FloatingPointType and
+  l.getValue().toFloat() = 1.0
 }
 
 /**

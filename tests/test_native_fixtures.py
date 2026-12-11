@@ -3,6 +3,7 @@
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ FIXTURES = ROOT / "native" / "test" / "fixtures"
 
 #: fixture file -> the check it exercises
 CASES = {
+    "magic_numbers_float_unit.cpp": "fprime-magic-numbers",
     "command_response_nonlocal_storage.cpp": "fprime-command-response",
 }
 
@@ -25,13 +27,17 @@ def _clang_tidy():
 
 
 def reported_lines(fixture: Path, check: str):
-    proc = subprocess.run(
-        [_clang_tidy(), f"--load={PLUGIN}", "--config={}", f"--checks=-*,{check}", "--quiet", str(fixture)]
-        + ["--", "-std=c++14"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    # Analysed from a neutral directory: some checks skip files under a test directory.
+    with tempfile.TemporaryDirectory(prefix="fac-native-") as directory:
+        source = Path(directory) / fixture.name
+        shutil.copyfile(fixture, source)
+        proc = subprocess.run(
+            [_clang_tidy(), f"--load={PLUGIN}", "--config={}", f"--checks=-*,{check}", "--quiet", str(source)]
+            + ["--", "-std=c++14"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     assert " error: " not in proc.stdout, proc.stdout
     pattern = rf"{re.escape(fixture.name)}:(\d+):\d+: warning: .*\[{re.escape(check)}\]"
     return {int(m.group(1)) for m in re.finditer(pattern, proc.stdout)}

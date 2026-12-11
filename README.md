@@ -180,6 +180,9 @@ parameter is a pointer that must be checked before use.  On nasa/fprime the two 
 cross-translation-unit deferred command responses, and CodeQL's reporting of
 template-instantiation literals at the template's line (`magic-numbers`).  A literal that is
 the whole array subscript (`a[14]`) is not a magic number; `a[n + 14]` is.
+Floating 0, 1 and -1 (`0.0`, `1.0f`, `-1.0f`) are trivial values in
+both engines, as integer 0 and 1 are; no other value was added, and a
+literal in a `case` label or a `static_assert` is still reported.
 
 `command-response` accepts a handler that responds on every path, stores the
 opcode and sequence number in two places of non-local storage, or passes a
