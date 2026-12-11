@@ -488,9 +488,25 @@ private:
     collect<Stmt>(H->getBody(), Nodes);
     for (const Stmt *N : Nodes) {
       const auto *B = dyn_cast<BinaryOperator>(N);
-      if (!B || !B->isAssignmentOp() || thisField(B->getLHS()) != F || storesParamToField(N, P, F, M))
+      bool Overwrites = B && B->isAssignmentOp() && thisField(B->getLHS()) == F;
+      // The record holding F assigned as a whole (`slot = Entry();`, `m_table[0] = Entry();`,
+      // through a reference too) wipes F, unless the new value carries the parameter.
+      const Expr *Whole = nullptr, *Value = nullptr;
+      if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(N); OC && OC->getOperator() == OO_Equal && OC->getNumArgs() == 2) {
+        Whole = OC->getArg(0);
+        Value = OC->getArg(1);
+      } else if (B && B->getOpcode() == BO_Assign) {
+        Whole = B->getLHS();
+        Value = B->getRHS();
+      }
+      if (const auto *Field = dyn_cast<FieldDecl>(F); Field && Whole && thisField(Whole) && !mentions(Value, P))
+        if (const auto *RD = Whole->getType()->getAsRecordDecl())
+          Overwrites |= RD->getCanonicalDecl() == Field->getParent()->getCanonicalDecl();
+      if (!Overwrites || storesParamToField(N, P, F, M))
         continue;
-      const auto &Parents = Context.getParents(*N);
+      auto Parents = Context.getParents(*N);
+      if (!Parents.empty() && Parents[0].get<ExprWithCleanups>())
+        Parents = Context.getParents(*Parents[0].get<ExprWithCleanups>());
       const auto *Block = Parents.empty() ? nullptr : Parents[0].get<CompoundStmt>();
       if (!Block)
         continue;
@@ -503,6 +519,16 @@ private:
       if (SaveBefore && !SaveAfter)
         return true;
     }
+    return false;
+  }
+  static bool mentions(const Stmt *S, const ParmVarDecl *P) {
+    if (!S)
+      return false;
+    if (const auto *R = dyn_cast<DeclRefExpr>(S); R && R->getDecl() == P)
+      return true;
+    for (const Stmt *C : S->children())
+      if (mentions(C, P))
+        return true;
     return false;
   }
   // Is storage F read by a function of the translation unit (anything but the target of a plain

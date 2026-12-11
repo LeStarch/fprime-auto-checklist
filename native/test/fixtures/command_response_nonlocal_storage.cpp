@@ -103,3 +103,16 @@ struct Readers {
   void L_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; (void)m_fifo.enqueue(reinterpret_cast<U8*>(&e), sizeof(e)); }
   void M_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; m_fifo.pushBack(reinterpret_cast<U8*>(&e)); }
 };
+
+// Review round 2, row 9: a pair saved through a reference to a member slot, then the slot wiped.
+struct Table {
+  void cmdResponse_out(FwOpcodeType opCode, U32 cmdSeq, Fw::CmdResponse::T response);
+  bool failed();
+  Entry m_table[4]; Entry m_one;
+  void N21_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry& slot = m_table[0]; slot.opCode = opCode; slot.cmdSeq = cmdSeq; slot = Entry(); } // flagged
+  void N22_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; m_one = Entry(); } // flagged
+  void N23_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry& slot = m_table[0]; slot.opCode = opCode; slot.cmdSeq = cmdSeq; slot.opCode = 0; } // flagged
+  void O_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry& slot = m_table[0]; slot = Entry(); slot.opCode = opCode; slot.cmdSeq = cmdSeq; }
+  void P_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry& slot = m_table[0]; slot.opCode = opCode; slot.cmdSeq = cmdSeq; if (failed()) { slot = Entry(); cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } }
+  void Q_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry& slot = m_table[0]; slot.opCode = opCode; slot.cmdSeq = cmdSeq; }
+};
