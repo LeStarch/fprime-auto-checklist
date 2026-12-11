@@ -16,7 +16,9 @@ declaration carries a reasoned suppression on the comment line above it::
     product container Dummy default priority 0
 
 The reason is required (10 characters or more, holding three different words).  A suppression without one,
-or on a container the C++ requests, gets or receives, is reported.
+or on a container the C++ requests, gets or receives, is reported.  A suppression covers the
+container of the component it is written in: a container of the same name in another component of the
+module needs its own.
 
 Note: F´ ships ``Svc.DpCatalog``/``Svc.DpManager`` style deployments where
 priority is managed centrally; use ``--assume-managed`` to pass modules
@@ -112,9 +114,11 @@ def main(argv=None) -> int:
     failures = []
     exempt = []
     if skipped_reason is None and not generic_knob:
+        several = len({container.component for container in model.containers}) > 1
         for container in model.containers:
+            where = f" of component {container.component}" if several else ""
             problem = (
-                f"container '{container.name}' priority is not configurable: no command, command "
+                f"container '{container.name}'{where} priority is not configurable: no command, command "
                 f"argument or parameter mentioning 'priority' found"
             )
             reason = container.priority_suppression

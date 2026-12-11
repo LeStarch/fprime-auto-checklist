@@ -153,3 +153,52 @@ def test_a_reason_must_be_words(tmp_path):
     ):
         record = _i3(tmp_path / f"ok{number}", above=f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {reason}")
         assert record["status"] == "pass", reason
+
+
+# Review round 4, row 12: a suppression belongs to one component's container.
+_TWO = """module Svc {{
+  passive component First {{
+    product record Rec: U8 array
+{first}
+    product container Dummy default priority 0
+  }}
+  passive component Second {{
+    product record Rec: U8 array
+{second}
+    product container Dummy default priority 0
+  }}
+}}
+"""
+_LINE = f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {_REASON}"
+
+
+def _two(tmp_path, first="", second=""):
+    module = tmp_path / "Proc"
+    module.mkdir(parents=True)
+    (module / "Proc.fpp").write_text(_TWO.format(first=first, second=second))
+    (module / "Proc.cpp").write_text("")
+    out = tmp_path / "out.jsonl"
+    check_dp_priority_configurable.main(["--module", str(module), "--json-output", str(out)])
+    return json.loads(out.read_text())
+
+
+def test_a_suppression_does_not_cover_the_same_named_container_of_another_component(tmp_path):
+    record = _two(tmp_path / "first", first=_LINE)
+    assert record["status"] == "fail"
+    assert len(record["failures"]) == 1 and "Svc.Second" in record["failures"][0]
+    record = _two(tmp_path / "second", second=_LINE)
+    assert record["status"] == "fail"
+    assert len(record["failures"]) == 1 and "Svc.First" in record["failures"][0]
+    record = _two(tmp_path / "none")
+    assert record["status"] == "fail" and len(record["failures"]) == 2
+
+
+def test_each_component_suppressing_its_own_container_is_exempt(tmp_path):
+    record = _two(tmp_path, first=_LINE, second=_LINE)
+    assert record["status"] == "pass"
+
+
+def test_a_brace_in_a_comment_or_string_does_not_move_a_container_to_another_component(tmp_path):
+    record = _two(tmp_path, first="    @ closes nothing: }\n" + _LINE)
+    assert record["status"] == "fail"
+    assert len(record["failures"]) == 1 and "Svc.Second" in record["failures"][0]

@@ -67,6 +67,8 @@ class Container:
     has_default_priority: bool
     #: Text after ``# NOLINTNEXTLINE(fprime-dp-priority-configurable):`` above the declaration; None without one.
     priority_suppression: Optional[str] = None
+    #: The component declaring it, qualified by its modules (``Svc.Proc``); "" outside a component.
+    component: str = ""
 
 
 @dataclass
@@ -111,21 +113,54 @@ class FppModel:
         return self.input_ports + self.output_ports
 
 
-def container_suppressions(text: str) -> Dict[str, str]:
-    """``{container: reason}`` for each ``product container`` declared directly below a
-    ``# NOLINTNEXTLINE(fprime-dp-priority-configurable): reason`` comment; only the declaration's own
-    ``@`` annotation lines may stand between the two.  The reason may be empty."""
-    found: Dict[str, str] = {}
+_OWNER_RE = re.compile(r"\b(module|component)\s+(\w+)\s*\{|[{}]")
+
+
+def _owners(text: str):
+    """``owner(offset)`` giving the qualified component (``Svc.Proc``) that encloses an offset
+    of the comment-free ``text``, or "" outside any component."""
+    spans = []  # (start, end, qualified name)
+    open_scopes = []  # (start, kind, name)
+    for match in _OWNER_RE.finditer(text):
+        if match.group(0) == "}":
+            if open_scopes:
+                start, kind, name = open_scopes.pop()
+                if kind == "component":
+                    modules = [n for _, k, n in open_scopes if k == "module"]
+                    spans.append((start, match.end(), ".".join(modules + [name])))
+        else:
+            open_scopes.append((match.start(), match.group(1) or "", match.group(2) or ""))
+    for start, kind, name in open_scopes:  # unclosed at end of text
+        if kind == "component":
+            spans.append((start, len(text), name))
+
+    def owner(offset: int) -> str:
+        inside = [span for span in spans if span[0] <= offset < span[1]]
+        return max(inside, key=lambda span: span[0])[2] if inside else ""
+
+    return owner
+
+
+def container_suppressions(text: str) -> Dict[Tuple[str, str], str]:
+    """``{(component, container): reason}`` for each ``product container`` declared directly
+    below a ``# NOLINTNEXTLINE(fprime-dp-priority-configurable): reason`` comment; only the
+    declaration's own ``@`` annotation lines may stand between the two.  The reason may be
+    empty.  The component is the enclosing one, qualified by its modules: a suppression in one
+    component says nothing about a container of the same name in another."""
+    owner = _owners(_LEX_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text))
+    found: Dict[Tuple[str, str], str] = {}
     pending: Optional[str] = None
-    for line in text.splitlines():
-        suppression = _SUPPRESSION_RE.match(line)
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        start, offset = offset, offset + len(line)
+        suppression = _SUPPRESSION_RE.match(line.rstrip("\r\n"))
         if suppression:
             pending = suppression.group(1).strip()
             continue
         if pending is not None and not line.lstrip().startswith("@"):
             declared = re.match(r"\s*product\s+container\s+(\w+)", line)
             if declared:
-                found.setdefault(declared.group(1), pending)
+                found.setdefault((owner(start + declared.start(1)), declared.group(1)), pending)
             pending = None
     return found
 
@@ -160,7 +195,7 @@ def _dedupe(items):
     seen = set()
     out = []
     for item in items:
-        key = item if isinstance(item, str) else getattr(item, "name", item)
+        key = item if isinstance(item, str) else (getattr(item, "component", ""), getattr(item, "name", item))
         if key in seen:
             continue
         seen.add(key)
@@ -206,12 +241,15 @@ def parse_fpp_text(text: str, model: FppModel) -> None:
     model.events.extend(_EVENT_RE.findall(text))
     model.parameters.extend(_PARAM_RE.findall(text))
     model.records.extend(_PRODUCT_RECORD_RE.findall(text))
+    owner = _owners(text)
     for match in _CONTAINER_STMT_RE.finditer(text):
+        component = owner(match.start(1))
         model.containers.append(
             Container(
                 name=match.group(1),
                 has_default_priority="default priority" in re.sub(r"\s+", " ", match.group(2)),
-                priority_suppression=suppressions.get(match.group(1)),
+                priority_suppression=suppressions.get((component, match.group(1))),
+                component=component,
             )
         )
     for kind, name in _INPUT_PORT_RE.findall(text):
