@@ -21,8 +21,14 @@ _TOKEN_RE = re.compile(
     r"|\b(instance|import)\s+([\w.]+)"
     r"|[{}]"
 )
-_BUILD_RE = re.compile(r"fprime-util\s+(build|check)\b|nasa/fprime-actions/(build|run-unit-tests)\b")
-_WORKDIR_RE = re.compile(r"working-directory:\s*[\"']?([^\"'\s#]+)|\bcd\s+[\"']?([^\"'\s;&|]+)")
+_ACTION_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*nasa/fprime-actions/(build|run-unit-tests)\b")
+_COMMAND_RE = re.compile(r"fprime-util\s+(build|check)\b(.*)")
+_WORKDIR_RE = re.compile(r"^\s*(?:-\s*)?working-directory:\s*[\"']?([^\"'#]+?)[\"']?\s*(?:#.*)?$")
+_STEP_RE = re.compile(r"^\s*-\s")
+_RUN_RE = re.compile(r"^\s*(?:-\s*)?run:\s*[|>]?[-+]?\s*")
+_CD_RE = re.compile(r"cd\s+[\"']?([^\"'\s]+)[\"']?\s*$")
+_WORKSPACE = "${{ github.workspace }}"
+_DEPLOYMENT_CMAKE_RE = re.compile(r"\bregister_fprime_deployment\s*\(")
 
 
 @dataclass
@@ -142,40 +148,116 @@ def _project_of(path: Path, root: Path) -> Path:
     return root
 
 
-def ci_projects(root: Path) -> Dict[Path, str]:
-    """``{project directory: workflow file}`` for the F Prime projects the repository's CI builds.
+def _within(directory: Path, root: Path) -> bool:
+    return root in [directory, *directory.parents]
 
-    A workflow that builds (``fprime-util build``/``check`` or the fprime-actions build and
-    unit-test actions) builds the project of each directory it names in ``working-directory:``
-    or ``cd``, and the repository root.
+
+def _step_builds(lines: List[str], root: Path) -> List[Path]:
+    """Directories in which one workflow step runs an F Prime build or unit-test run.
+
+    The step's ``working-directory:`` and the ``cd`` commands before the build give the
+    directory.  Only a command that is ``fprime-util build``/``check`` counts (not text that
+    mentions it), and not one limited to a ``--target``.  A directory the reader cannot work
+    out (an expression other than the workspace) is not counted.
     """
-    projects: Dict[Path, str] = {}
+    start: Optional[Path] = root
+    action = False
+    for line in lines:
+        match = _WORKDIR_RE.match(line)
+        if match:
+            value = match.group(1).strip()
+            if value == _WORKSPACE:
+                start = root
+            elif "$" in value:
+                start = None
+            else:
+                start = (root / value).resolve()
+        action |= bool(_ACTION_RE.match(line))
+    if start is None or not start.is_dir() or not _within(start, root):
+        return []
+    found = [start] if action else []
+    cwd: Optional[Path] = start
+    for line in lines:
+        for command in re.split(r"&&|\|\||[;|]", _RUN_RE.sub("", line, count=1)):
+            command = command.strip()
+            match = _CD_RE.match(command)
+            if match:
+                target = match.group(1)
+                cwd = None if cwd is None or "$" in target else (cwd / target).resolve()
+                if cwd is not None and not (cwd.is_dir() and _within(cwd, root)):
+                    cwd = None
+                continue
+            match = _COMMAND_RE.match(command)
+            if match and cwd is not None and "--target" not in match.group(2):
+                found.append(cwd)
+    return found
+
+
+def ci_projects(root: Path) -> Dict[Path, str]:
+    """``{directory: workflow file}`` for the directories in which the repository's CI builds.
+
+    A workflow step builds when it runs ``fprime-util build``/``check`` or uses the
+    fprime-actions ``build``/``run-unit-tests`` actions; see ``_step_builds`` for where.
+    """
+    root = root.resolve()
+    builds: Dict[Path, str] = {}
     workflows = root / ".github" / "workflows"
     for workflow in sorted(list(workflows.glob("*.yml")) + list(workflows.glob("*.yaml"))):
         try:
             text = workflow.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-        if not _BUILD_RE.search(text):
-            continue
-        named = {root.resolve()}
-        for match in _WORKDIR_RE.finditer(text):
-            directory = (root / (match.group(1) or match.group(2))).resolve()
-            if directory.is_dir() and root.resolve() in [directory, *directory.parents]:
-                named.add(directory)
-        for directory in sorted(named):
-            projects.setdefault(_project_of(directory, root.resolve()), workflow.name)
-    return projects
+        step: List[str] = []
+        steps = [step]
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            if _STEP_RE.match(line):
+                step = []
+                steps.append(step)
+            step.append(line)
+        for step in steps:
+            for directory in _step_builds(step, root):
+                builds.setdefault(directory, workflow.name)
+    return builds
+
+
+def built_by(path: Path, root: Path, builds: Dict[Path, str]) -> Optional[str]:
+    """The workflow whose build covers the topology file: it builds in the file's directory or
+    one above it, inside the same F Prime project."""
+    directory = path.resolve().parent
+    project = _project_of(directory, root)
+    for candidate in [directory, *directory.parents]:
+        if candidate in builds and _project_of(candidate, root) == project:
+            return builds[candidate]
+        if candidate == root:
+            break
+    return None
+
+
+def _cmake_text(directory: Path) -> str:
+    try:
+        text = (directory / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
 
 
 def registered(path: Path) -> bool:
-    """The FPP file is named by the ``CMakeLists.txt`` beside it, so the build autocodes it."""
-    cmake = path.parent / "CMakeLists.txt"
-    try:
-        return path.name in cmake.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
+    """The FPP file is named, outside a comment, by the ``CMakeLists.txt`` beside it."""
+    names = {path.name, f"./{path.name}"} | {
+        f"${{{var}}}/{path.name}" for var in ("CMAKE_CURRENT_LIST_DIR", "CMAKE_CURRENT_SOURCE_DIR")
+    }
+    return any(token in names for token in re.split(r"[\s\"'();]+", _cmake_text(path.parent)))
+
+
+def is_deployment(top: Topology, model: Model) -> bool:
+    """``deployment topology``; in a repository that never uses that keyword, a topology whose
+    directory, or the one above it, registers a deployment with CMake."""
+    if top.deployment or any(other.deployment for other in model.topologies.values()):
+        return top.deployment
+    directory = top.path.resolve().parent
+    return any(_DEPLOYMENT_CMAKE_RE.search(_cmake_text(d)) for d in (directory, directory.parent))
 
 
 def _ci_built(root: Path, module: Path, deployments: bool) -> List[str]:
@@ -188,10 +270,10 @@ def _ci_built(root: Path, module: Path, deployments: bool) -> List[str]:
     lines = []
     for name, chain in sorted(uses(model, components).items()):
         top = model.topologies[name]
-        workflow = projects.get(_project_of(top.path.resolve().parent, root))
-        if top.deployment != deployments or workflow is None or not registered(top.path):
+        workflow = built_by(top.path, root, projects)
+        if is_deployment(top, model) != deployments or workflow is None or not registered(top.path):
             continue
-        kind = "deployment" if top.deployment else "topology"
+        kind = "deployment" if deployments else "topology"
         via = f" through {' -> '.join(chain[1:-1])}" if len(chain) > 2 else ""
         lines.append(
             f"{kind} {name} ({top.path.resolve().relative_to(root).as_posix()}) instantiates "

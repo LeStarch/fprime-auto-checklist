@@ -34,6 +34,7 @@ _DEPLOYMENT = """module Dep {
 
 
 def _repo(tmp_path: Path, workflow: str = _WORKFLOW) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / ".git").mkdir()
     (tmp_path / ".github" / "workflows").mkdir(parents=True)
     (tmp_path / ".github" / "workflows" / "ci.yml").write_text(workflow)
@@ -78,7 +79,7 @@ def test_component_reached_through_a_subtopology_names_the_deployment(tmp_path):
 
 
 def test_subtopology_that_no_deployment_includes_does_not_count(tmp_path):
-    repo = _repo(tmp_path)
+    repo = _repo(tmp_path, _WORKFLOW + "      - run: fprime-util build --all\n")
     top = repo / "Deployments" / "Dep" / "Top" / "topology.fpp"
     top.write_text(top.read_text().replace("    instance Sub.Subtopology\n", ""))
     record = _c1(repo, "Thing", tmp_path)
@@ -164,3 +165,89 @@ def test_given_deployment_without_the_component_passes_on_ci_evidence(tmp_path, 
     record = _c1(repo, "Unused", tmp_path, "--deployment", str(repo / "Scratch"))
     assert record["status"] == "fail"
     assert "nor in any deployment that the repository's CI builds" in record["failures"][0]
+
+
+def _old(repo: Path, cmake: str, keyword: str = "deployment topology") -> None:
+    """A deployment in the root project, beside the one CI builds in ``Deployments``."""
+    top = repo / "examples" / "Old" / "Top"
+    top.mkdir(parents=True)
+    (top / "topology.fpp").write_text(
+        "module Old {\n  instance u: Svc.Unused base id 1\n  %s Old {\n    instance u\n  }\n}\n" % keyword
+    )
+    (top / "CMakeLists.txt").write_text(cmake)
+
+
+_REGISTERED = 'register_fprime_module(AUTOCODER_INPUTS "${CMAKE_CURRENT_LIST_DIR}/topology.fpp")\n'
+
+
+def test_commented_out_registration_does_not_count(tmp_path):
+    repo = _repo(tmp_path, "jobs:\n  b:\n    steps:\n      - run: fprime-util build\n")
+    _old(repo, _REGISTERED)
+    assert _c1(repo, "Unused", tmp_path)["status"] == "pass"
+    for cmake in (
+        "# register_fprime_module(topology.fpp)\n",
+        'register_fprime_module(AUTOCODER_INPUTS "x.fpp") # topology.fpp\n',
+        'register_fprime_module(AUTOCODER_INPUTS "mytopology.fpp" "Other/topology.fpp" "topology.fppi")\n',
+    ):
+        (repo / "examples" / "Old" / "Top" / "CMakeLists.txt").write_text(cmake)
+        assert _c1(repo, "Unused", tmp_path)["status"] == "fail", cmake
+
+
+def test_build_in_another_directory_does_not_build_the_root_project(tmp_path):
+    repo = _repo(tmp_path)  # the workflow builds in Deployments only
+    _old(repo, _REGISTERED)
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
+    assert _c1(repo, "Thing", tmp_path)["status"] == "pass"
+    (repo / ".github" / "workflows" / "ci.yml").write_text(
+        "jobs:\n  b:\n    steps:\n      - run: |\n          cd ./Deployments\n          fprime-util build\n"
+    )
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
+    assert _c1(repo, "Thing", tmp_path)["status"] == "pass"
+
+
+def test_build_in_a_sibling_directory_of_the_same_project_does_not_count(tmp_path):
+    repo = _repo(tmp_path, "jobs:\n  b:\n    steps:\n      - run: cd examples/Other && fprime-util build\n")
+    (repo / "examples" / "Other").mkdir(parents=True)
+    _old(repo, _REGISTERED)
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
+    (repo / ".github" / "workflows" / "ci.yml").write_text(
+        "jobs:\n  b:\n    steps:\n      - run: cd examples/Old && fprime-util build -j4\n"
+    )
+    assert _c1(repo, "Unused", tmp_path)["status"] == "pass"
+
+
+def test_text_that_only_mentions_a_build_is_not_a_build(tmp_path):
+    for step in (
+        "      - run: echo fprime-util build is not run here\n",
+        "      - name: fprime-util build\n        run: ls\n",
+        "      - run: fprime-util build --target Svc_Other\n",
+        "      - run: fprime-util generate\n",
+        "      - run: fprime-util build\n        working-directory: ${{ matrix.dir }}\n",
+        "      - run: cd $WHERE && fprime-util build\n",
+        "      - uses: nasa/fprime-actions/setup@devel\n",
+    ):
+        repo = _repo(tmp_path / str(abs(hash(step))), "jobs:\n  b:\n    steps:\n" + step)
+        assert _topology.ci_projects(repo) == {}, step
+    for step in (
+        "      - run: fprime-util generate && fprime-util build -j4 2>&1 | cat\n",
+        "      - uses: nasa/fprime-actions/build@devel\n",
+        "      - run: fprime-util check --all\n        working-directory: ${{ github.workspace }}\n",
+    ):
+        repo = _repo(tmp_path / str(abs(hash(step))), "jobs:\n  b:\n    steps:\n" + step)
+        assert list(_topology.ci_projects(repo)) == [repo.resolve()], step
+
+
+def test_repository_without_the_deployment_keyword_reads_cmake_for_deployments(tmp_path):
+    repo = _repo(tmp_path, "jobs:\n  b:\n    steps:\n      - run: fprime-util build\n")
+    dep = repo / "Deployments" / "Dep" / "Top" / "topology.fpp"
+    dep.write_text(dep.read_text().replace("deployment topology", "topology"))
+    _old(repo, _REGISTERED, keyword="topology")
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"  # a plain topology, no deployment registered
+    (repo / "examples" / "Old" / "CMakeLists.txt").write_text("# register_fprime_deployment(\n")
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
+    (repo / "examples" / "Old" / "CMakeLists.txt").write_text("register_fprime_deployment(\n  SOURCES Main.cpp\n)\n")
+    record = _c1(repo, "Unused", tmp_path)
+    assert record["status"] == "pass" and "deployment Old.Old" in record["detail"]
+    # With the keyword in use anywhere, only the keyword counts.
+    dep.write_text(dep.read_text().replace("topology Dep", "deployment topology Dep"))
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"

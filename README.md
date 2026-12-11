@@ -392,12 +392,18 @@ C1 answers 5.2 from the repository: the component counts as added to a
 topology when a deployment (`deployment topology`) that the repository's CI
 builds instantiates it,
 directly or through the subtopologies it names (`instance Sub.Subtopology`,
-`import Sub.Topology`).  CI builds the F Prime project (the directory holding
-`settings.ini`) of every directory a building workflow under
-`.github/workflows/` names in `working-directory:` or `cd`, and the repository
-root; a workflow builds when it runs `fprime-util build`/`check` or the
-fprime-actions `build`/`run-unit-tests` actions.  The topology's FPP file must
-be named by the `CMakeLists.txt` beside it.  The note names the deployment, the
+`import Sub.Topology`).  CI builds a deployment when a workflow step under
+`.github/workflows/` builds in the directory of its topology file or one above
+it, inside the same F Prime project (the directory holding `settings.ini`).  A
+step builds when it uses the fprime-actions `build`/`run-unit-tests` actions or
+runs the command `fprime-util build`/`check` (text that only mentions it, or a
+build limited to a `--target`, does not count), in its `working-directory:`
+after the `cd` commands before it; a directory given by an expression other
+than `${{ github.workspace }}` is not counted.  The topology's FPP file must
+be named, outside a comment, by the `CMakeLists.txt` beside it.  In a repository
+that never writes `deployment topology`, a topology is a deployment when the
+`CMakeLists.txt` in its directory or the one above calls
+`register_fprime_deployment`.  The note names the deployment, the
 path through subtopologies and the workflow:
 
 ```
