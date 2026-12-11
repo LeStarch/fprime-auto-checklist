@@ -245,6 +245,20 @@ private:
     const auto *ET = Index.Field->getType()->getAs<EnumType>();
     if (!ET || ET->getDecl()->enumerators().empty())
       return false;
+    // The shape FPP generates: field `e` of the class's own nested enum `T`, and a
+    // `NUM_CONSTANTS` enumerator in the same class.  Any other struct with an enum field and
+    // an `isValid()` of its own says nothing about the field's range.
+    const RecordDecl *Owner = Index.Field->getParent();
+    if (!Index.Field->getIdentifier() || Index.Field->getName() != "e" || !ET->getDecl()->getIdentifier() ||
+        ET->getDecl()->getName() != "T" || ET->getDecl()->getDeclContext() != Owner)
+      return false;
+    bool Counted = false;
+    for (const Decl *D : Owner->decls())
+      if (const auto *ED = dyn_cast<EnumDecl>(D))
+        for (const EnumConstantDecl *K : ED->enumerators())
+          Counted |= K->getIdentifier() && K->getName() == "NUM_CONSTANTS";
+    if (!Counted)
+      return false;
     for (const EnumConstantDecl *K : ET->getDecl()->enumerators())
       if (K->getInitVal().isNegative() || K->getInitVal().getExtValue() >= static_cast<int64_t>(Size.getLimitedValue(INT64_MAX)))
         return false;

@@ -19,3 +19,4 @@
 +385 unchecked index inside a `while` condition; CodeQL counts the index's own read in the condition as its check
 +390 unchecked index inside a `?:` condition; CodeQL counts the index's own read in the condition as its check
 +394 unchecked index as an operand of `&&`; CodeQL counts the index's own read in the condition as its check
+-449 FPP enum (field `e` of nested `T`, NUM_CONSTANTS in the same class) asserted valid, in the round-2 shape tests; CodeQL has no enum-validity rule

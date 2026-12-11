@@ -406,3 +406,47 @@ struct Chan {
   }
 };
 } // namespace conditions
+namespace round2 {
+struct Msg { // not an FPP enum: isValid() says nothing about `kind`
+  enum Kind { K0, K1, K2 };
+  Kind kind;
+  U32 crc;
+  bool isValid() const { return crc == 7; }
+};
+struct NoCount { // field `e` of nested `T`, but no NUM_CONSTANTS
+  enum T { A, B, C };
+  T e;
+  bool isValid() const;
+};
+struct Outer { enum T { A, B, C }; };
+struct Borrowed { // `e` is another class's enum
+  enum { NUM_CONSTANTS = 3 };
+  Outer::T e;
+  bool isValid() const;
+};
+struct Fpp { // the generated shape
+  enum T { A, B, C };
+  enum { SERIALIZED_SIZE = 1, NUM_CONSTANTS = 3 };
+  T e;
+  bool isValid() const;
+};
+struct Db {
+  U32 m_arr[3];
+  U32 msg(const Msg& m) {
+    FW_ASSERT(m.isValid());
+    return m_arr[m.kind]; // BAD: any struct with an enum field
+  }
+  U32 noCount(const NoCount& m) {
+    FW_ASSERT(m.isValid());
+    return m_arr[m.e]; // BAD: no NUM_CONSTANTS
+  }
+  U32 borrowed(const Borrowed& m) {
+    FW_ASSERT(m.isValid());
+    return m_arr[m.e]; // BAD: not the class's own enum
+  }
+  U32 fpp(const Fpp& m) {
+    FW_ASSERT(m.isValid());
+    return m_arr[m.e]; // ok: FPP enum shape
+  }
+};
+} // namespace round2
