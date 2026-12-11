@@ -101,6 +101,12 @@ private:
     if (const auto *E = dyn_cast<Expr>(S))
       if (accessedDecl(E) == V && !llvm::is_contained(Guards, E))
         Guards.push_back(E);
+    // An argument of a call is handed to the callee, which may as well write it: not a check.
+    const auto *Call = dyn_cast<CallExpr>(S);
+    if (Call && !isa<CXXOperatorCallExpr>(Call)) {
+      collectReads(Call->getCallee());
+      return;
+    }
     for (const Stmt *Child : S->children())
       if (Child)
         collectReads(Child);

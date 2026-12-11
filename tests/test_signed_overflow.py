@@ -573,6 +573,35 @@ std::int64_t standardFixedWidth(std::int32_t a, std::uint16_t b) {
     )
 
 
+def test_call_argument_in_a_condition_is_not_a_guard(tmp_path):
+    _check(
+        tmp_path,
+        """
+bool lookup(I64& out);
+bool inRange(I64 value);
+I64 outArgument(I64 base) {
+    I64 offset = 0;
+    if (!lookup(offset)) {
+        return 0;
+    }
+    return base + offset;  // BAD
+}
+I64 passedToPredicate(I64 base, I64 offset) {
+    if (!inRange(offset) || !inRange(base)) {
+        return 0;
+    }
+    return base + offset;  // BAD
+}
+I64 compared(I64 base, I64 offset) {
+    if (offset > 1000 || offset < -1000) {
+        return 0;
+    }
+    return base + offset;  // OK
+}
+""",
+    )
+
+
 @pytest.mark.parametrize(
     "extra",
     [
