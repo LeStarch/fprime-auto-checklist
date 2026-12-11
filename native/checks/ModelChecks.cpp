@@ -400,8 +400,7 @@ private:
 
   void judge(const CXXMethodDecl *H, const ClassModel &Model, ASTContext &Context) {
     const ParmVarDecl *OpParam = H->getParamDecl(0), *SeqParam = H->getParamDecl(1);
-    // Fields this handler saves opCode and cmdSeq into.  The saved pair answers the command later;
-    // the response itself is commonly sent from another translation unit, so no reader is required.
+    // Fields this handler saves opCode and cmdSeq into.  The saved pair answers the command later.
     std::set<const ValueDecl *> DeferredOp, DeferredSeq;
     llvm::SmallVector<const Stmt *, 8> Nodes;
     collect<Stmt>(H->getBody(), Nodes);
@@ -411,6 +410,12 @@ private:
       if (const ValueDecl *F = storedField(N, SeqParam, Model))
         DeferredSeq.insert(F);
     }
+    // A saved value answers the command only if it survives the handler and something reads it:
+    // a member the handler overwrites after saving, or that no function reads, keeps nothing.
+    for (auto *Set : {&DeferredOp, &DeferredSeq})
+      for (auto It = Set->begin(); It != Set->end();)
+        It = (overwrittenAfterSave(H, *It, Set == &DeferredOp ? OpParam : SeqParam, Model, Context) || !readSomewhere(*It)) ? Set->erase(It)
+                                                                                                                         : std::next(It);
     // The pair needs two members: one member cannot hold both values.
     bool Distinct = false;
     for (const ValueDecl *FOp : DeferredOp)
@@ -474,6 +479,58 @@ private:
     return false;
   }
 
+  // Does H, after saving parameter P to storage F, always assign F something else?  Only an
+  // assignment that is a statement of a block enclosing the save counts: one in a branch of its
+  // own (an error path that clears the pair and responds) leaves the save standing elsewhere.
+  static bool overwrittenAfterSave(const CXXMethodDecl *H, const ValueDecl *F, const ParmVarDecl *P, const ClassModel &M, ASTContext &Context) {
+    const SourceManager &SM = Context.getSourceManager();
+    llvm::SmallVector<const Stmt *, 32> Nodes;
+    collect<Stmt>(H->getBody(), Nodes);
+    for (const Stmt *N : Nodes) {
+      const auto *B = dyn_cast<BinaryOperator>(N);
+      if (!B || !B->isAssignmentOp() || thisField(B->getLHS()) != F || storesParamToField(N, P, F, M))
+        continue;
+      const auto &Parents = Context.getParents(*N);
+      const auto *Block = Parents.empty() ? nullptr : Parents[0].get<CompoundStmt>();
+      if (!Block)
+        continue;
+      llvm::SmallVector<const Stmt *, 32> Inside;
+      collect<Stmt>(Block, Inside);
+      bool SaveBefore = false, SaveAfter = false;
+      for (const Stmt *S : Inside)
+        if (storesParamToField(S, P, F, M))
+          (SM.isBeforeInTranslationUnit(SM.getExpansionLoc(S->getBeginLoc()), SM.getExpansionLoc(N->getBeginLoc())) ? SaveBefore : SaveAfter) = true;
+      if (SaveBefore && !SaveAfter)
+        return true;
+    }
+    return false;
+  }
+  // Is storage F read by a function of the translation unit (anything but the target of a plain
+  // assignment)?  Only asked of a member of a class whose methods are all defined here; the
+  // reader of any other storage may be in a translation unit this check does not see.
+  bool readSomewhere(const ValueDecl *F) const {
+    const auto *FD = dyn_cast<FieldDecl>(F);
+    const auto *RD = FD ? dyn_cast<CXXRecordDecl>(FD->getParent()) : nullptr;
+    if (!RD || FD->getAccess() == AS_public)
+      return true;
+    for (const CXXMethodDecl *Method : RD->methods())
+      if (!Method->isImplicit() && !Method->isDeleted() && !Method->isDefaulted() && !Method->isPure() && !Method->hasBody())
+        return true;
+    if (RD->hasFriends())
+      return true;
+    for (const FunctionDecl *G : Defs) {
+      llvm::SmallVector<const Expr *, 64> Exprs;
+      collect<Expr>(G->getBody(), Exprs);
+      std::set<const Expr *> Targets;
+      for (const Expr *E : Exprs)
+        if (const auto *B = dyn_cast<BinaryOperator>(E); B && B->getOpcode() == BO_Assign)
+          Targets.insert(B->getLHS()->IgnoreParenImpCasts());
+      for (const Expr *E : Exprs)
+        if (isa<MemberExpr>(E) && accessedDecl(E) == F && !Targets.count(E))
+          return true;
+    }
+    return false;
+  }
   // Event and telemetry calls report a value; they do not keep it for a later response.
   static bool isReportingCall(const CallExpr *C) {
     const FunctionDecl *F = C->getDirectCallee();

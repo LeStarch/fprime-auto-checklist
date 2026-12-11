@@ -53,4 +53,41 @@ struct Comp {
   void N12_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; (void)keep_(&e); } // flagged
   void N13_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; (void)m_queue.holds(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
   void N14_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry e; e.opCode = opCode; e.cmdSeq = cmdSeq; Queue q; q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  // The saved pair is read back to answer the command.
+  void answer(U32 idx) { cmdResponse_out(m_table[idx].opCode, m_table[idx].cmdSeq, Fw::CmdResponse::OK); cmdResponse_out(m_ops[idx], m_seqs[idx], Fw::CmdResponse::OK); cmdResponse_out(g_pending.opCode, g_pending.cmdSeq, Fw::CmdResponse::OK); }
+  // Reported: saved, then overwritten at once.
+  void N15_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cur.opCode = opCode; m_cur.cmdSeq = cmdSeq; m_cur.opCode = 0; m_cur.cmdSeq = 0; } // flagged
+  void N16_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 idx) { m_ops[idx] = opCode; m_seqs[idx] = cmdSeq; m_seqs[idx] = 0; } // flagged
+  // Accepted: cleared first, then saved.
+  void I_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cur.opCode = 0; m_cur.cmdSeq = 0; m_cur.opCode = opCode; m_cur.cmdSeq = cmdSeq; }
+  // Accepted: the pair is cleared only on an error branch that responds (Svc/CmdSequencer CS_RUN).
+  bool failed();
+  void J_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+    m_cur.opCode = opCode; m_cur.cmdSeq = cmdSeq;
+    if (failed()) { m_cur.opCode = 0; m_cur.cmdSeq = 0; cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::EXECUTION_ERROR); return; }
+  }
+  // Reported: saved in a branch, then always cleared.
+  void N18_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { if (failed()) { m_cur.opCode = opCode; m_cur.cmdSeq = cmdSeq; } m_cur.opCode = 0; m_cur.cmdSeq = 0; } // flagged
+};
+
+// Accepted: the class has a method defined elsewhere (Svc/FpySequencer responds from another
+// file), so the reader of the saved pair may be there.
+struct Split {
+  void cmdResponse_out(FwOpcodeType opCode, U32 cmdSeq, Fw::CmdResponse::T response);
+  void later();
+  void A_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_savedOp = opCode; m_savedSeq = cmdSeq; }
+  FwOpcodeType m_savedOp; U32 m_savedSeq;
+};
+
+// Reported: every method of the class is defined here and none reads the saved pair.
+struct Base { void cmdResponse_out(FwOpcodeType opCode, U32 cmdSeq, Fw::CmdResponse::T response); };
+class Whole : public Base {
+ public:
+  void N17_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_deadOp = opCode; m_deadSeq = cmdSeq; } // flagged
+  // Accepted: the same class reads this pair back.
+  void K_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_liveOp = opCode; m_liveSeq = cmdSeq; }
+  void done() { cmdResponse_out(m_liveOp, m_liveSeq, Fw::CmdResponse::OK); }
+ private:
+  FwOpcodeType m_deadOp; U32 m_deadSeq;
+  FwOpcodeType m_liveOp; U32 m_liveSeq;
 };
