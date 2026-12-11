@@ -841,42 +841,224 @@ private:
       }
     return nullptr;
   }
-  // Is local record V filled in after its declaration with both opCode and cmdSeq: each is an
-  // argument of a member function called on V (a setter) or is assigned to a field of V, or a
-  // request record is assigned to V as a whole?  This is how a record is populated before it is
-  // sent to a state machine as signal data.
-  static bool isFilledLocal(const VarDecl *V, const ParmVarDecl *Op, const ParmVarDecl *Seq, unsigned Depth) {
+  // Does local record V hold both opCode and cmdSeq where Use names it?  A narrow reading of
+  // the function, in source order up to Use; anything else done with V before Use refuses:
+  //  - V is built from the two parameters, or a record so built is assigned to it as a whole;
+  //  - each parameter is assigned to its own field of V (`V.f = opCode;`), or is an argument of
+  //    a non-const member function called on V (a setter);
+  //  - other fields of V may be assigned, and V may be read (a value read, a const member
+  //    function, `sizeof`, a copy).
+  // A fill counts only as a statement of a block that encloses Use, so it is always executed
+  // first.  A later assignment of anything else to a filled field, a whole assignment of
+  // anything else, a non-const member function given neither parameter, the address of V or a
+  // reference to it, an increment, a union, a `goto`, a label, or a loop that repeats Use
+  // without declaring V anew, all refuse.
+  static bool filledBefore(const VarDecl *V, const Expr *Use, const ParmVarDecl *Op, const ParmVarDecl *Seq, unsigned Depth) {
+    ASTContext &Context = V->getASTContext();
+    const SourceManager &SM = Context.getSourceManager();
     const auto *Fn = dyn_cast<FunctionDecl>(V->getDeclContext());
-    if (!Fn || !Fn->hasBody())
+    const RecordDecl *RD = V->getType()->getAsRecordDecl();
+    if (!Fn || !Fn->hasBody() || !RD || RD->isUnion() || V->getType()->isReferenceType() || Depth > 8)
       return false;
-    auto IsV = [&](const Expr *E) {
-      const auto *R = dyn_cast<DeclRefExpr>(peel(E));
-      return R && R->getDecl() == V;
-    };
-    bool HasOp = false, HasSeq = false;
-    auto Give = [&](const Expr *Value) {
-      const auto *P = dyn_cast_or_null<ParmVarDecl>(accessedDecl(peel(Value)));
-      HasOp |= P == Op;
-      HasSeq |= P == Seq;
-    };
-    llvm::SmallVector<const Stmt *, 32> Nodes;
-    collect<Stmt>(Fn->getBody(), Nodes);
-    for (const Stmt *N : Nodes) {
-      if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(N)) {
-        if (OC->getOperator() == OO_Equal && OC->getNumArgs() == 2 && IsV(OC->getArg(0)) && isRequest(OC->getArg(1), Op, Seq, Depth + 1))
-          return true;
-      } else if (const auto *MC = dyn_cast<CXXMemberCallExpr>(N)) {
-        if (MC->getImplicitObjectArgument() && IsV(MC->getImplicitObjectArgument()))
-          for (const Expr *A : MC->arguments())
-            Give(A);
-      } else if (const auto *B = dyn_cast<BinaryOperator>(N); B && B->getOpcode() == BO_Assign) {
-        if (IsV(B->getLHS()) && isRequest(B->getRHS(), Op, Seq, Depth + 1))
-          return true;
-        if (const auto *ME = dyn_cast<MemberExpr>(B->getLHS()->IgnoreParenImpCasts()); ME && IsV(ME->getBase()))
-          Give(B->getRHS());
+    auto Loc = [&](const Stmt *S) { return SM.getExpansionLoc(S->getBeginLoc()); };
+    // the statements enclosing Use, out to the function body
+    llvm::SmallPtrSet<const Stmt *, 16> Around;
+    bool Reached = false;
+    for (auto Parents = Context.getParents(*Use); !Parents.empty(); Parents = Context.getParents(Parents[0])) {
+      const Stmt *S = Parents[0].get<Stmt>();
+      if (!S && Parents[0].get<VarDecl>())
+        continue; // an initializer
+      if (!S)
+        break;
+      Around.insert(S);
+      if (isa<ForStmt>(S) || isa<WhileStmt>(S) || isa<DoStmt>(S) || isa<CXXForRangeStmt>(S))
+        if (!SM.isBeforeInTranslationUnit(Loc(S), SM.getExpansionLoc(V->getLocation())) ||
+            !SM.isBeforeInTranslationUnit(SM.getExpansionLoc(V->getLocation()), SM.getExpansionLoc(S->getEndLoc())))
+          return false; // the loop repeats Use with the same V
+      if (isa<LambdaExpr>(S))
+        return false;
+      if (S == Fn->getBody()) {
+        Reached = true;
+        break;
       }
     }
-    return HasOp && HasSeq;
+    if (!Reached)
+      return false;
+    auto Always = [&](const Stmt *N) {
+      auto Parents = Context.getParents(*N);
+      while (!Parents.empty() && Parents[0].get<ExprWithCleanups>())
+        Parents = Context.getParents(Parents[0]);
+      const auto *Block = Parents.empty() ? nullptr : Parents[0].get<CompoundStmt>();
+      if (!Block || !Around.count(Block))
+        return false;
+      auto Up = Context.getParents(*Block);
+      return Up.empty() || !Up[0].get<SwitchStmt>();
+    };
+    // E is V itself, or the field of V it names directly.
+    auto Ref = [&](const Expr *E) -> const DeclRefExpr * {
+      const auto *R = dyn_cast<DeclRefExpr>(E->IgnoreParens());
+      return R && R->getDecl() == V ? R : nullptr;
+    };
+    auto Top = [&](const Expr *E, const DeclRefExpr *&R, bool &Direct) -> const FieldDecl * {
+      const FieldDecl *F = nullptr;
+      Direct = true;
+      for (E = E->IgnoreParens();; E = E->IgnoreParens()) {
+        if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+          if (ME->isArrow() || !(F = dyn_cast<FieldDecl>(ME->getMemberDecl())) || F->getType()->isReferenceType())
+            return nullptr;
+          if ((R = Ref(ME->getBase())))
+            return F;
+          Direct = false;
+          E = ME->getBase();
+        } else if (const auto *AS = dyn_cast<ArraySubscriptExpr>(E)) {
+          const auto *Decay = dyn_cast<ImplicitCastExpr>(AS->getBase());
+          if (!Decay || Decay->getCastKind() != CK_ArrayToPointerDecay)
+            return nullptr;
+          Direct = false;
+          E = Decay->getSubExpr();
+        } else {
+          return nullptr;
+        }
+      }
+    };
+    auto ParamOf = [&](const Expr *E) { return dyn_cast_or_null<ParmVarDecl>(accessedDecl(peel(E))); };
+    llvm::SmallVector<const Stmt *, 64> Nodes;
+    collect<Stmt>(Fn->getBody(), Nodes);
+    llvm::SmallPtrSet<const DeclRefExpr *, 16> Understood;
+    const FieldDecl *OpField = nullptr, *SeqField = nullptr;
+    bool SetOp = false, SetSeq = false;
+    bool Whole = V->getInit() && isRequest(V->getInit(), Op, Seq, Depth + 1);
+    auto Wipe = [&] {
+      Whole = SetOp = SetSeq = false;
+      OpField = SeqField = nullptr;
+    };
+    for (const Stmt *N : Nodes) {
+      if (isa<GotoStmt>(N) || isa<IndirectGotoStmt>(N) || isa<LabelStmt>(N))
+        return false;
+      if (N == Use || !SM.isBeforeInTranslationUnit(Loc(N), SM.getExpansionLoc(Use->getBeginLoc())))
+        continue;
+      const Expr *Target = nullptr, *Value = nullptr;
+      if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(N); OC && OC->getOperator() == OO_Equal && OC->getNumArgs() == 2) {
+        Target = OC->getArg(0);
+        Value = OC->getArg(1);
+      } else if (const auto *B = dyn_cast<BinaryOperator>(N); B && B->getOpcode() == BO_Assign) {
+        Target = B->getLHS();
+        Value = B->getRHS();
+      }
+      if (Target) {
+        if (const DeclRefExpr *R = Ref(Target)) { // V = ...
+          Understood.insert(R);
+          Wipe();
+          Whole = Always(N) && isRequest(Value, Op, Seq, Depth + 1);
+          continue;
+        }
+        const DeclRefExpr *R = nullptr;
+        bool Direct = false;
+        if (const FieldDecl *F = Top(Target, R, Direct)) { // V.f = ...
+          Understood.insert(R);
+          const ParmVarDecl *P = Direct && Always(N) ? ParamOf(Value) : nullptr;
+          if (Whole)
+            Wipe(); // which fields the built record keeps the pair in is not known
+          if (OpField == F)
+            OpField = nullptr;
+          if (SeqField == F)
+            SeqField = nullptr;
+          if (P == Op)
+            OpField = F;
+          else if (P == Seq)
+            SeqField = F;
+          continue;
+        }
+      }
+      if (const auto *MC = dyn_cast<CXXMemberCallExpr>(N); MC && MC->getImplicitObjectArgument() && MC->getMethodDecl() &&
+                                                           !MC->getMethodDecl()->isConst()) {
+        if (const DeclRefExpr *R = Ref(MC->getImplicitObjectArgument())) { // V.set(...)
+          Understood.insert(R);
+          bool GivesOp = false, GivesSeq = false;
+          for (const Expr *A : MC->arguments()) {
+            GivesOp |= ParamOf(A) == Op;
+            GivesSeq |= ParamOf(A) == Seq;
+          }
+          if (!Always(N) || (!GivesOp && !GivesSeq))
+            Wipe();
+          SetOp |= GivesOp && Always(N);
+          SetSeq |= GivesSeq && Always(N);
+          continue;
+        }
+      }
+    }
+    // every other mention of V before Use must only read it
+    for (const Stmt *N : Nodes) {
+      const auto *R = dyn_cast<DeclRefExpr>(N);
+      if (!R || R->getDecl() != V || R == Use || Understood.count(R) ||
+          !SM.isBeforeInTranslationUnit(Loc(R), SM.getExpansionLoc(Use->getBeginLoc())))
+        continue;
+      // a mention in the other branch of an `if` is never executed before Use
+      bool OtherBranch = false;
+      const Stmt *Below = R;
+      for (auto Up = Context.getParents(*R); !Up.empty(); Up = Context.getParents(Up[0])) {
+        const Stmt *S = Up[0].get<Stmt>();
+        if (!S && Up[0].get<VarDecl>())
+          continue;
+        if (!S)
+          break;
+        if (Around.count(S)) {
+          const auto *If = dyn_cast<IfStmt>(S);
+          OtherBranch = If && ((Below == If->getThen() && Around.count(If->getElse())) || (Below == If->getElse() && Around.count(If->getThen())));
+          break;
+        }
+        Below = S;
+      }
+      if (OtherBranch)
+        continue;
+      const Stmt *Inner = R;
+      const Stmt *Outer = nullptr;
+      for (auto Parents = Context.getParents(*Inner); !Parents.empty(); Parents = Context.getParents(*Inner)) {
+        Outer = Parents[0].get<Stmt>();
+        if (!Outer)
+          break;
+        const auto *ME = dyn_cast<MemberExpr>(Outer);
+        const auto *Cast = dyn_cast<ImplicitCastExpr>(Outer);
+        if (isa<ParenExpr>(Outer) || (ME && !ME->isArrow() && isa<FieldDecl>(ME->getMemberDecl())) ||
+            (Cast && (Cast->getCastKind() == CK_NoOp || Cast->getCastKind() == CK_UncheckedDerivedToBase || Cast->getCastKind() == CK_DerivedToBase))) {
+          Inner = Outer;
+          continue;
+        }
+        break;
+      }
+      bool Reads = false;
+      if (const auto *Cast = dyn_cast_or_null<ImplicitCastExpr>(Outer))
+        Reads = Cast->getCastKind() == CK_LValueToRValue;
+      else if (isa_and_nonnull<UnaryExprOrTypeTraitExpr>(Outer))
+        Reads = true;
+      else if (const auto *Bound = dyn_cast_or_null<MemberExpr>(Outer)) {
+        const auto *M = dyn_cast<CXXMethodDecl>(Bound->getMemberDecl());
+        Reads = M && M->isConst() && !Bound->isArrow();
+      }
+      else if (const auto *MC = dyn_cast_or_null<CXXMemberCallExpr>(Outer))
+        Reads = MC->getImplicitObjectArgument() == Inner && MC->getMethodDecl() && MC->getMethodDecl()->isConst();
+      else if (const auto *OC = dyn_cast_or_null<CXXOperatorCallExpr>(Outer)) {
+        const auto *M = dyn_cast_or_null<CXXMethodDecl>(OC->getDirectCallee());
+        Reads = M && M->isConst() && OC->getNumArgs() > 0 && OC->getArg(0) == Inner;
+      } else if (const auto *CE = dyn_cast_or_null<CXXConstructExpr>(Outer))
+        Reads = CE->getConstructor()->isCopyConstructor() && CE->getNumArgs() == 1;
+      // an argument bound to a reference to const
+      if (const auto *Call = dyn_cast_or_null<CallExpr>(Outer); Call && !Reads)
+        if (const FunctionDecl *Callee = Call->getDirectCallee()) {
+          unsigned Skip = isa<CXXOperatorCallExpr>(Call) && isa<CXXMethodDecl>(Callee) ? 1 : 0;
+          for (unsigned I = Skip; I < Call->getNumArgs() && I - Skip < Callee->getNumParams(); ++I) {
+            QualType PT = Callee->getParamDecl(I - Skip)->getType();
+            Reads |= Call->getArg(I) == Inner && PT->isLValueReferenceType() && PT->getPointeeType().isConstQualified();
+          }
+        }
+      if (!Reads)
+        return false;
+    }
+    if (Whole)
+      return true;
+    if (OpField && SeqField && OpField == SeqField)
+      return false;
+    return (OpField || SetOp) && (SeqField || SetSeq);
   }
   // Is E, as a whole, a request record holding both opCode and cmdSeq: a record built from the
   // two parameters (constructor or braces), a record built around such a record, or a local
@@ -903,7 +1085,7 @@ private:
       return IL->getType()->isRecordType() && Built(IL->children());
     if (const auto *R = dyn_cast<DeclRefExpr>(E))
       if (const auto *V = dyn_cast<VarDecl>(R->getDecl()); V && !isa<ParmVarDecl>(V) && V->hasLocalStorage())
-        return isRequest(V->getInit(), Op, Seq, Depth + 1) || isFilledLocal(V, Op, Seq, Depth);
+        return filledBefore(V, R, Op, Seq, Depth);
     return false;
   }
   // Statement S hands a request record on: it is an argument of a call (not an event or
@@ -935,12 +1117,27 @@ private:
       const auto *MC = dyn_cast<CXXMemberCallExpr>(C);
       bool Keeps = MC && MC->getMethodDecl() && !MC->getMethodDecl()->isConst() && keeperName(MC->getMethodDecl()) &&
                    thisField(MC->getImplicitObjectArgument());
-      for (const Expr *A : C->arguments()) {
+      for (unsigned I = 0; I < C->getNumArgs(); ++I) {
+        const Expr *A = C->getArg(I);
         const Expr *E = peel(A);
         if (const auto *U = dyn_cast<UnaryOperator>(E); U && U->getOpcode() == UO_AddrOf) {
-          if (Keeps && isRequest(U->getSubExpr(), Op, Seq))
+          // a size that follows the address must be that of the whole record
+          bool Sized = true;
+          if (I + 1 < C->getNumArgs() && C->getArg(I + 1)->getType()->isIntegralOrEnumerationType()) {
+            const auto *Size = dyn_cast<UnaryExprOrTypeTraitExpr>(peel(C->getArg(I + 1)));
+            Sized = Size && Size->getKind() == UETT_SizeOf &&
+                    Size->getTypeOfArgument().getCanonicalType().getUnqualifiedType() ==
+                        U->getSubExpr()->getType().getCanonicalType().getUnqualifiedType();
+          }
+          if (Keeps && Sized && isRequest(U->getSubExpr(), Op, Seq))
             return true;
         } else if (isRequest(A, Op, Seq)) {
+          // given by non-const reference the record may be changed, not kept
+          const FunctionDecl *Callee = C->getDirectCallee();
+          unsigned PI = isa<CXXOperatorCallExpr>(C) && isa_and_nonnull<CXXMethodDecl>(Callee) ? I - 1 : I;
+          QualType PT = Callee && PI < Callee->getNumParams() ? Callee->getParamDecl(PI)->getType() : QualType();
+          if (PT.isNull() || (PT->isLValueReferenceType() && !PT->getPointeeType().isConstQualified()))
+            continue;
           return true;
         }
       }

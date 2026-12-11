@@ -171,3 +171,32 @@ struct Slots {
   void V_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_ops[i] = opCode; m_seqs[i] = cmdSeq; if (failed()) { wipeAll(m_tab, 4); m_ops[i] = 0; cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } }
   void W_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; Pair local; local.clear(); m_other.clear(); }
 };
+// Round 4, row 5: a local record handed off must hold both values at the hand-off, whole.
+struct Item { FwOpcodeType opCode; U32 cmdSeq; U32 other; void clear(); void set(FwOpcodeType op, U32 seq); U32 age() const; };
+struct Box { int send(const U8* data, unsigned long size); void put(Item item); };
+void scrub(Item& item);
+struct Sender {
+  void cmdResponse_out(FwOpcodeType op, U32 seq, Fw::CmdResponse::T r);
+  bool failed() const;
+  Box m_q;
+  void N46_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; memset(&e, 0, sizeof(e)); m_q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  void N47_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; e.clear(); m_q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  void N48_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; e.cmdSeq = 0; m_q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  void N49_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; m_q.send(reinterpret_cast<U8*>(&e), sizeof(e)); e.opCode = opCode; e.cmdSeq = cmdSeq; } // flagged
+  void N50_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; m_q.send(reinterpret_cast<U8*>(&e), 1); } // flagged
+  // attacks of our own
+  void N51_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; if (failed()) { e.opCode = opCode; e.cmdSeq = cmdSeq; } m_q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  void N52_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; Item& r = e; r.cmdSeq = 0; m_q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  void N53_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; scrub(e); m_q.put(e); } // flagged
+  void N54_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.opCode = cmdSeq; m_q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
+  void N55_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; e.cmdSeq++; m_q.put(e); } // flagged
+  void N56_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; for (U32 k = 0; k < 2; k++) { m_q.put(e); e.cmdSeq = 0; } } // flagged
+  void N57_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; m_q.send(reinterpret_cast<U8*>(&e), sizeof(U8)); } // flagged
+  void N58_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e{opCode, cmdSeq, 0}; e = Item(); m_q.put(e); } // flagged
+  // Refused though safe: the address of the record is taken before the hand-off.
+  void N59_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; memset(&e, 0, sizeof(e)); e.opCode = opCode; e.cmdSeq = cmdSeq; m_q.put(e); } // flagged
+  // Accepted: filled, then sent whole; other fields and reads do not matter.
+  void X_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.clear(); e.opCode = opCode; e.cmdSeq = cmdSeq; e.other = e.age(); if (failed()) { m_q.send(reinterpret_cast<U8*>(&e), static_cast<unsigned long>(sizeof(e))); } else { m_q.put(e); } e.cmdSeq = 0; }
+  void Y_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.set(opCode, cmdSeq); m_q.send(reinterpret_cast<U8*>(&e), sizeof(Item)); }
+  void Z_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e{opCode, cmdSeq, 0}; m_q.put(e); }
+};
