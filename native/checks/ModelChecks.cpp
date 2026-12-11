@@ -497,9 +497,47 @@ private:
       return nullptr;
     return dyn_cast<FieldDecl>(ME->getMemberDecl());
   }
+  // Is local record V filled in after its declaration with both opCode and cmdSeq: each is an
+  // argument of a member function called on V (a setter) or is assigned to a field of V, or a
+  // request record is assigned to V as a whole?  This is how a record is populated before it is
+  // sent to a state machine as signal data.
+  static bool isFilledLocal(const VarDecl *V, const ParmVarDecl *Op, const ParmVarDecl *Seq, unsigned Depth) {
+    const auto *Fn = dyn_cast<FunctionDecl>(V->getDeclContext());
+    if (!Fn || !Fn->hasBody())
+      return false;
+    auto IsV = [&](const Expr *E) {
+      const auto *R = dyn_cast<DeclRefExpr>(peel(E));
+      return R && R->getDecl() == V;
+    };
+    bool HasOp = false, HasSeq = false;
+    auto Give = [&](const Expr *Value) {
+      const auto *P = dyn_cast_or_null<ParmVarDecl>(accessedDecl(peel(Value)));
+      HasOp |= P == Op;
+      HasSeq |= P == Seq;
+    };
+    llvm::SmallVector<const Stmt *, 32> Nodes;
+    collect<Stmt>(Fn->getBody(), Nodes);
+    for (const Stmt *N : Nodes) {
+      if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(N)) {
+        if (OC->getOperator() == OO_Equal && OC->getNumArgs() == 2 && IsV(OC->getArg(0)) && isRequest(OC->getArg(1), Op, Seq, Depth + 1))
+          return true;
+      } else if (const auto *MC = dyn_cast<CXXMemberCallExpr>(N)) {
+        if (MC->getImplicitObjectArgument() && IsV(MC->getImplicitObjectArgument()))
+          for (const Expr *A : MC->arguments())
+            Give(A);
+      } else if (const auto *B = dyn_cast<BinaryOperator>(N); B && B->getOpcode() == BO_Assign) {
+        if (IsV(B->getLHS()) && isRequest(B->getRHS(), Op, Seq, Depth + 1))
+          return true;
+        if (const auto *ME = dyn_cast<MemberExpr>(B->getLHS()->IgnoreParenImpCasts()); ME && IsV(ME->getBase()))
+          Give(B->getRHS());
+      }
+    }
+    return HasOp && HasSeq;
+  }
   // Is E, as a whole, a request record holding both opCode and cmdSeq: a record built from the
   // two parameters (constructor or braces), a record built around such a record, or a local
-  // variable initialized with one?  A field read from a record (`Request(...).m_op`) is not.
+  // variable initialized with one or filled in with both?  A field read from a record
+  // (`Request(...).m_op`) is not.
   static bool isRequest(const Expr *E, const ParmVarDecl *Op, const ParmVarDecl *Seq, unsigned Depth = 0) {
     if (!E || Depth > 8)
       return false;
@@ -521,7 +559,7 @@ private:
       return IL->getType()->isRecordType() && Built(IL->children());
     if (const auto *R = dyn_cast<DeclRefExpr>(E))
       if (const auto *V = dyn_cast<VarDecl>(R->getDecl()); V && !isa<ParmVarDecl>(V) && V->hasLocalStorage())
-        return isRequest(V->getInit(), Op, Seq, Depth + 1);
+        return isRequest(V->getInit(), Op, Seq, Depth + 1) || isFilledLocal(V, Op, Seq, Depth);
     return false;
   }
   // Statement S hands a request record on: it is an argument of a call (not an event or
