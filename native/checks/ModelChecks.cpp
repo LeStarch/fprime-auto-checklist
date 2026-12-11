@@ -414,7 +414,7 @@ private:
     // a member the handler overwrites after saving, or that no function reads, keeps nothing.
     for (auto *Set : {&DeferredOp, &DeferredSeq})
       for (auto It = Set->begin(); It != Set->end();)
-        It = (overwrittenAfterSave(H, *It, Set == &DeferredOp ? OpParam : SeqParam, Model, Context) || !readSomewhere(*It)) ? Set->erase(It)
+        It = (overwrittenAfterSave(H, *It, Set == &DeferredOp ? OpParam : SeqParam, OpParam, SeqParam, Model, Context) || !readSomewhere(*It)) ? Set->erase(It)
                                                                                                                          : std::next(It);
     // The pair needs two members: one member cannot hold both values.
     bool Distinct = false;
@@ -479,67 +479,287 @@ private:
     return false;
   }
 
-  // Does H, after saving parameter P to storage F, always assign F something else?  Only an
-  // assignment that is a statement of a block enclosing the save counts: one in a branch of its
-  // own (an error path that clears the pair and responds) leaves the save standing elsewhere.
-  static bool overwrittenAfterSave(const CXXMethodDecl *H, const ValueDecl *F, const ParmVarDecl *P, const ClassModel &M, ASTContext &Context) {
+  // Does H, after saving parameter P to storage F, do anything that may change what it saved?
+  // After the first save, anywhere in the function, each of these refuses the save:
+  //  - a write to, a non-const member function called on, or a non-const pointer or reference
+  //    passed of the saved storage, an object holding it (the record, the array, the whole table)
+  //    or a part of it;
+  //  - the same on storage this check cannot name (through a pointer, a reference it cannot
+  //    resolve, a returned reference) whose type could hold the saved value;
+  //  - a non-const member function of the handler's own class that does any of this, or whose
+  //    body is not visible.
+  // Two things keep the save: the statement that follows in the same block saves the parameter
+  // again, or the block answers the command itself (an error path that clears the pair and
+  // responds).
+  using Chain = llvm::SmallVector<const ValueDecl *, 4>;
+  // The declarations naming non-local storage E from its root to its leaf (see thisField).
+  // Exact is cleared when the path goes through a pointer or a reference member: such a path
+  // does not say which object is reached.
+  static bool chainOf(const Expr *E, Chain &Out, bool &Exact, unsigned Depth = 0) {
+    if (!E || Depth > 8)
+      return false;
+    E = E->IgnoreParenImpCasts();
+    if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      const Expr *Base = ME->getBase()->IgnoreParenImpCasts();
+      const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
+      if (!F)
+        return false;
+      if (!isa<CXXThisExpr>(Base)) {
+        if (!chainOf(Base, Out, Exact, Depth + 1))
+          return false;
+        Exact &= !ME->isArrow();
+      }
+      Exact &= !F->getType()->isReferenceType();
+      Out.push_back(F);
+      return true;
+    }
+    if (const auto *AS = dyn_cast<ArraySubscriptExpr>(E)) {
+      Exact &= AS->getBase()->IgnoreParenImpCasts()->getType()->isArrayType();
+      return chainOf(AS->getBase(), Out, Exact, Depth + 1);
+    }
+    if (const auto *U = dyn_cast<UnaryOperator>(E); U && U->getOpcode() == UO_Deref) {
+      Exact = false;
+      return chainOf(U->getSubExpr(), Out, Exact, Depth + 1);
+    }
+    if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(E))
+      return OC->getOperator() == OO_Subscript && OC->getNumArgs() == 2 && chainOf(OC->getArg(0), Out, Exact, Depth + 1);
+    if (const auto *R = dyn_cast<DeclRefExpr>(E))
+      if (const auto *V = dyn_cast<VarDecl>(R->getDecl())) {
+        if (V->hasGlobalStorage() && !V->getType()->isReferenceType()) {
+          Out.push_back(V);
+          return true;
+        }
+        if (V->getType()->isReferenceType() && !isa<ParmVarDecl>(V) && V->hasLocalStorage())
+          return chainOf(V->getInit(), Out, Exact, Depth + 1);
+      }
+    return false;
+  }
+  // E names a local object itself: a local variable that is not a reference, an element or a member of one.
+  static bool localObject(const Expr *E) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *R = dyn_cast<DeclRefExpr>(E)) {
+      const auto *V = dyn_cast<VarDecl>(R->getDecl());
+      return V && V->hasLocalStorage() && !V->getType()->isReferenceType();
+    }
+    if (const auto *ME = dyn_cast<MemberExpr>(E))
+      return !ME->isArrow() && isa<FieldDecl>(ME->getMemberDecl()) && !ME->getMemberDecl()->getType()->isReferenceType() &&
+             localObject(ME->getBase());
+    if (const auto *AS = dyn_cast<ArraySubscriptExpr>(E))
+      return AS->getBase()->IgnoreParenImpCasts()->getType()->isArrayType() && localObject(AS->getBase());
+    return false;
+  }
+  static bool holds(QualType T, const RecordDecl *Parent, unsigned Depth = 0) {
+    T = T.getCanonicalType();
+    while (const auto *A = dyn_cast<ArrayType>(T.getTypePtr()))
+      T = A->getElementType().getCanonicalType();
+    const RecordDecl *RD = T->getAsRecordDecl();
+    if (!RD || !RD->getDefinition() || Depth > 6)
+      return RD != nullptr; // a record this check cannot look into may hold anything
+    RD = RD->getDefinition();
+    if (Parent && RD->getCanonicalDecl() == Parent->getCanonicalDecl())
+      return true;
+    if (const auto *CRD = dyn_cast<CXXRecordDecl>(RD))
+      for (const CXXBaseSpecifier &B : CRD->bases())
+        if (holds(B.getType(), Parent, Depth + 1))
+          return true;
+    for (const FieldDecl *Fd : RD->fields())
+      if (holds(Fd->getType(), Parent, Depth + 1))
+        return true;
+    return false;
+  }
+  // An object of type T that this check cannot name could be, or could hold, storage F.
+  static bool typeMayHold(QualType T, const ValueDecl *F) {
+    T = T.getCanonicalType().getUnqualifiedType();
+    while (const auto *A = dyn_cast<ArrayType>(T.getTypePtr()))
+      T = A->getElementType().getCanonicalType().getUnqualifiedType();
+    if (T->isVoidType() || T->isAnyCharacterType() || T->isDependentType())
+      return true;
+    QualType FT = F->getType().getCanonicalType().getUnqualifiedType();
+    while (const auto *A = dyn_cast<ArrayType>(FT.getTypePtr()))
+      FT = A->getElementType().getCanonicalType().getUnqualifiedType();
+    if (T == FT)
+      return true;
+    const auto *Field = dyn_cast<FieldDecl>(F);
+    return T->isRecordType() && holds(T, Field ? Field->getParent() : nullptr);
+  }
+  // Writing object L may change what was saved in F (Saves: the storage each save names).
+  static bool mayChange(const Expr *L, const ValueDecl *F, llvm::ArrayRef<std::pair<Chain, bool>> Saves) {
+    // A scalar member other than F is not F, whatever object it is reached through.
+    if (const auto *ME = dyn_cast<MemberExpr>(L->IgnoreParenImpCasts()))
+      if (const auto *G = dyn_cast<FieldDecl>(ME->getMemberDecl());
+          G && isa<FieldDecl>(F) && G != F && G->getType()->isScalarType() && !G->getParent()->isUnion() && !cast<FieldDecl>(F)->getParent()->isUnion())
+        return false;
+    Chain T;
+    bool Exact = true;
+    if (chainOf(L, T, Exact) && Exact) {
+      for (const auto &[S, SExact] : Saves) {
+        if (!SExact) {
+          if (llvm::is_contained(T, F) || typeMayHold(L->getType(), F))
+            return true;
+          continue;
+        }
+        size_t N = std::min(S.size(), T.size());
+        if (std::equal(S.begin(), S.begin() + N, T.begin()))
+          return true; // the same storage, an object holding it, or a part of it
+      }
+      return false;
+    }
+    if (localObject(L))
+      return false;
+    return typeMayHold(L->getType(), F);
+  }
+  // The objects statement N may write: the target of an assignment or a step, the object of a
+  // non-const member function, what a non-const pointer or reference argument designates.
+  static void written(const Stmt *N, llvm::SmallVectorImpl<std::pair<const Expr *, QualType>> &Out) {
+    auto Add = [&](const Expr *E) { Out.push_back({E, E->getType()}); };
+    if (const auto *B = dyn_cast<BinaryOperator>(N); B && B->isAssignmentOp())
+      Add(B->getLHS());
+    if (const auto *U = dyn_cast<UnaryOperator>(N); U && U->isIncrementDecrementOp())
+      Add(U->getSubExpr());
+    const auto *Call = dyn_cast<CallExpr>(N);
+    if (!Call)
+      return;
+    const FunctionDecl *Callee = Call->getDirectCallee();
+    const auto *M = dyn_cast_or_null<CXXMethodDecl>(Callee);
+    unsigned First = 0;
+    if (const auto *MC = dyn_cast<CXXMemberCallExpr>(Call)) {
+      if (const Expr *Obj = MC->getImplicitObjectArgument(); Obj && !(M && (M->isConst() || M->isStatic())) &&
+                                                               !isa<CXXThisExpr>(Obj->IgnoreParenImpCasts())) {
+        if (Obj->getType()->isPointerType())
+          Out.push_back({nullptr, Obj->getType()->getPointeeType()}), (void)0;
+        else
+          Add(Obj);
+        if (Obj->getType()->isPointerType())
+          Out.back().first = Obj; // judged by what it points to
+      }
+    } else if (isa<CXXOperatorCallExpr>(Call) && M && !M->isStatic()) {
+      First = 1;
+      if (!M->isConst() && Call->getNumArgs() > 0)
+        Add(Call->getArg(0));
+    }
+    for (unsigned I = First; I < Call->getNumArgs(); ++I) {
+      const Expr *Arg = Call->getArg(I);
+      unsigned PI = I - First;
+      QualType PT = Callee && PI < Callee->getNumParams() ? Callee->getParamDecl(PI)->getType() : Arg->getType();
+      if (PT->isLValueReferenceType()) {
+        if (!PT->getPointeeType().isConstQualified())
+          Add(Arg);
+        continue;
+      }
+      if (!Arg->getType()->isPointerType() || (PT->isPointerType() && PT->getPointeeType().isConstQualified()))
+        continue;
+      const Expr *E = peel(Arg);
+      if (const auto *U = dyn_cast<UnaryOperator>(E); U && U->getOpcode() == UO_AddrOf)
+        Add(U->getSubExpr()); // `&slot`
+      else if (E->getType()->isArrayType())
+        Add(E); // `m_table`
+      else
+        Out.push_back({E, E->getType()->isPointerType() ? E->getType()->getPointeeType() : E->getType()}); // a pointer value
+    }
+  }
+  static bool changes(const Stmt *N, const ValueDecl *F, llvm::ArrayRef<std::pair<Chain, bool>> Saves) {
+    llvm::SmallVector<std::pair<const Expr *, QualType>, 4> Objects;
+    written(N, Objects);
+    for (const auto &[E, T] : Objects) {
+      if (E && E->getType().getCanonicalType() == T.getCanonicalType()) {
+        if (mayChange(E, F, Saves))
+          return true;
+      } else if (typeMayHold(T, F)) {
+        return true; // through a pointer: only the type says what may be reached
+      }
+    }
+    return false;
+  }
+  // A non-const member function of the handler's own class called on `this`: null if N is not one.
+  static const CXXMethodDecl *ownCall(const Stmt *N, const CXXRecordDecl *Class) {
+    const auto *MC = dyn_cast<CXXMemberCallExpr>(N);
+    const CXXMethodDecl *M = MC ? MC->getMethodDecl() : nullptr;
+    if (!M || M->isConst() || M->isStatic() || !MC->getImplicitObjectArgument() ||
+        !isa<CXXThisExpr>(MC->getImplicitObjectArgument()->IgnoreParenImpCasts()))
+      return nullptr;
+    return M->getParent()->getCanonicalDecl() == Class->getCanonicalDecl() ? M : nullptr;
+  }
+  static bool changedIn(const Stmt *Body, const ValueDecl *F, llvm::ArrayRef<std::pair<Chain, bool>> Saves, const CXXRecordDecl *Class,
+                        llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
+    llvm::SmallVector<const Stmt *, 32> Nodes;
+    collect<Stmt>(Body, Nodes);
+    for (const Stmt *N : Nodes)
+      if (changes(N, F, Saves) || changedByOwnCall(N, F, Saves, Class, Seen, Depth))
+        return true;
+    return false;
+  }
+  static bool changedByOwnCall(const Stmt *N, const ValueDecl *F, llvm::ArrayRef<std::pair<Chain, bool>> Saves, const CXXRecordDecl *Class,
+                               llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
+    const CXXMethodDecl *M = ownCall(N, Class);
+    if (!M)
+      return false;
+    const FunctionDecl *Def = nullptr;
+    if (Depth > 3 || M->isVirtual() || !M->hasBody(Def))
+      return true;
+    return Seen.insert(Def).second && changedIn(Def->getBody(), F, Saves, Class, Seen, Depth + 1);
+  }
+  static bool overwrittenAfterSave(const CXXMethodDecl *H, const ValueDecl *F, const ParmVarDecl *P, const ParmVarDecl *Op,
+                                   const ParmVarDecl *Seq, const ClassModel &M, ASTContext &Context) {
     const SourceManager &SM = Context.getSourceManager();
     llvm::SmallVector<const Stmt *, 32> Nodes;
     collect<Stmt>(H->getBody(), Nodes);
+    llvm::SmallVector<std::pair<Chain, bool>, 4> Saves;
+    SourceLocation First;
     for (const Stmt *N : Nodes) {
+      if (!storesParamToField(N, P, F, M))
+        continue;
+      Chain S;
+      bool Exact = true;
       const auto *B = dyn_cast<BinaryOperator>(N);
-      bool Overwrites = B && B->isAssignmentOp() && thisField(B->getLHS()) == F;
-      // The record holding F assigned as a whole (`slot = Entry();`, `m_table[0] = Entry();`,
-      // through a reference too) wipes F, unless the new value carries the parameter.
-      const Expr *Whole = nullptr, *Value = nullptr;
-      if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(N); OC && OC->getOperator() == OO_Equal && OC->getNumArgs() == 2) {
-        Whole = OC->getArg(0);
-        Value = OC->getArg(1);
-      } else if (B && B->getOpcode() == BO_Assign) {
-        Whole = B->getLHS();
-        Value = B->getRHS();
+      if (!B || !chainOf(B->getLHS(), S, Exact))
+        Exact = false; // saved by a callee: where is not known here
+      Saves.push_back({S, Exact});
+      SourceLocation At = SM.getExpansionLoc(N->getBeginLoc());
+      if (First.isInvalid() || SM.isBeforeInTranslationUnit(At, First))
+        First = At;
+    }
+    if (Saves.empty())
+      return false;
+    for (const Stmt *N : Nodes) {
+      if (storesParamToField(N, P, F, M) || !SM.isBeforeInTranslationUnit(First, SM.getExpansionLoc(N->getBeginLoc())))
+        continue;
+      // a record built from the parameter and assigned as a whole saves it again
+      if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(N); OC && OC->getOperator() == OO_Equal && OC->getNumArgs() == 2 &&
+                                                                 isRequest(OC->getArg(1), Op, Seq))
+        continue;
+      if (const auto *B = dyn_cast<BinaryOperator>(N); B && B->getOpcode() == BO_Assign && isRequest(B->getRHS(), Op, Seq))
+        continue;
+      llvm::SmallPtrSet<const FunctionDecl *, 8> Seen;
+      if (const auto *C = dyn_cast<CallExpr>(N); C && isDirectResponse(C, Op, Seq, M))
+        continue;
+      if (!changes(N, F, Saves) && !changedByOwnCall(N, F, Saves, H->getParent(), Seen, 0))
+        continue;
+      // the block this happens in
+      const Stmt *Inner = N;
+      const CompoundStmt *Block = nullptr;
+      for (auto Parents = Context.getParents(*N); !Parents.empty(); Parents = Context.getParents(Parents[0])) {
+        if ((Block = Parents[0].get<CompoundStmt>()))
+          break;
+        Inner = Parents[0].get<Stmt>();
+        if (!Inner)
+          break;
       }
-      // The record handed to a call that can write it wipes F too: its address or a non-const
-      // reference as an argument (`memset(&slot, 0, sizeof(slot))`, `reset(slot)`), or a
-      // non-const member function called on it (`slot.clear()`).
-      llvm::SmallVector<const Expr *, 4> Wholes;
-      if (Whole && !mentions(Value, P))
-        Wholes.push_back(Whole);
-      if (const auto *Call = dyn_cast<CallExpr>(N); Call && !isa<CXXOperatorCallExpr>(Call) && !mentions(Call, P)) {
-        if (const auto *MC = dyn_cast<CXXMemberCallExpr>(Call); MC && MC->getMethodDecl() && !MC->getMethodDecl()->isConst())
-          Wholes.push_back(MC->getImplicitObjectArgument());
-        const FunctionDecl *Callee = Call->getDirectCallee();
-        for (unsigned I = 0; I < Call->getNumArgs(); ++I) {
-          const Expr *Arg = Call->getArg(I)->IgnoreParenCasts();
-          if (const auto *U = dyn_cast<UnaryOperator>(Arg); U && U->getOpcode() == UO_AddrOf) {
-            if (!Call->getArg(I)->getType()->getPointeeType().isConstQualified())
-              Wholes.push_back(U->getSubExpr());
-          } else if (Callee && I < Callee->getNumParams()) {
-            QualType T = Callee->getParamDecl(I)->getType();
-            if (T->isLValueReferenceType() && !T->getPointeeType().isConstQualified())
-              Wholes.push_back(Arg);
-          }
+      if (!Block || !Inner)
+        return true;
+      bool After = false, Kept = false;
+      for (const Stmt *Child : Block->body()) {
+        llvm::SmallVector<const Stmt *, 8> Inside;
+        if (isa<Expr>(Child))
+          collect<Stmt>(Child, Inside);
+        for (const Stmt *S : Inside) {
+          if (const auto *C = dyn_cast<CallExpr>(S); C && isDirectResponse(C, Op, Seq, M))
+            Kept = true; // the block answers the command
+          if (After && storesParamToField(S, P, F, M))
+            Kept = true; // saved again, unconditionally
         }
+        After |= Child == Inner;
       }
-      if (const auto *Field = dyn_cast<FieldDecl>(F))
-        for (const Expr *W : Wholes)
-          if (const auto *RD = thisField(W) ? W->IgnoreParenImpCasts()->getType()->getAsRecordDecl() : nullptr)
-            Overwrites |= RD->getCanonicalDecl() == Field->getParent()->getCanonicalDecl();
-      if (!Overwrites || storesParamToField(N, P, F, M))
-        continue;
-      auto Parents = Context.getParents(*N);
-      while (!Parents.empty() && (Parents[0].get<ExprWithCleanups>() || Parents[0].get<CastExpr>() || Parents[0].get<ParenExpr>()))
-        Parents = Context.getParents(Parents[0]);
-      const auto *Block = Parents.empty() ? nullptr : Parents[0].get<CompoundStmt>();
-      if (!Block)
-        continue;
-      llvm::SmallVector<const Stmt *, 32> Inside;
-      collect<Stmt>(Block, Inside);
-      bool SaveBefore = false, SaveAfter = false;
-      for (const Stmt *S : Inside)
-        if (storesParamToField(S, P, F, M))
-          (SM.isBeforeInTranslationUnit(SM.getExpansionLoc(S->getBeginLoc()), SM.getExpansionLoc(N->getBeginLoc())) ? SaveBefore : SaveAfter) = true;
-      if (SaveBefore && !SaveAfter)
+      if (!Kept)
         return true;
     }
     return false;
