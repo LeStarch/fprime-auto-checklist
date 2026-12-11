@@ -7,3 +7,10 @@
 -186 index held under a constant by the && condition of the loop that just ended; CodeQL does not see the right operand of && as coming before the access
 -200 index held under a constant with two increments a pass still inside the array; CodeQL does not see the right operand of && as coming before the access
 -229 index held under a constant by `<=` in the loop that just ended; CodeQL does not see the right operand of && as coming before the access
+-346 index is an unchanged copy of a local asserted below the array size before the copy; CodeQL sees no check of the copy
+-350 the same with the constant on the left (`3 > x`) and a cast in the copy; CodeQL sees no check of the copy
+-354 the same with an inclusive limit that is a position of the array; CodeQL sees no check of the copy
+-358 the same with a signed value compared as unsigned, so that a negative value fails; CodeQL sees no check of the copy
+-360 index copied inside the branch on which the range check is true; CodeQL sees no check of the copy
+-362 the same with the range check as the left operand of &&; CodeQL sees no check of the copy
+-365 index is an unchanged cast of a field of a const reference parameter range-checked before the copy; CodeQL sees no check of the copy

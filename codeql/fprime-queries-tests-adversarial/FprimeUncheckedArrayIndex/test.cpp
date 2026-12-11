@@ -71,7 +71,7 @@ typedef unsigned char U8;
 struct Slot { // the shape of an autocoded FPP enum
   enum T { FIRST = 0, SECOND = 1, THIRD = 2 };
   enum { NUM_CONSTANTS = 3 };
-  typedef U8 SerialType;
+  typedef U32 SerialType; // as autocoded: no narrower than the enum
   bool isValid() const;
   T e;
 };
@@ -229,3 +229,141 @@ void held(const char* base, U32 len, bool c) {
   inclusive[q] = '\0'; // ok: at most 7
 }
 } // namespace proven
+
+// Review rows 4 and 5: the check must prove the range, on the path to the copy, on storage nothing else names.
+namespace review {
+using proven::Slot;
+using proven::U8;
+typedef int I32;
+typedef signed char I8;
+struct Db {
+  U32 m_db[Slot::NUM_CONSTANTS];
+  U32 m_big[300];
+  Slot m_slot;
+  U32 m_raw;
+  U32 wrongWay(U32 p) {
+    U32 raw = p;
+    FW_ASSERT(raw > 100);
+    U32 slot = raw;
+    return m_db[slot]; // BAD: asserted above, not below
+  }
+  U32 offByOne(U32 p) {
+    U32 raw = p;
+    FW_ASSERT(raw <= 3);
+    U32 slot = raw;
+    return m_db[slot]; // BAD: 3 is past the end
+  }
+  U32 otherBranch(U32 p) {
+    U32 raw = p;
+    if (raw < 3) { return 0; } else { U32 slot = raw; return m_db[slot]; } // BAD: copied where the check is false
+  }
+  U32 tooLarge(U32 p) {
+    U32 raw = p;
+    FW_ASSERT(raw < 1000);
+    U32 slot = raw;
+    return m_db[slot]; // BAD: the limit is not the array's
+  }
+  U32 otherValue(U32 p, U32 other) {
+    U32 raw = p;
+    FW_ASSERT(other < raw);
+    U32 slot = raw;
+    return m_db[slot]; // BAD: a lower limit, and not a constant
+  }
+  U32 emptyIf(U32 p) {
+    U32 raw = p;
+    if (raw < 3) { }
+    U32 slot = raw;
+    return m_db[slot]; // BAD: the check guards nothing
+  }
+  U32 runtimeLimit(U32 p, U32 limit) {
+    U32 raw = p;
+    FW_ASSERT(raw < limit);
+    U32 slot = raw;
+    return m_db[slot]; // BAD: run-time limit
+  }
+  U32 negative(I32 p) {
+    I32 raw = p;
+    FW_ASSERT(raw < 3);
+    I32 slot = raw;
+    return m_db[slot]; // BAD: a negative value passes the check
+  }
+  U32 narrowedCheck(U32 p) {
+    U32 raw = p;
+    FW_ASSERT(static_cast<U8>(raw) < 3);
+    U32 slot = raw;
+    return m_db[slot]; // BAD: 256 passes the narrowed check
+  }
+  U32 narrowedCopy(U32 p) {
+    U32 raw = p;
+    FW_ASSERT(raw < 300);
+    I8 slot = static_cast<I8>(raw);
+    return m_big[slot]; // BAD: 200 becomes negative in the copy
+  }
+  U32 orElse(U32 p, bool c) {
+    U32 raw = p;
+    if (raw < 3 || c) { U32 slot = raw; return m_db[slot]; } // BAD: reached when the check is false
+    return 0;
+  }
+  U32 notAsserted(U32 p) {
+    U32 raw = p;
+    FW_ASSERT((raw < 3) ? false : true);
+    U32 slot = raw;
+    return m_db[slot]; // BAD: asserts the opposite
+  }
+  U32 assertedInvalid(const Slot& entry) {
+    FW_ASSERT(entry.isValid() ? false : true);
+    return m_db[entry.e]; // BAD: asserted invalid
+  }
+  U32 assertedEither(const Slot& entry, bool c) {
+    FW_ASSERT(c ? entry.isValid() : true);
+    return m_db[entry.e]; // BAD: not asserted when c is false
+  }
+  U32 aliasedEnum(const Slot& bad) {
+    const Slot& entry = this->m_slot;
+    FW_ASSERT(entry.isValid());
+    this->m_slot = bad;
+    return m_db[entry.e]; // BAD: the member behind the reference changed
+  }
+  U32 aliasedValue(U32 v) {
+    const U32& raw = this->m_raw;
+    FW_ASSERT(raw < 3);
+    this->m_raw = v;
+    U32 slot = raw;
+    return m_db[slot]; // BAD: the member behind the reference changed
+  }
+  U32 aliasedLocal(U32 v) {
+    U32 store = v;
+    const U32& raw = store;
+    FW_ASSERT(raw < 3);
+    store = 9;
+    U32 slot = raw;
+    return m_db[slot]; // BAD: a local reference is not followed
+  }
+  U32 proven(U32 p, I32 q, const Slot& id) {
+    U32 raw = p;
+    FW_ASSERT(raw < 3);
+    U32 a = raw;
+    U32 r = m_db[a]; // ok: asserted below the size
+    U32 second = p;
+    FW_ASSERT(3 > second);
+    U8 b = static_cast<U8>(second);
+    r += m_db[b]; // ok: mirrored
+    U32 third = p;
+    FW_ASSERT(third <= 2);
+    U32 c = third;
+    r += m_db[c]; // ok: inclusive limit inside the array
+    I32 fourth = q;
+    FW_ASSERT(static_cast<U32>(fourth) < 3);
+    U32 d = static_cast<U32>(fourth);
+    r += m_db[d]; // ok: compared as unsigned, a negative value fails
+    U32 fifth = p;
+    if (fifth < 3) { U32 e = fifth; r += m_db[e]; } // ok: copied where the check is true
+    U32 sixth = p;
+    if (sixth < 3 && r > 0) { U32 f = sixth; r += m_db[f]; } // ok
+    FW_ASSERT(static_cast<Slot::SerialType>(id.e) < Slot::NUM_CONSTANTS, id.e);
+    U8 g = static_cast<U8>(id.e);
+    r += m_db[g]; // ok: const reference parameter
+    return r;
+  }
+};
+} // namespace review

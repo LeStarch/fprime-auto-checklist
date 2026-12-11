@@ -161,10 +161,13 @@ private:
   // Nothing in the function can change `Root` after it is initialized: it is const, or every
   // mention of it reads its value, reads a field of it, or calls a const member function on it.
   static bool neverWritten(const VarDecl *Root, const FunctionDecl *Fn, ASTContext &Ctx) {
-    if (Root->getType().getNonReferenceType().isConstQualified())
-      return true;
+    // A reference names storage something else can change (`const T& x = this->m_x;` and then
+    // `this->m_x = ...`).  Only a const reference parameter is taken as fixed: it names the
+    // caller's argument, which this function has no other name for.
     if (Root->getType()->isReferenceType())
-      return false; // a non-const reference names storage something else can change
+      return isa<ParmVarDecl>(Root) && Root->getType().getNonReferenceType().isConstQualified();
+    if (Root->getType().isConstQualified())
+      return true;
     llvm::SmallVector<const DeclRefExpr *, 16> Refs;
     collect<DeclRefExpr>(Fn->getBody(), Refs);
     for (const DeclRefExpr *Ref : Refs) {
@@ -223,11 +226,11 @@ private:
     const auto *CO = dyn_cast_or_null<ConditionalOperator>(useOf(Cond, Ctx));
     if (!CO || CO->getCond()->IgnoreParenImpCasts() != Cond->IgnoreParenImpCasts())
       return false;
+    // The `?` must be FW_ASSERT's own, written in the macro's body.  A `?:` written in the
+    // macro's argument (`FW_ASSERT(x.isValid() ? false : true)`) asserts something else.
     const SourceManager &SM = Ctx.getSourceManager();
-    for (SourceLocation Loc = CO->getBeginLoc(); Loc.isMacroID(); Loc = SM.getImmediateMacroCallerLoc(Loc))
-      if (Lexer::getImmediateMacroName(Loc, SM, Ctx.getLangOpts()) == "FW_ASSERT")
-        return true;
-    return false;
+    SourceLocation Q = CO->getQuestionLoc();
+    return Q.isMacroID() && SM.isMacroBodyExpansion(Q) && Lexer::getImmediateMacroName(Q, SM, Ctx.getLangOpts()) == "FW_ASSERT";
   }
 
   // (a) `arr[x.e]` where `x` is an FPP enum object asserted valid: `FW_ASSERT(x.isValid())`
@@ -261,12 +264,21 @@ private:
     return false;
   }
 
-  // (b) `arr[v]` where the local `v` is only ever a cast or copy of a value that a relational
-  // check before the copy reads (`FW_ASSERT(x.e < N); v = T(x.e); arr[v]`), and neither `v` nor
-  // the checked value can change.
+  // (b) `arr[v]` where the local `v` is only ever a cast or copy of a value that a range check
+  // holds inside the array before the copy (`FW_ASSERT(x.e < N); v = T(x.e); arr[v]`), and
+  // neither `v` nor the checked value can change.  The check must prove the range:
+  //   - it compares the value with a compile-time constant that is a position of the array
+  //     (`x < K` with K <= size, `x <= K` with K < size, or mirrored);
+  //   - it is made on the value itself, in a type that neither narrows it nor lets a negative
+  //     value pass;
+  //   - it holds where the copy is made: it is what an FW_ASSERT asserts, or the copy is only
+  //     reached along the branch on which it is true (`if (x < K) { ... }`,
+  //     `if (x >= K) { return; }`);
+  //   - the copy's type holds every value the check lets through.
   static bool checkedSource(const ValueDecl *V, const ArraySubscriptExpr *AE, const FunctionDecl *Fn, ASTContext &Ctx) {
     const auto *Local = dyn_cast<VarDecl>(V);
-    if (!Local || !Local->isLocalVarDecl() || !Local->getInit() || Local->getType()->isReferenceType())
+    llvm::APInt Size;
+    if (!Local || !Local->isLocalVarDecl() || !Local->getInit() || Local->getType()->isReferenceType() || !arraySize(AE, Ctx, Size))
       return false;
     Path Source = pathOfValue(Local->getInit());
     if (!Source || Source.Root == Local || !neverWritten(Local, Fn, Ctx) || !neverWritten(Source.Root, Fn, Ctx))
@@ -279,15 +291,110 @@ private:
         Copy = DS;
     if (!Copy)
       return false;
+    int64_t Limit = static_cast<int64_t>(Size.getLimitedValue(INT64_MAX)); // positions are 0 .. Limit - 1
     llvm::SmallVector<const Expr *, 16> Conds;
     conditions(Fn->getBody(), Conds);
     for (const Expr *Cond : Conds) {
       const auto *Rel = dyn_cast<BinaryOperator>(Cond->IgnoreParenImpCasts());
-      if (!Rel || !Rel->isRelationalOp())
+      int64_t Most = 0;
+      bool WhenTrue = true;
+      if (!Rel || !upperBound(Rel, Source, Ctx, Most, WhenTrue) || Most >= Limit || !holds(Local->getInit(), Local->getType(), Most, Ctx))
         continue;
-      if (!(pathOfValue(Rel->getLHS()) == Source) && !(pathOfValue(Rel->getRHS()) == Source))
+      if (WhenTrue && asserted(Cond, Ctx) && dominatesUse(Cond, Copy, Fn, Ctx))
+        return true;
+      if (reachedOnlyWhen(Cond, WhenTrue, Copy, Fn, Ctx))
+        return true;
+    }
+    return false;
+  }
+  static QualType integerOf(QualType T) {
+    if (const auto *ET = T->getAs<EnumType>())
+      return ET->getDecl()->getIntegerType();
+    return T;
+  }
+  // `Rel` compares the value at `Source` with a constant so that, when it is true (WhenTrue) or
+  // false, the value is in 0 .. Most.
+  static bool upperBound(const BinaryOperator *Rel, const Path &Source, ASTContext &Ctx, int64_t &Most, bool &WhenTrue) {
+    if (!Rel->isRelationalOp())
+      return false;
+    bool OnLeft = pathOfValue(Rel->getLHS()) == Source;
+    if (!OnLeft && !(pathOfValue(Rel->getRHS()) == Source))
+      return false;
+    const Expr *Value = OnLeft ? Rel->getLHS() : Rel->getRHS();
+    const Expr *Constant = OnLeft ? Rel->getRHS() : Rel->getLHS();
+    Expr::EvalResult K;
+    if (Constant->isValueDependent() || !Constant->EvaluateAsInt(K, Ctx) || K.Val.getInt().isNegative() || K.Val.getInt().getActiveBits() > 31)
+      return false;
+    BinaryOperatorKind Op = Rel->getOpcode(); // as `value Op K`
+    if (!OnLeft)
+      Op = Op == BO_LT ? BO_GT : Op == BO_GT ? BO_LT : Op == BO_LE ? BO_GE : BO_LE;
+    WhenTrue = Op == BO_LT || Op == BO_LE;
+    Most = K.Val.getInt().getExtValue() - ((Op == BO_LT || Op == BO_GE) ? 1 : 0);
+    if (Most < 0)
+      return false;
+    // The comparison is made on the value itself: no conversion on the way narrows it, and a
+    // negative value cannot pass (the value is unsigned, or it is compared as unsigned).
+    QualType Compared = integerOf(Value->getType());
+    const Expr *E = Value;
+    QualType Narrowest = Compared;
+    while (true) {
+      E = E->IgnoreParens();
+      const auto *Cast = dyn_cast<CastExpr>(E);
+      if (!Cast)
+        break;
+      QualType T = integerOf(Cast->getType());
+      if (!T->isIntegerType())
+        return false;
+      if (Ctx.getIntWidth(T) < Ctx.getIntWidth(Narrowest))
+        Narrowest = T;
+      E = Cast->getSubExpr();
+    }
+    QualType Origin = integerOf(E->getType());
+    if (!Origin->isIntegerType() || !Compared->isIntegerType() || Ctx.getIntWidth(Narrowest) < Ctx.getIntWidth(Origin))
+      return false;
+    return Origin->isUnsignedIntegerType() || Compared->isUnsignedIntegerType();
+  }
+  // Every type the value passes through from `Init` to a variable of type `Final` holds 0 .. Most.
+  static bool holds(const Expr *Init, QualType Final, int64_t Most, ASTContext &Ctx) {
+    unsigned Needed = llvm::APInt(64, static_cast<uint64_t>(Most)).getActiveBits();
+    const auto Fits = [&](QualType T) {
+      T = integerOf(T.getNonReferenceType());
+      return T->isIntegerType() && Ctx.getIntWidth(T) - (T->isSignedIntegerType() ? 1 : 0) >= Needed;
+    };
+    if (!Fits(Final))
+      return false;
+    for (const Expr *E = Init;;) {
+      E = E->IgnoreParens();
+      const auto *Cast = dyn_cast<CastExpr>(E);
+      if (!Cast)
+        return true;
+      if (!Fits(Cast->getType()))
+        return false;
+      E = Cast->getSubExpr();
+    }
+  }
+  // `Use` is reached only along the branch on which `Cond` is true (or false): the branch
+  // target is entered from the condition alone and comes before `Use` on every path.
+  static bool reachedOnlyWhen(const Expr *Cond, bool WhenTrue, const Stmt *Use, const FunctionDecl *Fn, ASTContext &Ctx) {
+    CFG::BuildOptions Options;
+    Options.setAllAlwaysAdd();
+    std::unique_ptr<CFG> G = CFG::buildCFG(Fn, Fn->getBody(), &Ctx, Options);
+    if (!G)
+      return false;
+    const CFGBlock *UseBlock = blockOfOrParent(*G, Use, Ctx, nullptr);
+    if (!UseBlock)
+      return false;
+    CFGDominatorTreeImpl<false> Dom;
+    Dom.buildDominatorTree(G.get());
+    for (const CFGBlock *B : *G) {
+      const Stmt *Term = B->getTerminatorCondition(false);
+      const auto *TermExpr = dyn_cast_or_null<Expr>(Term);
+      if (!TermExpr || TermExpr->IgnoreParenImpCasts() != Cond->IgnoreParenImpCasts() || B->succ_size() != 2)
         continue;
-      if (dominatesUse(Cond, Copy, Fn, Ctx))
+      const CFGBlock *Target = (B->succ_begin() + (WhenTrue ? 0 : 1))->getReachableBlock();
+      if (!Target || Target->pred_size() != 1)
+        continue;
+      if (Target == UseBlock || Dom.dominates(Target, UseBlock))
         return true;
     }
     return false;
