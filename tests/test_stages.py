@@ -25,6 +25,7 @@ def _run(project, out, *extra):
 
 def _doc(out):
     from fprime_auto_checklist.carry import parse_document
+
     return parse_document(out)
 
 
@@ -34,6 +35,7 @@ def _rows(out):
 
 def _queue(out):
     import re
+
     text = out.read_text(encoding="utf-8")
     return dict(re.findall(r"^- \*\*(\d+\.\d+)\*\* \((review|re-review \(inputs changed\)|read)", text, re.M))
 
@@ -75,10 +77,42 @@ def test_decide_records_and_rerenders(tmp_path):
     assert "| 1.1 |" in text and " by review |" in text
     assert "Nothing to review at the **design** stage." in text
     # a reviewer NO carries its one-line reason; a tool row can only be overridden with a note
-    assert cli.main(["decide", "--checklist", str(out), "--item", "1.4", "--status", "NO", "--note", "Gap: no memory requirement."]) == 0
+    assert (
+        cli.main(
+            [
+                "decide",
+                "--checklist",
+                str(out),
+                "--item",
+                "1.4",
+                "--status",
+                "NO",
+                "--note",
+                "Gap: no memory requirement.",
+            ]
+        )
+        == 0
+    )
     assert _rows(out)["1.4"].notes == ["Gap: no memory requirement."] and _rows(out)["1.4"].kind == results.BY_REVIEW
-    assert cli.main(["decide", "--checklist", str(out), "--item", "2.12", "--status", "YES"]) == 2  # override needs a note
-    assert cli.main(["decide", "--checklist", str(out), "--item", "2.12", "--status", "YES", "--note", "D4 false positive: priorities set in Top."]) == 0
+    assert (
+        cli.main(["decide", "--checklist", str(out), "--item", "2.12", "--status", "YES"]) == 2
+    )  # override needs a note
+    assert (
+        cli.main(
+            [
+                "decide",
+                "--checklist",
+                str(out),
+                "--item",
+                "2.12",
+                "--status",
+                "YES",
+                "--note",
+                "D4 false positive: priorities set in Top.",
+            ]
+        )
+        == 0
+    )
     row = _rows(out)["2.12"]
     assert row.status == "YES" and row.kind == results.OVERRIDE and row.notes[-1].startswith("D4 false positive")
     assert "overridden by reviewer |" in out.read_text(encoding="utf-8")
@@ -116,11 +150,15 @@ def test_closeout_queues_no_and_unchecked_tool_rows_to_read(tmp_path):
     assert rows["2.12"].status == "NO" and rows["3.3"].status == "UNCHECKED"
     assert all(rows[i].status in ("NO", "UNCHECKED") for i, why in q.items() if why == "read")
     assert not any(rows[i].status == "YES" for i in q)  # a tool YES is never queued
-    rc = cli.main(["decide", "--checklist", str(out), "--item", "3.3", "--status", "N/A", "--note", "No analyzer here."])
+    rc = cli.main(
+        ["decide", "--checklist", str(out), "--item", "3.3", "--status", "N/A", "--note", "No analyzer here."]
+    )
     assert rc == 0
     rows = _rows(out)
     assert rows["3.3"].status == "N/A" and rows["3.3"].kind == results.OVERRIDE
-    assert cli.main(["decide", "--checklist", str(out), "--item", "2.12", "--status", "NO", "--note", "x"]) == 2  # same as the tool
+    assert (
+        cli.main(["decide", "--checklist", str(out), "--item", "2.12", "--status", "NO", "--note", "x"]) == 2
+    )  # same as the tool
     assert "3.3" not in _queue(out)
 
 
@@ -139,7 +177,11 @@ def test_apply_decisions_unit():
         ),
     }
     outcome = stages.apply_decisions(verdicts, decisions, fingerprints=fps, source="prev.json")
-    assert outcome == {"1.4": "carried", "1.5": "stale", "3.3": "carried"}  # a legacy audit that overrides becomes an override row
+    assert outcome == {
+        "1.4": "carried",
+        "1.5": "stale",
+        "3.3": "carried",
+    }  # a legacy audit that overrides becomes an override row
     by_id = {v.item.id: v for v in verdicts}
     assert by_id["1.4"].status == "YES" and by_id["1.4"].kind == results.BY_REVIEW and by_id["1.5"].status == "NO"
     assert by_id["3.3"].status == "N/A" and by_id["3.3"].kind == results.OVERRIDE

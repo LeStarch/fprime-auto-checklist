@@ -66,7 +66,7 @@ def test_type_first_linked_table_passes(tmp_path: Path, capsys) -> None:
         "Port Data Type | Name | Direction | Kind | Usage\n"
         "--- | --- | --- | --- | ---\n"
         "[`Svc::Ping`](../../Ping/docs/sdd.md) | pingIn | Input | Asynchronous | ping\n"
-        "[`Drv::SpiReadWrite`](x.md) | <a name=\"s\">`SpiReadWrite`</a> | Input | Guarded | spi\n"
+        '[`Drv::SpiReadWrite`](x.md) | <a name="s">`SpiReadWrite`</a> | Input | Guarded | spi\n'
         "`[2] Svc.Sched` | `tickOut[]` | Output | n/a | tick\n"
         "`Fw.Log` | Log | Output | event | events\n"
     )
@@ -166,7 +166,9 @@ def test_unresolved_import_fails(tmp_path: Path, capsys) -> None:
     module = tmp_path / "Dev"
     (module / "docs").mkdir(parents=True)
     (module / "Dev.fpp").write_text(_FPP)
-    (module / "docs" / "sdd.md").write_text("| Name | Kind | Type |\n|---|---|---|\n| pingIn | async input | Svc.Ping |\n")
+    (module / "docs" / "sdd.md").write_text(
+        "| Name | Kind | Type |\n|---|---|---|\n| pingIn | async input | Svc.Ping |\n"
+    )
     out = _run(module, capsys)
     assert "import Drv.Spi" in out and out.startswith("FAIL")
     assert load_module_model(module).unresolved_imports == ["Drv.Spi"]

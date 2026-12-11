@@ -186,8 +186,15 @@ def status_cell(v: Verdict, commit: Optional[str] = None) -> str:
 
 def verdicts_to_json(verdicts: List[Verdict]) -> List[dict]:
     return [
-        {"id": v.item.id, "section": v.item.section, "text": v.item.text, "status": v.status, "notes": v.notes,
-         "commit": v.commit, "kind": v.kind}
+        {
+            "id": v.item.id,
+            "section": v.item.section,
+            "text": v.item.text,
+            "status": v.status,
+            "notes": v.notes,
+            "commit": v.commit,
+            "kind": v.kind,
+        }
         for v in verdicts
     ]
 

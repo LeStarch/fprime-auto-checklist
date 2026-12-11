@@ -19,18 +19,14 @@ from .carry import apply_previous, parse_previous, sources_changed
 from .checklist import ITEMS, codeql_rule_ids
 from .fingerprint import section_fingerprints
 from .render import render_json, render_markdown
-from .results import BY_REVIEW, BY_TOOL, OVERRIDE, NO, REVIEW, UNCHECKED, CodeqlEvidence, Verdict, judge_all
+from .results import BY_REVIEW, BY_TOOL, NO, OVERRIDE, REVIEW, UNCHECKED, CodeqlEvidence, Verdict, judge_all
 from .runner import ModuleOutsideProject, RunOptions, _git_head, _relative, run_checks
 from .stages import (
-    KIND_AUDIT,
-    KIND_REVIEW,
     STAGE_ORDER,
     Decision,
     apply_decisions,
     build_queue,
-    decisions_from_json,
     mark_deferred,
-    new_decision,
 )
 
 EXIT_OK, EXIT_ITEMS_FAILED, EXIT_USAGE, EXIT_CODEQL_UNAVAILABLE = 0, 1, 2, 3
@@ -74,8 +70,9 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         "--previous-json",
         type=Path,
         default=None,
-        help="(migration, pre-0.2 sidecars) JSON written by the previous run (default: <previous>.json beside it); identifies the rows "
-        "the tool had left at REVIEW so older tool decisions are never carried as reviewer decisions",
+        help="(migration, pre-0.2 sidecars) JSON written by the previous run (default: <previous>.json beside it); "
+        "identifies the rows the tool had left at REVIEW so older tool decisions are never carried as reviewer "
+        "decisions",
     )
     build.add_argument("--artifacts-dir", type=Path, default=None, help="Published unit-test artifacts root (U1)")
     parser.add_argument(
@@ -298,8 +295,16 @@ def cmd_run(args: argparse.Namespace) -> int:
                 f"({sum(1 for v in outcome.values() if v == 'stale')} stale), {len(lapsed)} audit(s) lapsed {lapsed}\n"
             )
         skipped: list = []
-        carried = apply_previous(verdicts, previous, changed=changed, skipped=skipped, fingerprints=fingerprints,
-                                 project=project, module=module, current=commit)
+        carried = apply_previous(
+            verdicts,
+            previous,
+            changed=changed,
+            skipped=skipped,
+            fingerprints=fingerprints,
+            project=project,
+            module=module,
+            current=commit,
+        )
         log.write(f"previous checklist {args.previous}: carried {len(carried)} Markdown review decision(s) {carried}\n")
         for item_id in carried:
             row = next(v for v in verdicts if v.item.id == item_id)
@@ -335,9 +340,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     for json_output in {work_dir / "checks.json", *([args.json_output] if args.json_output else [])}:
         json_output.parent.mkdir(parents=True, exist_ok=True)
         json_output.write_text(
-            render_json(verdicts, records, codeql_evidence, tool_verdicts=tool_verdicts, decisions=decisions, queue=queue,
-                    module=module_rel, component=module.name, project=str(project), commit=commit,
-                        fingerprints=fingerprints, stage=args.stage),
+            render_json(
+                verdicts,
+                records,
+                codeql_evidence,
+                tool_verdicts=tool_verdicts,
+                decisions=decisions,
+                queue=queue,
+                module=module_rel,
+                component=module.name,
+                project=str(project),
+                commit=commit,
+                fingerprints=fingerprints,
+                stage=args.stage,
+            ),
             encoding="utf-8",
         )  # evidence only (work dir, or --json-output); the Markdown is the record
     (work_dir / "checks.log").write_text(log.getvalue(), encoding="utf-8")
@@ -439,7 +455,10 @@ def cmd_decide(args: argparse.Namespace) -> int:
         override = row.status != REVIEW and row.kind != BY_REVIEW
         allowed = ("YES", "NO", "N/A", "UNCHECKED") if override and row.status == UNCHECKED else ("YES", "NO", "N/A")
         if status not in allowed:
-            print(f"error: {item_id}: status must be one of {', '.join(allowed)} (got {req.get('status')!r})", file=sys.stderr)
+            print(
+                f"error: {item_id}: status must be one of {', '.join(allowed)} (got {req.get('status')!r})",
+                file=sys.stderr,
+            )
             return EXIT_USAGE
         raw_notes = req.get("notes") or []
         raw_notes = [raw_notes] if isinstance(raw_notes, str) else raw_notes
@@ -448,7 +467,10 @@ def cmd_decide(args: argparse.Namespace) -> int:
             print(f"error: {item_id}: the tool already decided {status}; nothing to override", file=sys.stderr)
             return EXIT_USAGE
         if not notes and (status != "YES" or override):
-            print(f"error: {item_id}: a note is required for {status}" + (" (override)" if override else ""), file=sys.stderr)
+            print(
+                f"error: {item_id}: a note is required for {status}" + (" (override)" if override else ""),
+                file=sys.stderr,
+            )
             return EXIT_USAGE
         if override:
             kept = [n for n in row.notes if not n.startswith("STALE")] if row.kind == BY_TOOL else []
@@ -459,7 +481,6 @@ def cmd_decide(args: argparse.Namespace) -> int:
             row.kind = BY_REVIEW
         row.status = status
         row.commit = doc.commit
-    deferred = mark_deferred(doc.verdicts, stage)
     queue = build_queue(doc.verdicts, stage, {}, {}) if stage else None
     markdown = render_markdown(
         doc.verdicts,

@@ -168,9 +168,7 @@ def test_link_graph_reads_build_ninja_without_touching_the_cache(tmp_path):
         "build bin/app: CXX_EXECUTABLE_LINKER__app_ a.o || lib/Linux/libSvc_Other.a\n"
     )
     before = ninja.stat().st_mtime_ns
-    assert check_include_dependencies.link_graph(cache) == {
-        "Fw_Time": ["Fw_Com", "Fw_Types", "Os_File", "Os"]
-    }
+    assert check_include_dependencies.link_graph(cache) == {"Fw_Time": ["Fw_Com", "Fw_Types", "Os_File", "Os"]}
     assert sorted(p.name for p in cache.iterdir()) == ["build.ninja"] and ninja.stat().st_mtime_ns == before
     assert check_include_dependencies.link_graph(tmp_path / "absent") == {}
 
@@ -185,7 +183,9 @@ def test_framework_module_inside_a_deployment_project_finds_its_fpp_cache(tmp_pa
     module = _dep_project(framework)
     cache = tmp_path / "build-fprime-automatic-native"
     (framework / "build-fprime-automatic-native").rename(cache)
-    (cache / "F-Prime" / "Svc" / "Dev" / "fpp-cache" / "direct.txt").write_text(f"{framework / 'Fw' / 'Time' / 'Time.fpp'}\n")
+    (cache / "F-Prime" / "Svc" / "Dev" / "fpp-cache" / "direct.txt").write_text(
+        f"{framework / 'Fw' / 'Time' / 'Time.fpp'}\n"
+    )
     (cache / "compile_commands.json").write_text(
         json.dumps([{"file": str(module / "Dev.cpp"), "command": f"c++ -I{tmp_path} -I{framework} -c Dev.cpp"}])
     )
@@ -227,7 +227,10 @@ def test_dependency_linked_through_a_declared_target_counts_as_declared(tmp_path
     cache = tmp_path / "build-fprime-automatic-native"
     prefix = "cmake_object_order_depends_target_"
     (cache / "build.ninja").write_text(f"build {prefix}Svc_Other: phony || {prefix}Fw_Com\n")
-    run = lambda check: check.main(["--module", str(module), "--build-cache", str(cache)])
+
+    def run(check):
+        return check.main(["--module", str(module), "--build-cache", str(cache)])
+
     # Only what CMake links counts: a word in a comment, a source path or the unit-test
     # block does not make the library link Svc_Other.
     (module / "CMakeLists.txt").write_text(
@@ -236,14 +239,11 @@ def test_dependency_linked_through_a_declared_target_counts_as_declared(tmp_path
     )
     assert run(check_include_dependencies) != 0
     assert run(check_ut_include_dependencies) == 0
-    (module / "CMakeLists.txt").write_text(
-        "# Svc_Other\nregister_fprime_ut(SOURCES Svc_Other/x.cpp DEPENDS STest)\n"
-    )
+    (module / "CMakeLists.txt").write_text("# Svc_Other\nregister_fprime_ut(SOURCES Svc_Other/x.cpp DEPENDS STest)\n")
     assert run(check_ut_include_dependencies) != 0
     # The library links Svc_Other, which links Fw_Com.
     (cache / "build.ninja").write_text(
-        f"build {prefix}Svc_Other: phony || {prefix}Fw_Com\n"
-        f"build {prefix}Svc_Dev: phony || {prefix}Svc_Other\n"
+        f"build {prefix}Svc_Other: phony || {prefix}Fw_Com\nbuild {prefix}Svc_Dev: phony || {prefix}Svc_Other\n"
     )
     assert run(check_include_dependencies) == 0
     assert run(check_ut_include_dependencies) == 0
@@ -278,5 +278,7 @@ def test_directory_counts_as_linked_through_a_target_built_in_it(tmp_path):
     (module / "CMakeLists.txt").write_text("")
     assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) != 0
     with open(cache / "build.ninja", "a") as handle:
-        handle.write("build cmake_object_order_depends_target_Svc_Dev: phony || cmake_object_order_depends_target_Fw_Com_Impl\n")
+        handle.write(
+            "build cmake_object_order_depends_target_Svc_Dev: phony || cmake_object_order_depends_target_Fw_Com_Impl\n"
+        )
     assert check_include_dependencies.main(["--module", str(module), "--build-cache", str(cache)]) == 0

@@ -191,9 +191,7 @@ def _apply(module, findings, **kw):
 def test_nextline_with_check_and_reason_suppresses_only_that_finding(tmp_path):
     module = _module(
         tmp_path,
-        "// NOLINTNEXTLINE(fprime-magic-numbers): value fixed by CCSDS 133.0-B-2\n"
-        "int a = 1234;\n"
-        "int b = 1234;\n",
+        "// NOLINTNEXTLINE(fprime-magic-numbers): value fixed by CCSDS 133.0-B-2\nint a = 1234;\nint b = 1234;\n",
     )
     standing, suppressed, issues = _apply(
         module, [("fprime-magic-numbers", 2), ("fprime-loop-bounds", 2), ("fprime-magic-numbers", 3)]
@@ -204,7 +202,9 @@ def test_nextline_with_check_and_reason_suppresses_only_that_finding(tmp_path):
 
 
 def test_nextline_may_name_several_checks(tmp_path):
-    module = _module(tmp_path, "// NOLINTNEXTLINE(fprime-magic-numbers, fprime-loop-bounds): bounded by table size\nx;\n")
+    module = _module(
+        tmp_path, "// NOLINTNEXTLINE(fprime-magic-numbers, fprime-loop-bounds): bounded by table size\nx;\n"
+    )
     standing, suppressed, issues = _apply(module, [("fprime-magic-numbers", 2), ("fprime-loop-bounds", 2)])
     assert standing == [] and issues == [] and len(suppressed) == 2
 
@@ -380,7 +380,9 @@ def test_end_to_end_with_the_real_plugin(tmp_path):
     )
     source = module / "A.cpp"
     compdb = tmp_path / "compile_commands.json"
-    compdb.write_text(json.dumps([{"directory": str(tmp_path), "command": f"clang++ -c {source}", "file": str(source)}]))
+    compdb.write_text(
+        json.dumps([{"directory": str(tmp_path), "command": f"clang++ -c {source}", "file": str(source)}])
+    )
     work = tmp_path / "work"
     work.mkdir()
     sarif = json.loads(ct.analyze(tmp_path, module, work, compile_commands=compdb).read_text())
@@ -491,21 +493,23 @@ def test_only_a_line_comment_is_a_directive(tmp_path):
 
 
 def test_comment_spans_skip_literals():
-    text = 'a = "//x"; // one\nb = \'"\'; /* two\n three */ c = 1\'000; // four\n'
+    text = "a = \"//x\"; // one\nb = '\"'; /* two\n three */ c = 1'000; // four\n"
     spans = ct.comment_spans(text)
     got = {n: [(text.split("\n")[n - 1][s:e], k) for s, e, k in v] for n, v in spans.items()}
     assert got == {1: [("// one", "line")], 2: [("/* two", "block")], 3: [(" three */", "block"), ("// four", "line")]}
 
 
 def test_comment_spans_prefixed_character_literal():
-    text = 'g(L\'a\', \'"\', "// NOLINTNEXTLINE(fprime-magic-numbers): value fixed by the standard"); // real\n'
+    text = "g(L'a', '\"', \"// NOLINTNEXTLINE(fprime-magic-numbers): value fixed by the standard\"); // real\n"
     spans = ct.comment_spans(text)
     assert [(text[s:e], k) for s, e, k in spans[1]] == [("// real", "line")]
 
 
 def test_header_reached_through_symlink_and_dotdot(tmp_path):
     # Mod/link -> ../Far/Deep, so "Mod/link/../M.hpp" is Far/M.hpp, not Mod/M.hpp
-    files = {"Mod/A.cpp": '#include "Mod/link/../M.hpp"\nlong f(long x, long y) {\n    long a = ADD(x, y);\n    return a;\n}\n'}
+    files = {
+        "Mod/A.cpp": '#include "Mod/link/../M.hpp"\nlong f(long x, long y) {\n    long a = ADD(x, y);\n    return a;\n}\n'
+    }
 
     def run(root, header):
         (root / "Far" / "Deep").mkdir(parents=True)
@@ -523,7 +527,9 @@ def test_include_scan_falls_back_to_clang_and_reports_a_scan_it_cannot_do(tmp_pa
     (tmp_path / "H.hpp").write_text("int h;\n")
     src.write_text('#include "H.hpp"\n')
     compdb = tmp_path / "compile_commands.json"
-    compdb.write_text(json.dumps([{"directory": str(tmp_path), "command": f"no-such-cross-g++ -c {src}", "file": str(src)}]))
+    compdb.write_text(
+        json.dumps([{"directory": str(tmp_path), "command": f"no-such-cross-g++ -c {src}", "file": str(src)}])
+    )
     failures = []
     assert ct.included_files(compdb, [src], failures=failures) == [src] and failures == [src]
     clang = ct._clang_beside("clang-tidy")
@@ -546,7 +552,9 @@ def test_failed_include_scan_is_a_sarif_notification(tmp_path, monkeypatch):
     src = module / "A.cpp"
     src.write_text("long f(long x) { return x + 1234; }\n")
     compdb = tmp_path / "compile_commands.json"
-    compdb.write_text(json.dumps([{"directory": str(tmp_path), "command": f"no-such-cross-g++ -c {src}", "file": str(src)}]))
+    compdb.write_text(
+        json.dumps([{"directory": str(tmp_path), "command": f"no-such-cross-g++ -c {src}", "file": str(src)}])
+    )
     work = tmp_path / "work"
     work.mkdir()
     sarif = json.loads(ct.analyze(tmp_path, module, work, compile_commands=compdb).read_text())
@@ -562,7 +570,9 @@ def test_header_chosen_by_ifdef_clang_is_scanned(tmp_path):
     plain = "#define ADD(a, b) ((a) + (b))\n"
 
     def run(root, clang_header):
-        return _analyze(root, {"Mod/A.cpp": source, "Ext/Mclang.hpp": clang_header, "Ext/Mgcc.hpp": plain}, compiler="g++")
+        return _analyze(
+            root, {"Mod/A.cpp": source, "Ext/Mclang.hpp": clang_header, "Ext/Mgcc.hpp": plain}, compiler="g++"
+        )
 
     baseline, _ = run(tmp_path / "a", plain)
     found, suppressed = run(tmp_path / "b", "#define ADD(a, b) ((a) + (b)) // NOLINT\n")

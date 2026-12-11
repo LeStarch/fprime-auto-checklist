@@ -1,4 +1,5 @@
 """SDD tier grading: where the introduction may sit."""
+
 from fprime_auto_checklist.checks.check_sdd import SddThresholds, grade_sdd
 
 PROSE = "This component does a thing for its callers and reports what it did in some detail every time it runs. "
