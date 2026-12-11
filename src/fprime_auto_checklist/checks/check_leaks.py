@@ -73,8 +73,34 @@ def leak_environment(base=None) -> dict:
     env = dict(os.environ if base is None else base)
     forced = "detect_leaks=1:leak_check_at_exit=1:exitcode=" + _LSAN_EXIT
     for name in ("ASAN_OPTIONS", "LSAN_OPTIONS"):
-        env[name] = ":".join(part for part in (env.get(name, "").strip(":"), forced) if part)
+        env[name] = ":".join(part for part in (_without(env.get(name, ""), _DROPPED), forced) if part)
     return env
+
+
+# Inherited options that hide a leak: a suppression file may hold ``leak:*``, and an included
+# options file may hold anything.
+_DROPPED = ("suppressions", "print_suppressions", "include", "include_if_exists")
+
+
+def _without(options: str, names) -> str:
+    """Sanitizer option string ``options`` with every setting of ``names`` removed.
+
+    The runtime separates settings by ``:``, ``,`` or white space and lets a value be quoted
+    (``suppressions='a file'``), so the string is split with those rules, not on ``:`` alone.
+    A string that cannot be split that way (an open quote) is dropped whole.
+    """
+    kept, position = [], 0
+    setting = re.compile(r"""[\s:,]*([^\s:,='"]+)(?:=('[^']*'|"[^"]*"|[^\s:,'"]*))?""")
+    while position < len(options):
+        match = setting.match(options, position)
+        if not match or match.end() == position:
+            if options[position:].strip(" \t\r\n:,"):
+                return ""
+            break
+        position = match.end()
+        if match.group(1) not in names:
+            kept.append(match.group(0).lstrip(" \t\r\n:,"))
+    return ":".join(kept)
 
 
 def judge(module: Path, returncode: int, output: str):

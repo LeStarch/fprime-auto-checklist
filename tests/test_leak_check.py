@@ -203,3 +203,37 @@ def test_instrumented_copy_in_another_cache_does_not_vouch_for_a_plain_one(proje
     _, record, _ = run(PASSED, 0, instrumented=False)
     assert record["status"] == "skip" and "could not detect a leak" in record["detail"]
     assert check_leaks.judge(module, 0, HEADER + PASSED)[1] is not None
+
+
+@pytest.mark.parametrize("variable", ["ASAN_OPTIONS", "LSAN_OPTIONS"])
+@pytest.mark.parametrize(
+    "inherited",
+    [
+        "suppressions=/tmp/all.supp",
+        "verbosity=1:suppressions=/tmp/all.supp:print_suppressions=0",
+        "suppressions='/tmp/a b:c.supp' verbosity=1",
+        'verbosity=1,suppressions="/tmp/all.supp",print_suppressions=1',
+        "verbosity=1 suppressions=/tmp/all.supp",
+        "suppressions=/tmp/one.supp:suppressions=/tmp/two.supp:verbosity=1",
+        "verbosity=1:suppressions='/tmp/open",
+        "include=/tmp/more.supp:verbosity=1",
+        "include_if_exists=/tmp/more.supp",
+    ],
+)
+def test_inherited_leak_suppressions_are_dropped(project, monkeypatch, variable, inherited):
+    """Review round 4, row 7: a suppression file holding ``leak:*`` must not reach the test."""
+    _, run = project
+    monkeypatch.setenv(variable, inherited)
+    _, _, call = run(PASSED, 0)
+    for options in (call["asan"], call["lsan"]):
+        assert "suppressions" not in options and ".supp" not in options and "/tmp" not in options
+        assert _last(options, "detect_leaks") == "1"
+    key = "asan" if variable == "ASAN_OPTIONS" else "lsan"
+    assert ("verbosity=1" in call[key]) == ("verbosity=1" in inherited and "open" not in inherited)
+
+
+def test_other_inherited_options_are_kept(project, monkeypatch):
+    _, run = project
+    monkeypatch.setenv("ASAN_OPTIONS", "verbosity=1:malloc_context_size=5,strict_string_checks=1 color=never")
+    _, _, call = run(PASSED, 0)
+    assert call["asan"].startswith("verbosity=1:malloc_context_size=5:strict_string_checks=1:color=never:detect_leaks=1")
