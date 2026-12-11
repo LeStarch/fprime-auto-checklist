@@ -36,3 +36,7 @@
 +244 counter stepped twice in the for-increment (`i++, i++`); CodeQL only asks that an increment exists
 +246 while counter stepped twice in the body; CodeQL only asks that an increment exists
 +248 while counter with a conditional extra step after its step; CodeQL only asks that an increment exists
++264 backward `goto` in the body repeats it without the loop condition; CodeQL only asks for a bound and a step
++265 `goto` in the loop body; CodeQL only asks for a bound and a step
++268 label in the loop body, entered from outside the loop; CodeQL only asks for a bound and a step
++273 `case` of an enclosing `switch` inside the loop body; CodeQL only asks for a bound and a step

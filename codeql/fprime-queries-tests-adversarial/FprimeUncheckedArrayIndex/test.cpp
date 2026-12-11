@@ -450,3 +450,43 @@ struct Db {
   }
 };
 } // namespace round2
+namespace round3 {
+bool rng();
+const U32 N = 4;
+struct Jumps {
+  U32 m_n[4];
+  U32 backward() {
+    U32 n = 0;
+    while (rng() && (n < N - 2)) { n++; again: n++; if (rng()) { goto again; } }
+    return m_n[n]; // BAD: the goto repeats the step without the condition
+  }
+  U32 label() {
+    U32 n = 0;
+    while (rng() && (n < N - 1)) { again: n++; }
+    if (rng() && n < 100) { goto again; }
+    return m_n[n]; // BAD: the loop body is entered from outside
+  }
+  U32 duff(U32 k) {
+    U32 n = 0;
+    switch (k) {
+      default:
+        while (rng() && (n < N - 1)) {
+          case 1: n++;
+        }
+    }
+    return m_n[n]; // BAD: a case label enters the loop body past the condition
+  }
+  U32 plain() {
+    U32 n = 0;
+    while (rng() && (n < N - 1)) { n++; }
+    return m_n[n]; // ok: one step under the condition
+  }
+  U32 switchInside(U32 k) {
+    U32 n = 0;
+    while (rng() && (n < N - 1)) {
+      switch (k) { case 1: n++; break; default: break; }
+    }
+    return m_n[n]; // ok: the switch is inside the loop; it can only skip the step
+  }
+};
+} // namespace round3

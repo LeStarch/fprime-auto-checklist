@@ -256,3 +256,29 @@ void steps(bool c) {
   for (U32 i = 0; i < 10;) { use(i); i++; } // ok: stepped in the body only
 }
 } // namespace round2
+namespace round3 {
+bool rng();
+void use(U32);
+void jumps(U32 k) {
+  U32 a = 0;
+  while (a < 10) { a++; again: use(a); if (rng()) { goto again; } } // BAD: a backward goto repeats the body without the condition
+  for (U32 i = 0; i < 10; i++) { if (rng()) { goto out; } } // BAD: a goto in the body
+  out:
+  U32 b = 0;
+  while (b < 10) { entry: b++; } // BAD: a label lets the body be entered from outside
+  if (rng()) { goto entry; }
+  U32 c = 0;
+  switch (k) {
+    default:
+      while (c < 10) { // BAD: a case label enters the body past the condition
+        case 1: c++;
+      }
+  }
+  for (U32 i = 0; i < 10; i++) { // ok: the switch is inside the loop
+    switch (k) { case 1: use(i); break; default: break; }
+  }
+  U32 d = 0;
+  while (d < 10) { d++; } // ok
+  if (rng()) { goto out; }
+}
+} // namespace round3

@@ -41,6 +41,32 @@ template <typename NodeT> void collect(const Stmt *S, llvm::SmallVectorImpl<cons
     collect<NodeT>(C, Out);
 }
 
+
+// The loop can be entered, or part of its body repeated, without its condition being tested:
+// it holds a label or a `goto`, or a `case` of a `switch` that encloses it.  What the condition
+// says about a counter then does not hold for every pass.
+bool jumpsPastCondition(const Stmt *Loop) {
+  llvm::SmallVector<const LabelStmt *, 2> Labels;
+  llvm::SmallVector<const GotoStmt *, 2> Gotos;
+  llvm::SmallVector<const IndirectGotoStmt *, 2> Computed;
+  llvm::SmallVector<const SwitchCase *, 8> Cases;
+  llvm::SmallVector<const SwitchStmt *, 4> Switches;
+  collect<LabelStmt>(Loop, Labels);
+  collect<GotoStmt>(Loop, Gotos);
+  collect<IndirectGotoStmt>(Loop, Computed);
+  if (!Labels.empty() || !Gotos.empty() || !Computed.empty())
+    return true;
+  collect<SwitchCase>(Loop, Cases);
+  collect<SwitchStmt>(Loop, Switches);
+  llvm::SmallPtrSet<const SwitchCase *, 8> Inner;
+  for (const SwitchStmt *Sw : Switches)
+    for (const SwitchCase *SC = Sw->getSwitchCaseList(); SC; SC = SC->getNextSwitchCase())
+      Inner.insert(SC);
+  for (const SwitchCase *SC : Cases)
+    if (!Inner.count(SC))
+      return true;
+  return false;
+}
 } // namespace
 
 // cpp/fprime/division-guard (integer) and cpp/fprime/float-division-guard
@@ -417,7 +443,9 @@ private:
   // (c) `arr[n]` after a loop that holds `n` under a constant: `n` starts at a constant, is
   // changed nowhere but by `++`/`+= 1` in that loop (not in a loop nested in it), and the loop
   // condition requires `n < B` (or `n <= B`) before every pass, so `n` never exceeds B - 1 plus
-  // the number of increments in one pass; that must be a position of the array.
+  // the number of increments in one pass; that must be a position of the array.  A loop holding
+  // a label, a `goto` or a `case` of an enclosing `switch` proves nothing: a pass can then start,
+  // or repeat a step, without the condition.
   static bool loopBounded(const ValueDecl *V, const ArraySubscriptExpr *AE, const FunctionDecl *Fn, ASTContext &Ctx) {
     const auto *N = dyn_cast<VarDecl>(V);
     llvm::APInt Size;
@@ -436,7 +464,7 @@ private:
         continue; // the access must follow the loop
       const Expr *Cond = isa<ForStmt>(Loop) ? cast<ForStmt>(Loop)->getCond() : cast<WhileStmt>(Loop)->getCond();
       int64_t Most = 0; // the largest value `n` can have when a pass starts
-      if (!Cond || !heldUnder(Cond, N, Ctx, Most))
+      if (!Cond || !heldUnder(Cond, N, Ctx, Most) || jumpsPastCondition(Loop))
         continue;
       // Every mention of `n` in the function is a read, or an increment by one in this loop.
       llvm::SmallVector<const DeclRefExpr *, 16> Refs;
@@ -906,6 +934,11 @@ public:
     }
     if (!AnyBound) {
       diag(Loop->getBeginLoc(), "This loop does not have a fixed bound.");
+      return;
+    }
+    if (jumpsPastCondition(Loop)) {
+      diag(Loop->getBeginLoc(), "This loop holds a label, a goto or a case of an enclosing switch, so a pass can start or "
+                                "repeat without its condition: its bound is not shown to hold.");
       return;
     }
     bool Safe = false;

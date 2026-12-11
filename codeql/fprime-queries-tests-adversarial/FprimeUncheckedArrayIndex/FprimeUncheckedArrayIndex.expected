@@ -73,3 +73,8 @@
 | test.cpp:441:12:441:21 | access to array | Index e is not checked against the array bounds before this access. |
 | test.cpp:445:12:445:21 | access to array | Index e is not checked against the array bounds before this access. |
 | test.cpp:449:12:449:21 | access to array | Index e is not checked against the array bounds before this access. |
+| test.cpp:461:12:461:17 | access to array | Index n is not checked against the array bounds before this access. |
+| test.cpp:467:12:467:17 | access to array | Index n is not checked against the array bounds before this access. |
+| test.cpp:477:12:477:17 | access to array | Index n is not checked against the array bounds before this access. |
+| test.cpp:482:12:482:17 | access to array | Index n is not checked against the array bounds before this access. |
+| test.cpp:489:12:489:17 | access to array | Index n is not checked against the array bounds before this access. |
