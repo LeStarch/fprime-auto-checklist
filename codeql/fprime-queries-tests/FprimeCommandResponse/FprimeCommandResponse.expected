@@ -5,3 +5,6 @@
 | test.cpp:98:10:98:30 | EVENT_ONLY_cmdHandler | Command handler EVENT_ONLY_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
 | test.cpp:107:10:107:34 | DROPPED_RECORD_cmdHandler | Command handler DROPPED_RECORD_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
 | test.cpp:110:10:110:31 | SAME_MEMBER_cmdHandler | Command handler SAME_MEMBER_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:165:10:165:27 | SM_HALF_cmdHandler | Command handler SM_HALF_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:172:10:172:31 | SM_NOT_SENT_cmdHandler | Command handler SM_NOT_SENT_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |
+| test.cpp:181:10:181:32 | SM_SOMETIMES_cmdHandler | Command handler SM_SOMETIMES_cmdHandler has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into member variables or a request for a deferred response. |

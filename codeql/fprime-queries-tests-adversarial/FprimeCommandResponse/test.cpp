@@ -89,4 +89,17 @@ struct Comp {
   void BT_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Pair p(opCode, cmdSeq); p.touch(); } // flagged: method on the record, not sent
 #define MY_ASSERT(cond) FW_ASSERT(cond)
   void BU_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { if (m_busy) { MY_ASSERT(0); return; } cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } // ok: expands to FW_ASSERT
+  struct Sig { Sig(); void set_o(FwOpcodeType o); void set_s(U32 s); void set(FwOpcodeType o, U32 s); FwOpcodeType m_o; U32 m_s; };
+  void sm_sendSignal_go(const Sig& s); void sm_sendSignal_stop(); void log_WARNING_LO_Sig(const Sig& s); Sig m_sig;
+  void CA_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.set_o(opCode); s.set_s(cmdSeq); sm_sendSignal_go(s); } // ok: filled by setters, sent to the state machine
+  void CB_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.set(static_cast<FwOpcodeType>(opCode), cmdSeq); this->sm_sendSignal_go(s); } // ok: one setter, cast argument
+  void CC_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.set_o(opCode); s.set_s(cmdSeq); Sig t; sm_sendSignal_go(t); } // flagged: another record is sent
+  void CD_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.set_o(opCode); s.set_o(cmdSeq); sm_sendSignal_go(s); } // ok: both given (which setter is not judged)
+  void CE_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.set_o(opCode); s.set_s(cmdSeq); log_WARNING_LO_Sig(s); } // flagged: event only
+  void CF_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.set_o(opCode); s.set_s(cmdSeq); sm_sendSignal_stop(); } // flagged: signal without the record
+  void CG_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.m_o = opCode; s.set_s(cmdSeq); if (m_busy) { sm_sendSignal_go(s); return; } sm_sendSignal_go(s); } // ok: field and setter, sent on both paths
+  void CH_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.set_o(opCode); m_sig.set_s(cmdSeq); sm_sendSignal_go(s); } // flagged: cmdSeq went to another record
+  void CI_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.set_o(opCode); s.set_s(cmdSeq); Sig t = s; sm_sendSignal_go(t); } // ok: copy of the filled record sent
+  void CJ_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Pair p(0, 0); p = Pair(opCode, cmdSeq); queueP(p); } // ok: record assigned to a local, sent
+  void CK_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Sig s; s.set_o(opCode + 1); s.set_s(cmdSeq); sm_sendSignal_go(s); } // flagged: not the opcode itself
 };

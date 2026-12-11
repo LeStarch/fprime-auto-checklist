@@ -164,8 +164,10 @@ template-instantiation literals at the template's line (`magic-numbers`).  A lit
 the whole array subscript (`a[14]`) is not a magic number; `a[n + 14]` is.
 
 `command-response` accepts a handler that responds on every path, stores the
-opcode and sequence number in two members, or passes a record built from both
-to a call or stores it in a member.  It shows that the pair leaves the handler,
+opcode and sequence number in two members, or passes a record holding both
+to a call (such as a state machine `sendSignal`) or stores it in a member.  The
+record may be built from both, or be a local filled in with both by setters or
+field assignments before it is passed on.  It shows that the pair leaves the handler,
 not that a response is later sent: a callee that drops the record, or members
 that are never read back, are not detected.  A pair stored in an array slot
 (`m_slots[i].m_op = opCode`) or passed by pointer is reported although it is kept.

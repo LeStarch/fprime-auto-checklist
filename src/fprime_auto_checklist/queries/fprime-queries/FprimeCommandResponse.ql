@@ -97,10 +97,52 @@ predicate thisField(Expr e) {
 }
 
 /**
+ * Holds if local record `v` of `h` is given parameter `p`: `p` is an argument
+ * of a member function called on `v` (a setter), or is assigned to a field of
+ * `v`.
+ */
+predicate localRecordGiven(CmdHandler h, LocalVariable v, Parameter p) {
+  v.getFunction() = h and
+  p = h.getAParameter() and
+  (
+    exists(FunctionCall c |
+      c.getQualifier() = v.getAnAccess() and
+      c.getAnArgument() = p.getAnAccess() and
+      not c.getTarget() instanceof Operator
+    )
+    or
+    exists(Assignment a |
+      a.getLValue().(FieldAccess).getQualifier() = v.getAnAccess() and
+      a.getRValue() = p.getAnAccess()
+    )
+  )
+}
+
+/**
+ * Holds if local record `v` of `h` is filled in after it is declared with both
+ * the opcode and the sequence number: each is given to `v` by a setter or a
+ * field assignment, or a request record is assigned to `v` as a whole.
+ */
+predicate filledLocalRecord(CmdHandler h, LocalVariable v) {
+  localRecordGiven(h, v, h.getOpCodeParameter()) and
+  localRecordGiven(h, v, h.getCmdSeqParameter())
+  or
+  exists(Assignment a | a.getLValue() = v.getAnAccess() and requestValue(h, a.getRValue()))
+  or
+  exists(FunctionCall c |
+    c.getTarget().hasName("operator=") and
+    c.getQualifier() = v.getAnAccess() and
+    requestValue(h, c.getArgument(0))
+  )
+}
+
+/**
  * Holds if `e`, as a whole, is a request record holding both the opcode and
  * the sequence number of `h`: a record built from the two parameters
  * (constructor or braces), a record built around such a record, or a local
- * variable initialized with one. A field read from a record is not.
+ * variable initialized with one or filled in with both (as when a record is
+ * populated before it is sent to a state machine as signal data). A field
+ * read from a record is not.
  */
 predicate requestValue(CmdHandler h, Expr e) {
   e.getEnclosingFunction() = h and
@@ -119,7 +161,9 @@ predicate requestValue(CmdHandler h, Expr e) {
       requestValue(h, l.getAFieldExpr(_))
     )
     or
-    exists(LocalVariable v | e = v.getAnAccess() | requestValue(h, v.getInitializer().getExpr()))
+    exists(LocalVariable v | e = v.getAnAccess() |
+      requestValue(h, v.getInitializer().getExpr()) or filledLocalRecord(h, v)
+    )
   )
 }
 

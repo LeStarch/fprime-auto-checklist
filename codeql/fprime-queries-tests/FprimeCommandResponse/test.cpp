@@ -121,11 +121,87 @@ class Component {
     // Compliant: the request record is stored in a member.
     void STORED_RECORD_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { this->m_request = Request(opCode, cmdSeq); }
 
+    // Compliant: a state machine signal carries the request record, here
+    // nested in the signal's data.
+    void SM_NESTED_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        this->controller_sendSignal_run(RunRequest(Request(opCode, cmdSeq), true));
+    }
+
+    // Compliant: the request record is filled in by setters and then sent to
+    // a state machine.
+    void SM_SETTERS_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        Request request;
+        request.set_opCode(opCode);
+        request.set_cmdSeq(cmdSeq);
+        this->controller_sendSignal_cancel(request);
+    }
+
+    // Compliant: the request record is filled in by one setter and then sent
+    // to a state machine.
+    void SM_SET_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        Request request;
+        request.set(opCode, cmdSeq);
+        this->controller_sendSignal_cancel(request);
+    }
+
+    // Compliant: the request record is assigned to a local and then sent to a
+    // state machine.
+    void SM_ASSIGNED_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        Request request;
+        request = Request(opCode, cmdSeq);
+        this->controller_sendSignal_cancel(request);
+    }
+
+    // Compliant: the fields of a local request record are assigned and the
+    // record is then sent to a state machine.
+    void SM_FIELDS_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        Request request;
+        request.m_opCode = opCode;
+        request.m_cmdSeq = cmdSeq;
+        this->controller_sendSignal_cancel(request);
+    }
+
+    // Violation: the record sent to the state machine holds the opcode only.
+    void SM_HALF_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        Request request;
+        request.set_opCode(opCode);
+        this->controller_sendSignal_cancel(request);
+    }
+
+    // Violation: the record is filled in but a signal without data is sent.
+    void SM_NOT_SENT_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        Request request;
+        request.set_opCode(opCode);
+        request.set_cmdSeq(cmdSeq);
+        this->controller_sendSignal_stop();
+    }
+
+    // Violation: the filled-in record is sent to the state machine on one
+    // branch only.
+    void SM_SOMETIMES_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
+        Request request;
+        request.set(opCode, cmdSeq);
+        if (this->m_busy) {
+            this->controller_sendSignal_cancel(request);
+        }
+    }
+
   private:
     struct Request {
         Request();
         Request(FwOpcodeType opCode, U32 cmdSeq);
+        void set(FwOpcodeType opCode, U32 cmdSeq);
+        void set_opCode(FwOpcodeType opCode);
+        void set_cmdSeq(U32 cmdSeq);
+        FwOpcodeType m_opCode;
+        U32 m_cmdSeq;
     };
+    struct RunRequest {
+        RunRequest(const Request& request, bool block);
+    };
+    void controller_sendSignal_run(const RunRequest& request);
+    void controller_sendSignal_cancel(const Request& request);
+    void controller_sendSignal_stop();
     void sendSignal(const Request& request);
     void log_WARNING_HI_Rejected(const Request& request);
     Request m_request;
