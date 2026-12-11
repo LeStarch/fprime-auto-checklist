@@ -278,6 +278,11 @@ private:
     if (!Index.Field->getIdentifier() || Index.Field->getName() != "e" || !ET->getDecl()->getIdentifier() ||
         ET->getDecl()->getName() != "T" || ET->getDecl()->getDeclContext() != Owner)
       return false;
+    // FPP shape alone can be hand-written with any `isValid()`.  The class must be autocode:
+    // declared in a file named `...Ac.hpp` (the file itself, not a name a `#line` gives it).
+    const SourceManager &SM = Ctx.getSourceManager();
+    if (!SM.getFilename(SM.getSpellingLoc(Owner->getLocation())).endswith("Ac.hpp"))
+      return false;
     bool Counted = false;
     for (const Decl *D : Owner->decls())
       if (const auto *ED = dyn_cast<EnumDecl>(D))

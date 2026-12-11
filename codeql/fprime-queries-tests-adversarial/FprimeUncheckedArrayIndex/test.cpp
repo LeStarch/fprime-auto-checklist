@@ -68,13 +68,13 @@ U32 afterCheck(U32 param) {
 // FPP enum validity, checked values reaching the index through a copy, loop-held indexes.
 namespace proven {
 typedef unsigned char U8;
-struct Slot { // the shape of an autocoded FPP enum
-  enum T { FIRST = 0, SECOND = 1, THIRD = 2 };
-  enum { NUM_CONSTANTS = 3 };
-  typedef U32 SerialType; // as autocoded: no narrower than the enum
-  bool isValid() const;
-  T e;
-};
+#include "SlotEnumAc.hpp" // struct Slot: the shape of an autocoded FPP enum, in a file named as autocode is
+//
+//
+//
+//
+//
+//
 struct Sparse { // explicit values: valid does not mean below NUM_CONSTANTS
   enum T { LOW = 1, HIGH = 40 };
   enum { NUM_CONSTANTS = 2 };
@@ -424,12 +424,12 @@ struct Borrowed { // `e` is another class's enum
   Outer::T e;
   bool isValid() const;
 };
-struct Fpp { // the generated shape
-  enum T { A, B, C };
-  enum { SERIALIZED_SIZE = 1, NUM_CONSTANTS = 3 };
-  T e;
-  bool isValid() const;
-};
+#include "FppEnumAc.hpp" // struct Fpp: the generated shape
+//
+//
+//
+//
+//
 struct Db {
   U32 m_arr[3];
   U32 msg(const Msg& m) {
@@ -490,3 +490,45 @@ struct Jumps {
   }
 };
 } // namespace round3
+namespace round4 {
+using proven::Slot;
+class Fake { // hand-written in the FPP shape: nothing says isValid() means in range
+ public:
+  enum T { A, B, C };
+  enum { NUM_CONSTANTS = 3 };
+  bool isValid() const { return true; }
+  T e;
+};
+#include "Spoof.hpp" // struct Spoof: the same, under a `#line` directive naming an Ac.hpp file
+struct Mine : public Slot { bool isValid() const { return true; } }; // hides the generated isValid()
+struct Db {
+  U32 m_arr[3];
+  Slot m_slots[2];
+  U32 fake(const Fake& m) {
+    FW_ASSERT(m.isValid());
+    return m_arr[m.e]; // BAD: the class is not autocode
+  }
+  U32 spoof(const Spoof& m) {
+    FW_ASSERT(m.isValid());
+    return m_arr[m.e]; // BAD: the file is not named Ac.hpp, whatever `#line` says
+  }
+  U32 mine(const Mine& m) {
+    FW_ASSERT(m.isValid());
+    return m_arr[m.e]; // BAD: the isValid() asserted is not the generated one
+  }
+  U32 aliased(Slot& s) {
+    Slot& r = s;
+    FW_ASSERT(s.isValid());
+    r.e = static_cast<Slot::T>(7);
+    return m_arr[s.e]; // BAD: changed through a reference after the assertion
+  }
+  U32 other(U32 i, U32 j) {
+    FW_ASSERT(m_slots[j].isValid());
+    return m_arr[m_slots[i].e]; // BAD: another element was asserted
+  }
+  U32 real(const Slot& s) {
+    FW_ASSERT(s.isValid());
+    return m_arr[s.e]; // ok: autocoded enum asserted valid
+  }
+};
+} // namespace round4

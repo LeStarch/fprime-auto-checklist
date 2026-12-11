@@ -224,7 +224,10 @@ UNCHECKED "coverage not measured" with what the coverage tools reported; it
 is never 0%.  A summary left by an earlier run is removed before the run.
 
 `unchecked-array-index` (clang-tidy) accepts three more proofs that an index
-is inside the array.  (a) `arr[x.e]` where `x` is an FPP enum object, an
+is inside the array.  (a) `arr[x.e]` where `x` is an FPP enum object (field
+`e` of the nested enum `T` of a class that declares `NUM_CONSTANTS` and is
+declared in a file named `*Ac.hpp`; a hand-written class of that shape is
+reported), an
 `FW_ASSERT(x.isValid())` comes before the access on every path, nothing in
 the function can change `x`, and every constant of the enum is a position of
 the array (an array sized by the enum's `NUM_CONSTANTS`).  (b) `arr[v]` where

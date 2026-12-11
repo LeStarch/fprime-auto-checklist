@@ -22,3 +22,4 @@
 -449 FPP enum (field `e` of nested `T`, NUM_CONSTANTS in the same class) asserted valid, in the round-2 shape tests; CodeQL has no enum-validity rule
 -482 index held under a constant by the condition of the loop that just ended, in the round-3 jump tests; CodeQL has no such rule
 -489 the same with a `switch` inside the loop, which can only skip the step; CodeQL has no such rule
+-531 FPP enum declared in an Ac.hpp file and asserted valid, in the round-4 provenance tests; CodeQL has no enum-validity rule
