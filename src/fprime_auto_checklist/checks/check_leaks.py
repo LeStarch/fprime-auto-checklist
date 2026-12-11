@@ -64,9 +64,16 @@ def ctest_results(output: str) -> Dict[str, dict]:
 
 
 def leak_environment(base=None) -> dict:
+    """The environment with leak detection forced on.
+
+    The sanitizer runtime takes the last setting of an option, and LSAN_OPTIONS after
+    ASAN_OPTIONS, so the forced settings go last in both: an inherited ``detect_leaks=0`` or
+    ``exitcode=0`` cannot switch the check off.
+    """
     env = dict(os.environ if base is None else base)
-    env["ASAN_OPTIONS"] = "detect_leaks=1:exitcode=" + _LSAN_EXIT + ":" + env.get("ASAN_OPTIONS", "")
-    env["LSAN_OPTIONS"] = "exitcode=" + _LSAN_EXIT + ":" + env.get("LSAN_OPTIONS", "")
+    forced = "detect_leaks=1:leak_check_at_exit=1:exitcode=" + _LSAN_EXIT
+    for name in ("ASAN_OPTIONS", "LSAN_OPTIONS"):
+        env[name] = ":".join(part for part in (env.get(name, "").strip(":"), forced) if part)
     return env
 
 
@@ -91,7 +98,10 @@ def judge(module: Path, returncode: int, output: str):
     if failures:
         return failures, None, ""
     unproven = [
-        name for name in results if not any(is_asan_instrumented(exe) for exe in test_executables(module, name))
+        name
+        for name in results
+        # Every build cache holding the test must be instrumented: which one ran is not known.
+        if not (exes := test_executables(module, name)) or not all(is_asan_instrumented(exe) for exe in exes)
     ]
     if unproven:
         return (

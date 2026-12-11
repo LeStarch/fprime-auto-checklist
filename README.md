@@ -201,12 +201,14 @@ iterator, and `it != other.end()`.  CodeQL reports all of these; the
 differences are listed in the fixture's `divergence.txt`.
 
 `U4` (leak check, `--build`) runs `fprime-util check` in the module
-directory with LeakSanitizer switched on (`ASAN_OPTIONS=detect_leaks=1`), so
+directory with LeakSanitizer switched on (`detect_leaks=1` placed last in
+`ASAN_OPTIONS` and `LSAN_OPTIONS`, so an inherited `detect_leaks=0` loses), so
 the tests, their names and their working directories are the ones CMake
 registered with CTest.  A leak or memory error the sanitizer reports is a
 failure; a unit test that fails without one is a failure reported as a test
 failure, not a leak; a run that could not have found a leak (no test ran, or
-a test executable is not an AddressSanitizer build) is UNCHECKED.  valgrind
+a test executable is not an AddressSanitizer build in every unit-test build
+cache that holds it) is UNCHECKED.  valgrind
 is no longer used.
 
 `U5` (coverage) reads the `coverage/summary.txt` that

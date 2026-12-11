@@ -66,6 +66,7 @@ def project(tmp_path, monkeypatch):
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.delenv("ASAN_OPTIONS", raising=False)
+    monkeypatch.delenv("LSAN_OPTIONS", raising=False)
 
     def run(output, code, executables=("Lib_Comp_ut_exe",), instrumented=True):
         (tmp_path / "output.txt").write_text(output)
@@ -174,3 +175,31 @@ def test_sanitizer_lines_and_instrumentation_probe(tmp_path):
     exe.write_bytes(b"\x7fELF__asan_init")
     assert check_leaks.is_asan_instrumented(exe) is True
     assert check_leaks.is_asan_instrumented(tmp_path / "missing") is False
+
+
+def _last(options: str, name: str) -> str:
+    """The value the sanitizer runtime uses: the last setting of the option."""
+    return [part.split("=", 1)[1] for part in options.split(":") if part.startswith(name + "=")][-1]
+
+
+@pytest.mark.parametrize("variable", ["ASAN_OPTIONS", "LSAN_OPTIONS"])
+def test_inherited_sanitizer_options_cannot_switch_leak_detection_off(project, monkeypatch, variable):
+    _, run = project
+    monkeypatch.setenv(variable, "detect_leaks=0:exitcode=0:leak_check_at_exit=0:verbosity=1:")
+    _, _, call = run(PASSED, 0)
+    for options in (call["asan"], call["lsan"]):
+        assert _last(options, "detect_leaks") == "1"
+        assert _last(options, "leak_check_at_exit") == "1"
+        assert _last(options, "exitcode") == "23"
+    key = "asan" if variable == "ASAN_OPTIONS" else "lsan"
+    assert "verbosity=1" in call[key] and "::" not in call[key]
+
+
+def test_instrumented_copy_in_another_cache_does_not_vouch_for_a_plain_one(project, tmp_path):
+    module, run = project
+    other = tmp_path / "build-fprime-automatic-other-ut" / "bin" / "Linux" / "Lib_Comp_ut_exe"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"\x7fELF__asan_init")
+    _, record, _ = run(PASSED, 0, instrumented=False)
+    assert record["status"] == "skip" and "could not detect a leak" in record["detail"]
+    assert check_leaks.judge(module, 0, HEADER + PASSED)[1] is not None
