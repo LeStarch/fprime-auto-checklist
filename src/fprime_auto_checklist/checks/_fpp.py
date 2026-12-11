@@ -28,6 +28,11 @@ from typing import Dict, List, Tuple
 
 _COMMENT_RE = re.compile(r"(#|@<|@)[^\n]*")
 _COMMAND_RE = re.compile(r"\b(?:async|sync|guarded)\s+command\s+(\w+)")
+# The parenthesized formal parameters of a command, and the names in them (``$name: Type``).
+_COMMAND_ARGS_RE = re.compile(r"\b(?:async|sync|guarded)\s+command\s+\w+\s*\(([^)]*)\)")
+_ARG_NAME_RE = re.compile(r"\$?(\w+)\s*:")
+# A string literal; a word such as "event" inside a format string is not a declaration.
+_STRING_RE = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"')
 _TELEMETRY_RE = re.compile(r"\btelemetry\s+(\w+)\s*:")
 _EVENT_RE = re.compile(r"\bevent\s+(?!port\b)(\w+)")
 _PARAM_RE = re.compile(r"\bparam\s+(\w+)\s*:")
@@ -70,6 +75,7 @@ class FppModel:
     """Names extracted from a module's FPP sources."""
 
     commands: List[str] = field(default_factory=list)
+    command_args: List[str] = field(default_factory=list)
     telemetry: List[str] = field(default_factory=list)
     events: List[str] = field(default_factory=list)
     parameters: List[str] = field(default_factory=list)
@@ -146,10 +152,13 @@ def _parse_state_machines(text: str) -> List[StateMachine]:
 
 def parse_fpp_text(text: str, model: FppModel) -> None:
     text = strip_comments(text)
-    model.commands.extend(_COMMAND_RE.findall(text))
-    model.telemetry.extend(_TELEMETRY_RE.findall(text))
-    model.events.extend(_EVENT_RE.findall(text))
-    model.parameters.extend(_PARAM_RE.findall(text))
+    names = _STRING_RE.sub('""', text)
+    model.commands.extend(_COMMAND_RE.findall(names))
+    for formals in _COMMAND_ARGS_RE.findall(names):
+        model.command_args.extend(_ARG_NAME_RE.findall(formals))
+    model.telemetry.extend(_TELEMETRY_RE.findall(names))
+    model.events.extend(_EVENT_RE.findall(names))
+    model.parameters.extend(_PARAM_RE.findall(names))
     model.records.extend(_PRODUCT_RECORD_RE.findall(text))
     for match in _CONTAINER_STMT_RE.finditer(text):
         model.containers.append(

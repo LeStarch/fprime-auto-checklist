@@ -148,3 +148,28 @@ def test_checklist_is_not_a_requirement_source(tmp_path):
     (docs / "sdd.md").write_text("# X\n")
     (docs / "checklist.md").write_text("# X\n")
     assert [p.name for p in _requirements.default_requirement_files(tmp_path)] == ["sdd.md"]
+
+
+def test_design_tables_with_an_id_and_a_requirements_trace_column_are_not_requirements(tmp_path):
+    reqs = _load(
+        tmp_path,
+        (
+            "## Requirements\n\n"
+            "| Name | Description | Verification |\n|---|---|---|\n"
+            "| BA-001 | The component shall X | Unit Test |\n\n"
+            "## Design\n\n"
+            "| Command | ID | Description | Arguments | Requirements |\n|---|---|---|---|---|\n"
+            "| `BA_SetMode` | 0 (0x0) | Set the mode | mode: OpState | BA-001 |\n\n"
+            "| Record | ID | Type | Description | Requirements |\n|---|---|---|---|---|\n"
+            "| `ComBufferRecord` | 0 | `U8 array` | Buffer | BA-001 |\n"
+        ),
+    )
+    assert [r.req_id for r in reqs] == ["BA-001"]
+
+
+def test_an_id_table_with_a_verification_column_is_still_requirements(tmp_path):
+    reqs = _load(
+        tmp_path,
+        ("| ID | Requirements | Verification |\n|---|---|---|\n| BA-002 | The component shall Y | Inspection |\n"),
+    )
+    assert [(r.req_id, r.verification) for r in reqs] == [("BA-002", "Inspection")]

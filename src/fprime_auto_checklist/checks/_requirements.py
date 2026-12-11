@@ -116,6 +116,16 @@ def _parse_markdown(path: Path) -> List[Requirement]:
             # table in that section is not read as requirements).
             id_col = _id_column(headers)
             named = _column_index(headers, "requirement") is not None
+            # A design table (commands, records, ...) has an "ID" column and a "Requirements"
+            # trace column: the IDs are opcodes or record ids, not requirements.
+            if (
+                named
+                and id_col is not None
+                and ver_col is None
+                and headers[id_col].strip().strip("*`").lower() == "id"
+                and not any("requirement" in h.lower() and h.strip().strip("*`").lower() != "requirements" for h in headers)
+            ):
+                named = False
             if not (id_col is not None and named) and in_req_section and desc_col is not None and ver_col is not None:
                 if id_col is None:
                     id_col = _id_column(headers, _ID_HEADERS_IN_SECTION)

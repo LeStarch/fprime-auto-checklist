@@ -39,14 +39,15 @@ def main(argv=None) -> int:
     elif args.assume_managed:
         skipped_reason = "priorities managed by framework (--assume-managed)"
 
-    knobs = model.commands + model.parameters
+    # A command, a command argument (``Dp($priority: U32)``) or a parameter can carry the priority.
+    knobs = model.commands + model.command_args + model.parameters
     generic_knob = any("priority" in knob.lower() for knob in knobs)
     failures = []
     if skipped_reason is None and not generic_knob:
         for container in model.containers:
             failures.append(
-                f"container '{container.name}' priority is not configurable: no command or "
-                f"parameter mentioning 'priority' found"
+                f"container '{container.name}' priority is not configurable: no command, command "
+                f"argument or parameter mentioning 'priority' found"
             )
 
     return finish(
