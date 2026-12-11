@@ -532,3 +532,54 @@ struct Db {
   }
 };
 } // namespace round4
+namespace round4loops { // attacks of our own on the loop-held index
+bool rng();
+struct Db {
+  U32 m_n[4];
+  U32 lambda() {
+    U32 n = 0;
+    while (rng() && (n < 3)) {
+      auto f = [&]() { n++; };
+      f();
+      f();
+      f();
+    }
+    return m_n[n]; // BAD: the one written step runs three times a pass
+  }
+  U32 doWhile() {
+    U32 n = 3;
+    do {
+      n++;
+    } while (rng() && (n < 3));
+    return m_n[n]; // BAD: the first pass is not guarded by the condition
+  }
+  U32 either() {
+    U32 n = 0;
+    while (rng() || (n < 3)) {
+      n++;
+    }
+    return m_n[n]; // not reported (main and CodeQL neither): the base rule takes any comparison of the index in a condition as its check; the loop proof refuses `||`
+  }
+  U32 inCondition() {
+    U32 n = 0;
+    while ((n++ < 3) && rng()) {
+      n++;
+    }
+    return m_n[n]; // not reported (main and CodeQL neither): same base rule; the loop proof refuses a step in the condition
+  }
+  U32 negated() {
+    U32 n = 0;
+    while (rng() && !(n < 3)) {
+      n++;
+    }
+    return m_n[n]; // BAD: the bound is negated
+  }
+  U32 plain() {
+    U32 n = 0;
+    while (rng() && (n < 3)) {
+      n++;
+    }
+    return m_n[n]; // ok: at most 3
+  }
+};
+} // namespace round4loops
