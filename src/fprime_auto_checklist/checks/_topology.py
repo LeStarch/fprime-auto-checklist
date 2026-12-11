@@ -343,20 +343,94 @@ def built_by(path: Path, root: Path, builds: Dict[Path, str]) -> Optional[str]:
     return None
 
 
-def _cmake_text(directory: Path) -> str:
+_CMAKE_FALSE = {"false", "0", "off", "no", "n", "ignore", "notfound", ""}
+_CMAKE_TRUE = {"true", "1", "on", "yes", "y"}
+_CMAKE_BRANCH_RE = re.compile(r"^\s*(if|elseif|else|endif)\s*\((.*)\)\s*$", re.IGNORECASE)
+_CMAKE_ADD_RE = re.compile(r"\b(add_fprime_subdirectory|add_subdirectory|include)\s*\(\s*(\"[^\"]*\"|[^\s)]+)", re.IGNORECASE)
+
+
+def _cmake_source(path: Path) -> str:
+    """The CMake file without comments and without the branches a constant condition turns
+    off (``if (FALSE) ... endif()``, the ``else()`` of ``if (TRUE)``)."""
     try:
-        text = (directory / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+    kept: List[str] = []
+    # One entry per open `if`: [this branch is live, a constant-true branch was already taken]
+    stack: List[List[bool]] = []
+    for line in (line.split("#", 1)[0] for line in text.splitlines()):
+        match = _CMAKE_BRANCH_RE.match(line)
+        if match:
+            keyword = match.group(1).lower()
+            condition = match.group(2).strip().strip('"').lower()
+            if keyword == "if":
+                stack.append([condition not in _CMAKE_FALSE, condition in _CMAKE_TRUE])
+            elif keyword == "endif":
+                if stack:
+                    stack.pop()
+            elif stack:
+                taken = stack[-1][1]
+                stack[-1] = [not taken and (keyword == "else" or condition not in _CMAKE_FALSE), taken]
+                stack[-1][1] = taken or (keyword == "elseif" and condition in _CMAKE_TRUE)
+            continue
+        if all(live for live, _ in stack):
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _cmake_text(directory: Path) -> str:
+    return _cmake_source(directory / "CMakeLists.txt")
+
+
+def cmake_reached(root: Path) -> Set[Path]:
+    """Directories whose ``CMakeLists.txt`` the build of project ``root`` reads: ``root`` and
+    what its CMake adds with ``add_fprime_subdirectory``/``add_subdirectory``, also from the
+    files it ``include``s, outside comments and turned-off branches.  A path written with a
+    variable other than the current or the project directory is not followed."""
+    root = root.resolve()
+    reached: Set[Path] = set()
+    files: Set[Path] = set()
+
+    def read(path: Path, project: Path) -> None:
+        if path in files or not path.is_file():
+            return
+        files.add(path)
+        if path.name == "CMakeLists.txt":
+            reached.add(path.parent)
+        for command, argument in _CMAKE_ADD_RE.findall(_cmake_source(path)):
+            argument = argument.strip('"')
+            for variable in ("CMAKE_CURRENT_LIST_DIR", "CMAKE_CURRENT_SOURCE_DIR"):
+                argument = argument.replace(f"${{{variable}}}", str(path.parent))
+            for variable in ("CMAKE_SOURCE_DIR", "PROJECT_SOURCE_DIR"):
+                argument = argument.replace(f"${{{variable}}}", str(project))
+            if "$" in argument:
+                continue
+            target = (path.parent / argument).resolve()
+            if command.lower() == "include":
+                read(target, project)
+            else:
+                read(target / "CMakeLists.txt", project)
+
+    read(root / "CMakeLists.txt", root)
+    return reached
 
 
 def registered(path: Path) -> bool:
-    """The FPP file is named, outside a comment, by the ``CMakeLists.txt`` beside it."""
+    """The FPP file is named, outside a comment or a turned-off branch, by the ``CMakeLists.txt`` beside it."""
     names = {path.name, f"./{path.name}"} | {
         f"${{{var}}}/{path.name}" for var in ("CMAKE_CURRENT_LIST_DIR", "CMAKE_CURRENT_SOURCE_DIR")
     }
     return any(token in names for token in re.split(r"[\s\"'();]+", _cmake_text(path.parent)))
+
+
+def _deployment_directory(top: Topology) -> Optional[Path]:
+    """The topology's directory, or the one above it, that registers a deployment with CMake."""
+    directory = top.path.resolve().parent
+    for candidate in (directory, directory.parent):
+        if _DEPLOYMENT_CMAKE_RE.search(_cmake_text(candidate)):
+            return candidate
+    return None
 
 
 def is_deployment(top: Topology, model: Model) -> bool:
@@ -364,8 +438,18 @@ def is_deployment(top: Topology, model: Model) -> bool:
     directory, or the one above it, registers a deployment with CMake."""
     if top.deployment or any(other.deployment for other in model.topologies.values()):
         return top.deployment
+    return _deployment_directory(top) is not None
+
+
+def in_project_build(top: Topology, root: Path, model: Model) -> bool:
+    """The build of the topology's project reads the ``CMakeLists.txt`` that registers the
+    topology and, where CMake is what makes it a deployment, the one that registers the deployment."""
     directory = top.path.resolve().parent
-    return any(_DEPLOYMENT_CMAKE_RE.search(_cmake_text(d)) for d in (directory, directory.parent))
+    reached = cmake_reached(_project_of(directory, root))
+    needed = [directory]
+    if not any(other.deployment for other in model.topologies.values()):
+        needed.append(_deployment_directory(top) or directory)
+    return all(d in reached for d in needed)
 
 
 def _ci_built(root: Path, module: Path, deployments: bool) -> List[str]:
@@ -380,6 +464,8 @@ def _ci_built(root: Path, module: Path, deployments: bool) -> List[str]:
         top = model.topologies[name]
         workflow = built_by(top.path, root, projects)
         if is_deployment(top, model) != deployments or workflow is None or not registered(top.path):
+            continue
+        if deployments and not in_project_build(top, root, model):
             continue
         kind = "deployment" if deployments else "topology"
         via = f" through {' -> '.join(chain[1:-1])}" if len(chain) > 2 else ""

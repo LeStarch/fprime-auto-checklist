@@ -58,6 +58,13 @@ def _repo(tmp_path: Path, workflow: str = _WORKFLOW) -> Path:
     (tmp_path / "Deployments" / "settings.ini").write_text("[fprime]\n")
     (top / "topology.fpp").write_text(_DEPLOYMENT)
     (top / "CMakeLists.txt").write_text('register_fprime_module(AUTOCODER_INPUTS "topology.fpp")\n')
+    (tmp_path / "Deployments" / "CMakeLists.txt").write_text(
+        'add_fprime_subdirectory("${CMAKE_CURRENT_LIST_DIR}/Dep/")\n'
+    )
+    (tmp_path / "Deployments" / "Dep" / "CMakeLists.txt").write_text(
+        'add_fprime_subdirectory("${CMAKE_CURRENT_LIST_DIR}/Top/")\n'
+    )
+    (tmp_path / "CMakeLists.txt").write_text("add_subdirectory(examples/Old)\n")
     # A topology in a project no workflow builds.
     local = tmp_path / "Scratch" / "Top"
     local.mkdir(parents=True)
@@ -182,6 +189,7 @@ def _old(repo: Path, cmake: str, keyword: str = "deployment topology") -> None:
         "module Old {\n  instance u: Svc.Unused base id 1\n  %s Old {\n    instance u\n  }\n}\n" % keyword
     )
     (top / "CMakeLists.txt").write_text(cmake)
+    (top.parent / "CMakeLists.txt").write_text("add_fprime_subdirectory(Top)\n")
 
 
 _REGISTERED = 'register_fprime_module(AUTOCODER_INPUTS "${CMAKE_CURRENT_LIST_DIR}/topology.fpp")\n'
@@ -248,9 +256,13 @@ def test_repository_without_the_deployment_keyword_reads_cmake_for_deployments(t
     dep.write_text(dep.read_text().replace("deployment topology", "topology"))
     _old(repo, _REGISTERED, keyword="topology")
     assert _c1(repo, "Unused", tmp_path)["status"] == "fail"  # a plain topology, no deployment registered
-    (repo / "examples" / "Old" / "CMakeLists.txt").write_text("# register_fprime_deployment(\n")
+    (repo / "examples" / "Old" / "CMakeLists.txt").write_text(
+        "add_fprime_subdirectory(Top)\n# register_fprime_deployment(\n"
+    )
     assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
-    (repo / "examples" / "Old" / "CMakeLists.txt").write_text("register_fprime_deployment(\n  SOURCES Main.cpp\n)\n")
+    (repo / "examples" / "Old" / "CMakeLists.txt").write_text(
+        "add_fprime_subdirectory(Top)\nregister_fprime_deployment(\n  SOURCES Main.cpp\n)\n"
+    )
     record = _c1(repo, "Unused", tmp_path)
     assert record["status"] == "pass" and "deployment Old.Old" in record["detail"]
     # With the keyword in use anywhere, only the keyword counts.
@@ -302,3 +314,60 @@ def test_disabled_or_non_ci_build_is_not_a_build(tmp_path):
         "jobs:\n  b:\n    defaults:\n      run:\n        working-directory: Deployments\n    steps:\n      - run: fprime-util build\n",
     )
     assert list(_topology.ci_projects(repo)) == [(repo / "Deployments").resolve()]
+
+
+# Review round 2, row 5: the registration must be one the project's build reads.
+_BUILD_ROOT = "jobs:\n  b:\n    steps:\n      - run: fprime-util build\n"
+
+
+def test_registration_in_a_turned_off_branch_does_not_count(tmp_path):
+    for name, cmake in {
+        "if-false": "if (FALSE)\n%s\nendif()\n",
+        "if-0": "if(0)\n%s\nendif()\n",
+        "else-of-true": "if (TRUE)\nelse()\n%s\nendif()\n",
+        "nested": "if (OFF)\n  if (UNIX)\n%s\n  endif()\nendif()\n",
+    }.items():
+        repo = _repo(tmp_path / name, _BUILD_ROOT)
+        _old(repo, cmake % _REGISTERED)
+        assert _c1(repo, "Unused", tmp_path)["status"] == "fail", name
+    for name, cmake in {
+        "condition": "if (UNIX)\n%s\nendif()\n",
+        "else-of-false": "if (FALSE)\nelse()\n%s\nendif()\n",
+        "after": "if (FALSE)\nendif()\n%s\n",
+    }.items():
+        repo = _repo(tmp_path / name, _BUILD_ROOT)
+        _old(repo, cmake % _REGISTERED)
+        assert _c1(repo, "Unused", tmp_path)["status"] == "pass", name
+
+
+def test_topology_directory_the_project_never_adds_does_not_count(tmp_path):
+    repo = _repo(tmp_path, _BUILD_ROOT)
+    _old(repo, _REGISTERED)
+    assert _c1(repo, "Unused", tmp_path)["status"] == "pass"
+    parent = repo / "examples" / "Old" / "CMakeLists.txt"
+    for text in (
+        "",
+        "# add_fprime_subdirectory(Top)\n",
+        "if (FALSE)\nadd_fprime_subdirectory(Top)\nendif()\n",
+        "add_fprime_subdirectory(${SOMEWHERE}/Top)\n",
+        "add_fprime_subdirectory(Other)\n",
+    ):
+        parent.write_text(text)
+        assert _c1(repo, "Unused", tmp_path)["status"] == "fail", text
+    parent.write_text('include("${CMAKE_CURRENT_LIST_DIR}/dirs.cmake")\n')
+    (parent.parent / "dirs.cmake").write_text('add_fprime_subdirectory("${CMAKE_CURRENT_LIST_DIR}/Top/")\n')
+    assert _c1(repo, "Unused", tmp_path)["status"] == "pass"
+    (repo / "CMakeLists.txt").write_text("")  # the project root no longer adds examples/Old
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
+
+
+def test_deployment_registered_in_a_turned_off_branch_is_not_a_deployment(tmp_path):
+    repo = _repo(tmp_path, _BUILD_ROOT)
+    dep = repo / "Deployments" / "Dep" / "Top" / "topology.fpp"
+    dep.write_text(dep.read_text().replace("deployment topology", "topology"))
+    _old(repo, _REGISTERED, keyword="topology")
+    parent = repo / "examples" / "Old" / "CMakeLists.txt"
+    parent.write_text("add_fprime_subdirectory(Top)\nif (FALSE)\nregister_fprime_deployment(\n)\nendif()\n")
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
+    parent.write_text("add_fprime_subdirectory(Top)\nregister_fprime_deployment(\n)\n")
+    assert _c1(repo, "Unused", tmp_path)["status"] == "pass"
