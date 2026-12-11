@@ -209,6 +209,12 @@ failure, not a leak; a run that could not have found a leak (no test ran, or
 a test executable is not an AddressSanitizer build) is UNCHECKED.  valgrind
 is no longer used.
 
+`U5` (coverage) reads the `coverage/summary.txt` that
+`fprime-util check --coverage` writes.  When the run exits 0 without writing
+one (gcov or gcovr failed), or a summary counts no lines, the row is
+UNCHECKED "coverage not measured" with what the coverage tools reported; it
+is never 0%.  A summary left by an earlier run is removed before the run.
+
 `unchecked-array-index` (clang-tidy) accepts three more proofs that an index
 is inside the array.  (a) `arr[x.e]` where `x` is an FPP enum object, an
 `FW_ASSERT(x.isValid())` comes before the access on every path, nothing in

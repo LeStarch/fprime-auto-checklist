@@ -1,0 +1,123 @@
+"""U5: coverage that was not produced is 'not measured' (UNCHECKED), never 0%."""
+
+import json
+import os
+import stat
+
+import pytest
+
+from fprime_auto_checklist.checks import check_coverage_threshold as cov
+
+TABLE = "File  Lines  Exec  Cover\nComp.cpp  {total}  {hit}  {pct}%\n----\nTOTAL  {total}  {hit}  {pct}%\n----\n"
+GCOV_CRASH = """[100%] Built target Lib_Comp_ut_exe
+(INFO) Reading coverage data...
+(ERROR) GCOV produced the following errors processing /proj/build/Comp.cpp.gcda:
+Exception was >>GCOV returncode was -11 (exited by signal).
+RuntimeError: GCOV produced the following errors processing /proj/build/Comp.cpp.gcda:
+"""
+
+
+@pytest.fixture
+def module(tmp_path, monkeypatch):
+    """A module whose ``fprime-util check --coverage`` behaves as the test dictates."""
+    comp = tmp_path / "Lib" / "Comp"
+    comp.mkdir(parents=True)
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir()
+    util = bindir / "fprime-util"
+    util.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        f"here = {str(tmp_path)!r}\n"
+        "assert sys.argv[1:] == ['check', '--coverage'], sys.argv\n"
+        "summary = os.path.join(here, 'summary.txt')\n"
+        "if os.path.exists(summary):\n"
+        "    os.makedirs('coverage', exist_ok=True)\n"
+        "    open(os.path.join('coverage', 'summary.txt'), 'w').write(open(summary).read())\n"
+        "sys.stdout.write(open(os.path.join(here, 'output.txt')).read())\n"
+        "sys.exit(int(open(os.path.join(here, 'exit.txt')).read()))\n"
+    )
+    gcovr = bindir / "gcovr"  # a bare gcovr would report 0 lines: it must not be consulted
+    gcovr.write_text(f"#!/bin/sh\ntouch {tmp_path}/gcovr-was-run\nexit 0\n")
+    for script in (util, gcovr):
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+
+    def run(output="", code=0, summary=None, extra=()):
+        (tmp_path / "output.txt").write_text(output)
+        (tmp_path / "exit.txt").write_text(str(code))
+        if summary is None:
+            (tmp_path / "summary.txt").unlink(missing_ok=True)
+        else:
+            (tmp_path / "summary.txt").write_text(summary)
+        records = tmp_path / "records.jsonl"
+        records.unlink(missing_ok=True)
+        code = cov.main(["--module", str(comp), "--json-output", str(records), *extra])
+        assert not (tmp_path / "gcovr-was-run").exists()
+        return code, json.loads(records.read_text())
+
+    return comp, run
+
+
+def test_no_summary_after_a_zero_exit_is_not_measured(module):
+    _, run = module
+    code, record = run(GCOV_CRASH, 0)
+    assert code == 0 and record["status"] == "skip" and record["failures"] == []
+    assert record["detail"].startswith("coverage not measured:")
+    assert "wrote no coverage/summary.txt" in record["detail"]
+    assert "GCOV returncode was -11" in record["detail"]
+    assert "0.00%" not in record["detail"]
+
+
+def test_a_summary_left_by_an_earlier_run_is_not_this_runs_coverage(module):
+    comp, run = module
+    (comp / "coverage").mkdir()
+    (comp / "coverage" / "summary.txt").write_text(TABLE.format(total=200, hit=190, pct=95))
+    code, record = run(GCOV_CRASH, 0)
+    assert record["status"] == "skip" and "not measured" in record["detail"]
+
+
+def test_a_summary_that_counts_no_lines_is_not_measured(module):
+    _, run = module
+    code, record = run("", 0, summary=TABLE.format(total=0, hit=0, pct=0))
+    assert record["status"] == "skip" and "holds no line count" in record["detail"]
+
+
+def test_measured_coverage_above_the_threshold_passes(module):
+    _, run = module
+    code, record = run("lines: 93.2% (3479 out of 3733)\n", 0, summary=TABLE.format(total=3733, hit=3479, pct=93))
+    assert code == 0 and record["status"] == "pass" and "93.20%" in record["detail"]
+
+
+def test_measured_coverage_below_the_threshold_still_fails(module):
+    _, run = module
+    code, record = run("", 0, summary=TABLE.format(total=200, hit=100, pct=50))
+    assert code == 1 and record["status"] == "fail" and "50.00% is below" in record["failures"][0]
+
+
+def test_measured_zero_percent_still_fails(module):
+    _, run = module
+    code, record = run("", 0, summary=TABLE.format(total=200, hit=0, pct=0))
+    assert code == 1 and record["status"] == "fail" and "0.00% is below" in record["failures"][0]
+
+
+def test_a_failing_check_run_is_a_failure(module):
+    _, run = module
+    code, record = run("[  FAILED  ] Comp.Nominal\n", 1)
+    assert code == 1 and "'fprime-util check --coverage' failed" in record["failures"][0]
+
+
+def test_existing_summaries_without_lines_are_not_measured(tmp_path):
+    records = tmp_path / "records.jsonl"
+    empty_txt = tmp_path / "summary.txt"
+    empty_txt.write_text("no coverage here\n")
+    assert cov.main(["--module", str(tmp_path), "--summary-txt", str(empty_txt), "--json-output", str(records)]) == 0
+    empty_json = tmp_path / "summary.json"
+    empty_json.write_text(json.dumps({"line_total": 0, "line_covered": 0, "line_percent": 0.0}))
+    assert cov.main(["--module", str(tmp_path), "--summary-json", str(empty_json), "--json-output", str(records)]) == 0
+    low_json = tmp_path / "low.json"
+    low_json.write_text(json.dumps({"line_total": 10, "line_covered": 1}))
+    assert cov.main(["--module", str(tmp_path), "--summary-json", str(low_json), "--json-output", str(records)]) == 1
+    first, second, third = (json.loads(row) for row in records.read_text().splitlines())
+    assert first["status"] == second["status"] == "skip" and third["status"] == "fail"
+    assert "not measured" in first["detail"] and "not measured" in second["detail"]
