@@ -44,3 +44,7 @@
 -360 iterator walk whose body calls an unseen const function of a class that holds no pointer; CodeQL sees no relational bound
 -366 iterator walk whose body uses a local object of a class that holds no pointer; CodeQL sees no relational bound
 -379 iterator walk whose body writes a local array and a scalar member and copies the element out; CodeQL sees no relational bound
++391 constant bound the U8 counter cannot reach (`i < 300`), so the loop never ends; CodeQL accepts any constant bound
++392 `i <= 255` on a U8 counter is always true; CodeQL accepts any constant bound
+-394 remainder by a constant that fits the counter (`p % 200`, U8 counter); CodeQL has no constant-cap rule
+-397 remainder by a constant that fits the counter (`p % 1000`, U32 counter); CodeQL has no constant-cap rule

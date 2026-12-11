@@ -109,3 +109,9 @@
 | test.cpp:377:5:377:99 | for(...;...;...) ... | This loop does not have a fixed bound. |
 | test.cpp:378:5:378:101 | for(...;...;...) ... | This loop does not have a fixed bound. |
 | test.cpp:379:5:379:127 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:388:3:388:48 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:389:3:389:51 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:390:3:390:61 | for(...;...;...) ... | The loop counter n is not always incremented in the loop body. |
+| test.cpp:393:3:393:51 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:394:3:394:47 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:397:3:397:48 | for(...;...;...) ... | This loop does not have a fixed bound. |

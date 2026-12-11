@@ -200,7 +200,8 @@ member object, a virtual call, and a function whose body is not visible
 (an autocoded base-class function such as `log_*` or `*_out`) are reported.  A
 bound that is a run-time value held under a compile-time constant is a bound:
 `FW_MIN(n, MAX)`, `(n < MAX) ? n : MAX`, `std::min(n, MAX)`, `n % MAX`,
-`n & MASK`, with `n` not written in the loop.  Still reported: a run-time
+`n & MASK`, with `n` not written in the loop and the cap (like any constant
+bound) a value the counter's type can hold: `U8 i; i < p % 1000` is reported.  Still reported: a run-time
 bound expression alone (`first + entry.count`, `(i + CHUNK) <= dataSize`,
 `i < list.getSize()`), a walk whose body changes the container or the
 iterator, and `it != other.end()`.  CodeQL reports all of these; the

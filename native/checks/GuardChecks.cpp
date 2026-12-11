@@ -928,7 +928,8 @@ public:
       bool LessOnLeft = Rel->getOpcode() == BO_LT || Rel->getOpcode() == BO_LE;
       const Expr *Lesser = (LessOnLeft ? Rel->getLHS() : Rel->getRHS())->IgnoreParenImpCasts();
       const Expr *Greater = (LessOnLeft ? Rel->getRHS() : Rel->getLHS())->IgnoreParenImpCasts();
-      if (const ValueDecl *V = accessedDecl(Lesser); V && validBound(Greater, Where)) {
+      bool OrEqual = Rel->getOpcode() == BO_LE || Rel->getOpcode() == BO_GE;
+      if (const ValueDecl *V = accessedDecl(Lesser); V && validBound(Greater, Where) && reaches(V, Greater, OrEqual, *R.Context)) {
         AnyBound = true;
         Counters.push_back({V, true});
       }
@@ -1600,6 +1601,45 @@ private:
       return (isConstantValue(A, Ctx) && stable(B, W)) || (isConstantValue(B, Ctx) && stable(A, W));
     }
     return false;
+  }
+
+  // The largest value the bound E can take, when a constant gives one: the constant itself,
+  // `K - 1` for `n % K`, `K` for `n & K` and for the lesser of `n` and `K`.
+  static bool most(const Expr *E, ASTContext &Ctx, llvm::APSInt &Out) {
+    E = E->IgnoreParenImpCasts();
+    Expr::EvalResult K;
+    const auto Constant = [&](const Expr *C) {
+      if (C->isValueDependent() || !C->getType()->isIntegralOrEnumerationType() || !C->EvaluateAsInt(K, Ctx))
+        return false;
+      Out = K.Val.getInt();
+      return true;
+    };
+    if (Constant(E))
+      return true;
+    if (const auto *CO = dyn_cast<ConditionalOperator>(E))
+      return Constant(CO->getTrueExpr()) || Constant(CO->getFalseExpr());
+    if (const auto *B = dyn_cast<BinaryOperator>(E)) {
+      if (B->getOpcode() == BO_Rem && Constant(B->getRHS())) {
+        --Out;
+        return true;
+      }
+      return B->getOpcode() == BO_And && (Constant(B->getRHS()) || Constant(B->getLHS()));
+    }
+    if (const auto *Call = dyn_cast<CallExpr>(E); Call && Call->getNumArgs() == 2)
+      return Constant(Call->getArg(0)->IgnoreImplicit()) || Constant(Call->getArg(1)->IgnoreImplicit());
+    return false;
+  }
+  // The integer counter V, counting up, can get past the bound: the largest value a constant
+  // lets the bound take is one V's type holds (`U8 i; i < p % 1000` never ends: i wraps at 255).
+  static bool reaches(const ValueDecl *V, const Expr *Bound, bool OrEqual, ASTContext &Ctx) {
+    llvm::APSInt Most;
+    QualType T = V->getType().getNonReferenceType();
+    if (!T->isIntegerType() || T->isEnumeralType() || T->isBooleanType() || !most(Bound, Ctx, Most))
+      return true;
+    llvm::APSInt Top = Ctx.MakeIntValue(0, T);
+    Top = llvm::APSInt::getMaxValue(Ctx.getIntWidth(T), T->isUnsignedIntegerType());
+    // `i < K` ends when i reaches K; `i <= K` when it reaches K + 1.
+    return llvm::APSInt::compareValues(Most, Top) < (OrEqual ? 0 : 1);
   }
 
   // Constant, const variable, variable the loop leaves alone, or a constant-capped value.

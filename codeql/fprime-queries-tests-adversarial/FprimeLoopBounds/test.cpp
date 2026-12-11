@@ -380,3 +380,20 @@ struct Comp {
   }
 };
 } // namespace round4
+namespace round4caps {
+typedef unsigned char U8c;
+typedef unsigned long long U64c;
+void use(U32);
+void fits(U64c p, U32 n) {
+  for (U8c i = 0; i < p % 1000; i++) { use(i); } // BAD: the counter cannot reach the cap
+  for (U8c i = 0; i < (n & 0x1FF); i++) { use(i); } // BAD: mask wider than the counter
+  for (U8c i = 0; i < ((n < 300) ? n : 300); i++) { use(i); } // BAD: lesser-of constant past the counter
+  for (U8c i = 0; i < 300; i++) { use(i); } // BAD: constant bound the counter cannot reach
+  for (U8c i = 0; i <= 255; i++) { use(i); } // BAD: always true for this counter
+  for (U8c i = 0; i <= (n & 0xFF); i++) { use(i); } // BAD: may be always true
+  for (U8c i = 0; i < p % 200; i++) { use(i); } // ok: the cap fits the counter
+  for (U8c i = 0; i < 255; i++) { use(i); } // ok
+  for (U8c i = 0; i <= 254; i++) { use(i); } // ok
+  for (U32 i = 0; i < p % 1000; i++) { use(i); } // ok
+}
+} // namespace round4caps
