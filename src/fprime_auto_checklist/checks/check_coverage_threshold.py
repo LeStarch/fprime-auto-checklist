@@ -20,18 +20,22 @@ from pathlib import Path
 
 from ._report import finish, make_parser
 
-_LINES_RE = re.compile(r"^lines:\s*([0-9.]+)%", re.MULTILINE)
+_LINES_RE = re.compile(r"^lines:\s*([0-9.]+)%(?:\s*\(\s*\d+\s+out\s+of\s+(\d+)\s*\))?", re.MULTILINE)
 _TOTAL_RE = re.compile(r"^TOTAL\s+(\d+)\s+(\d+)\s+(\d+)%", re.MULTILINE)
 
 
 def line_percent_txt(text: str):
     """Line percentage from gcovr text output: the ``--txt`` table's ``TOTAL lines exec cover%``
-    row (exact ratio) or a ``--print-summary`` ``lines: 98.7% (...)`` line."""
+    row (exact ratio) or a ``--print-summary`` ``lines: 98.7% (...)`` line; None when either counts no lines."""
     total = _TOTAL_RE.search(text)
     if total and int(total.group(1)) > 0:
         return round(100.0 * int(total.group(2)) / int(total.group(1)), 2)
+    if total:
+        return None
     match = _LINES_RE.search(text)
-    return float(match.group(1)) if match else None
+    if not match or (match.group(2) is not None and int(match.group(2)) == 0):
+        return None  # "lines: 0.0% (0 out of 0)": nothing was measured
+    return float(match.group(1))
 
 
 def line_percent(doc: dict):

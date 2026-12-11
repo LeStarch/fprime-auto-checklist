@@ -121,3 +121,22 @@ def test_existing_summaries_without_lines_are_not_measured(tmp_path):
     first, second, third = (json.loads(row) for row in records.read_text().splitlines())
     assert first["status"] == second["status"] == "skip" and third["status"] == "fail"
     assert "not measured" in first["detail"] and "not measured" in second["detail"]
+
+
+def test_a_print_summary_of_zero_lines_is_not_measured(tmp_path):
+    """Review round 2, row 6: ``lines: 0.0% (0 out of 0)`` measured nothing."""
+    assert cov.line_percent_txt("lines: 0.0% (0 out of 0)\n") is None
+    assert cov.line_percent_txt("lines: 100.0% (0 out of 0)\nbranches: 50.0% (1 out of 2)\n") is None
+    assert cov.line_percent_txt("lines: 0.0% (0 out of 12)\n") == 0.0  # measured, and nothing ran
+    assert cov.line_percent_txt("lines: 98.7% (76 out of 77)\n") == 98.7
+    assert cov.line_percent_txt("lines: 98.7%\n") == 98.7
+    records = tmp_path / "records.jsonl"
+    summary = tmp_path / "summary.txt"
+    for text, code in (("lines: 0.0% (0 out of 0)\n", 0), ("lines: 0.0% (0 out of 12)\n", 1)):
+        summary.write_text(text)
+        assert (
+            cov.main(["--module", str(tmp_path), "--summary-txt", str(summary), "--json-output", str(records)]) == code
+        )
+    first, second = (json.loads(row) for row in records.read_text().splitlines())
+    assert first["status"] == "skip" and "not measured" in first["detail"]
+    assert second["status"] == "fail"
