@@ -4,7 +4,8 @@
  *              variables should be given symbolic names via enum, static
  *              constexpr/const, or #define. Trivial values, powers of 2 up to
  *              4096, all-ones masks, powers of 10, multiples of 8 as shift
- *              amounts, and floating-point multiples of 10 are permitted.
+ *              amounts, floating-point multiples of 10, and a literal used as
+ *              the whole array subscript are permitted.
  * @kind problem
  * @id cpp/fprime/magic-numbers
  * @problem.severity recommendation
@@ -67,6 +68,13 @@ predicate constantDefinition(Literal l) {
   exists(EnumConstant ec | ec.getInitializer().getExpr().getAChild*() = l)
 }
 
+/** Holds if `l` is the whole subscript of an array access (`a[14]`): it names the element by position. */
+predicate arrayIndex(Literal l) {
+  exists(ArrayExpr a | a.getArrayOffset() = l)
+  or
+  exists(FunctionCall c | c.getTarget().hasName("operator[]") and c.getArgument(0) = l)
+}
+
 from Literal l
 where
   l.fromSource() and
@@ -78,6 +86,7 @@ where
   not l instanceof StringLiteral and
   not l.getUnspecifiedType() instanceof BoolType and
   not trivialValue(l) and
+  not arrayIndex(l) and
   not l.isInMacroExpansion() and
   // Template instantiations materialize template arguments as literals
   not l.isFromTemplateInstantiation(_) and

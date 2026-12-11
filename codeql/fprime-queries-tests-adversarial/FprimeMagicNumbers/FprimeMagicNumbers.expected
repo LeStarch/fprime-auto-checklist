@@ -19,3 +19,5 @@
 | test.cpp:31:19:31:19 | 6 | Magic number 6; consider a named constant (enum, static constexpr, or #define). |
 | test.cpp:32:14:32:14 | 9 | Magic number 9; consider a named constant (enum, static constexpr, or #define). |
 | test.cpp:32:43:32:44 | 60 | Magic number 60; consider a named constant (enum, static constexpr, or #define). |
+| test.cpp:45:19:45:20 | 14 | Magic number 14; consider a named constant (enum, static constexpr, or #define). |
+| test.cpp:46:20:46:21 | 37 | Magic number 37; consider a named constant (enum, static constexpr, or #define). |

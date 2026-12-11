@@ -1,2 +1,4 @@
 | test.cpp:7:18:7:19 | 37 | Magic number 37; consider a named constant (enum, static constexpr, or #define). |
 | test.cpp:37:18:37:19 | 77 | Magic number 77; consider a named constant (enum, static constexpr, or #define). |
+| test.cpp:49:19:49:20 | 14 | Magic number 14; consider a named constant (enum, static constexpr, or #define). |
+| test.cpp:50:20:50:21 | 37 | Magic number 37; consider a named constant (enum, static constexpr, or #define). |

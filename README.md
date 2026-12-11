@@ -160,7 +160,8 @@ parameter is a pointer that must be checked before use.  On nasa/fprime the two 
 ~81% of findings; the residue is CodeQL's global call-graph purity analysis
 (`no-boolean-side-effects`), its range analysis (`signed-overflow`),
 cross-translation-unit deferred command responses, and CodeQL's reporting of
-template-instantiation literals at the template's line (`magic-numbers`).
+template-instantiation literals at the template's line (`magic-numbers`).  A literal that is
+the whole array subscript (`a[14]`) is not a magic number; `a[n + 14]` is.
 
 `command-response` accepts a handler that responds on every path, stores the
 opcode and sequence number in two members, or passes a record built from both

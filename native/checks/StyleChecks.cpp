@@ -49,7 +49,7 @@ public:
     StringRef Path = SM.getFilename(Lit->getBeginLoc());
     if (inTestPath(Path) || Path.contains("/Crc32/"))
       return;
-    if (trivial(Lit, *R.Context) || inConstantDefinition(Lit, *R.Context) || inTemplateInstantiation(Lit, *R.Context))
+    if (trivial(Lit, *R.Context) || isArrayIndex(Lit, *R.Context) || inConstantDefinition(Lit, *R.Context) || inTemplateInstantiation(Lit, *R.Context))
       return;
     std::string Text = sourceText(Lit, *R.Context);
     if (Text.empty() || !(isdigit(Text[0]) || Text[0] == '.' || Text[0] == '+' || Text[0] == '-'))
@@ -83,6 +83,26 @@ private:
     if (V % 8 == 0 && isShiftAmount(Lit, Ctx))
       return true;
     return false;
+  }
+  // A literal that is the whole subscript (`a[14]`) names its element by position.
+  static bool isArrayIndex(const Expr *Lit, ASTContext &Ctx) {
+    DynTypedNode Cur = DynTypedNode::create(*Lit);
+    while (true) {
+      const auto &Parents = Ctx.getParents(Cur);
+      if (Parents.empty())
+        return false;
+      const Stmt *P = Parents[0].get<Stmt>();
+      if (!P)
+        return false;
+      if (const auto *AS = dyn_cast<ArraySubscriptExpr>(P))
+        return AS->getIdx()->IgnoreParenImpCasts() == Lit;
+      if (const auto *OC = dyn_cast<CXXOperatorCallExpr>(P))
+        return OC->getOperator() == OO_Subscript && OC->getNumArgs() == 2 &&
+               OC->getArg(1)->IgnoreParenImpCasts() == Lit;
+      if (!isa<ImplicitCastExpr>(P) && !isa<ParenExpr>(P))
+        return false;
+      Cur = Parents[0];
+    }
   }
   static bool isShiftAmount(const Expr *Lit, ASTContext &Ctx) {
     DynTypedNode Cur = DynTypedNode::create(*Lit);

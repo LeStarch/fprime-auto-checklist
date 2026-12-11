@@ -37,3 +37,16 @@ U32 localAssignment() {
     U32 window = 77;
     return window;
 }
+
+struct IndexBox {
+  int m_v[32];
+  int& operator[](unsigned i) { return m_v[i]; }
+};
+int literalIndex(int* arr, IndexBox& box, int n) {
+  int a = arr[14];        // ok: a literal subscript names the element
+  int b = box[23];        // ok: same through operator[]
+  int c = arr[(13)];      // ok
+  int d = arr[n + 14];    // BAD: arithmetic, not a position
+  int e = arr[n] + 37;    // BAD
+  return a + b + c + d + e;
+}
