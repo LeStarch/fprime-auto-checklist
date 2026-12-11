@@ -58,11 +58,23 @@ public:
   }
 
 private:
+  static bool inStaticAssert(const Expr *Lit, ASTContext &Ctx) {
+    DynTypedNode Cur = DynTypedNode::create(*Lit);
+    while (true) {
+      const auto &Parents = Ctx.getParents(Cur);
+      if (Parents.empty())
+        return false;
+      if (Parents[0].get<StaticAssertDecl>())
+        return true;
+      Cur = Parents[0];
+    }
+  }
   static bool trivial(const Expr *Lit, ASTContext &Ctx) {
     if (const auto *FL = dyn_cast<FloatingLiteral>(Lit)) {
       double V = FL->getValueAsApproximateDouble();
-      // 0 and multiples of ten, and exactly 1 (`1.0f`, `1.0`, `1e0`; `-1.0f` is a negated 1).
-      return std::floor(V / 10.0) * 10.0 == V || V == 1.0;
+      // 0 and multiples of ten, as the CodeQL query; and exactly 1 (`1.0f`, `1.0`, `1e0`;
+      // `-1.0f` is a negated 1), except inside a static_assert, whose operands stay reported.
+      return std::floor(V / 10.0) * 10.0 == V || (V == 1.0 && !inStaticAssert(Lit, Ctx));
     }
     const auto *IL = cast<IntegerLiteral>(Lit);
     llvm::APInt Val = IL->getValue();

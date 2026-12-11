@@ -28,6 +28,10 @@ void reported(F32 x, U32 n) {
   sink(-0.999);  // flagged
   sink(1.0f / 3.0f); // flagged
   static_assert(sizeof(F32) * 3 == 12, "size"); // flagged
+  static_assert(1.0 < 2.5, "s"); // flagged
+  static_assert(1.0f > 0.5f, "unit"); // flagged
+  static_assert(-1.0 < 0.5, "negative unit"); // flagged
+  static_assert(1.0 > 0.0, "only the unit"); // flagged
   switch (n) {
     case 1:
       break;
