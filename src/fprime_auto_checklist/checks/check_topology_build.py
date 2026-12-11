@@ -4,8 +4,11 @@
 Verifies the component can be instantiated, connected, and compiled within
 the topology by building the given deployment(s) with ``fprime-util build``
 for all requested target platforms.  Also confirms the component is
-actually instantiated in the deployment's topology FPP.  Exits non-zero on
-any failure.
+actually instantiated in the deployment's topology FPP.  A component that a
+given deployment does not instantiate, or a run with no ``--deployment``,
+passes when a topology the repository's CI builds instantiates it (directly
+or through subtopologies); the evidence names that topology.  Exits non-zero
+on any failure.
 """
 
 import re
@@ -14,7 +17,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ._fpp import strip_comments
+from . import _topology
+from ._fpp import _repo_root, strip_comments
 from ._report import finish, make_parser
 
 
@@ -30,7 +34,7 @@ def instantiated_in(component: str, topology_text: str) -> bool:
 def main(argv=None) -> int:
     parser = make_parser(__doc__)
     parser.add_argument(
-        "--deployment", type=Path, action="append", required=True,
+        "--deployment", type=Path, action="append", default=[],
         help="Deployment directory containing the topology (repeatable)",
     )
     parser.add_argument(
@@ -43,13 +47,26 @@ def main(argv=None) -> int:
         "(default: module directory name)",
     )
     parser.add_argument("--jobs", type=int, default=None, help="Parallel build jobs")
+    parser.add_argument(
+        "--repository", type=Path, default=None,
+        help="Repository root whose CI workflows and topologies are searched "
+        "(default: the git checkout holding the module)",
+    )
     args = parser.parse_args(argv)
 
     component = args.component or args.module.name
     skipped_reason = None
     failures = []
+    built = 0
+    repository = args.repository or _repo_root(args.module)
+    ci_uses = _topology.ci_built_uses(repository, args.module) if repository is not None else []
 
-    if shutil.which("fprime-util") is None:
+    if not args.deployment:
+        if not ci_uses:
+            failures.append(
+                f"component '{component}' is not instantiated in any topology that the repository's CI builds"
+            )
+    elif shutil.which("fprime-util") is None:
         skipped_reason = "fprime-util not found on PATH"
     else:
         for deployment in args.deployment:
@@ -57,11 +74,14 @@ def main(argv=None) -> int:
             for fpp in sorted(deployment.rglob("*.fpp")):
                 topology_text += fpp.read_text(encoding="utf-8", errors="replace") + "\n"
             if not instantiated_in(component, topology_text):
+                if ci_uses:
+                    continue
                 failures.append(
                     f"component '{component}' is not instantiated in any topology FPP "
-                    f"under {deployment}"
+                    f"under {deployment}, nor in any topology that the repository's CI builds"
                 )
                 continue
+            built += 1
             for platform in args.target_platform or [None]:
                 cmd = ["fprime-util", "build"]
                 if platform:
@@ -76,6 +96,10 @@ def main(argv=None) -> int:
                         + ((proc.stdout or "") + (proc.stderr or ""))[-4000:]
                     )
 
+    detail = f"{built} deployment(s) built"
+    if ci_uses:
+        more = f" (+{len(ci_uses) - 1} more)" if len(ci_uses) > 1 else ""
+        detail = f"{ci_uses[0]}{more}" + (f"; {detail}" if built else "; not built by this run")
     return finish(
         check_id="C1",
         name="Topology instantiation and compile",
@@ -83,7 +107,7 @@ def main(argv=None) -> int:
         module=args.module,
         failures=failures,
         skipped_reason=skipped_reason,
-        detail=f"{len(args.deployment)} deployment(s) checked for '{component}'",
+        detail=detail,
         json_output=args.json_output,
     )
 

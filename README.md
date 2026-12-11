@@ -299,3 +299,27 @@ other documents (ICDs, datasheets, FDDs).  The SDD states this in a table:
 explicit waiver.  D9 copies the rows into the 1.8 note.  An SDD that only cites
 a document inline (`datasheet 002-26764 Rev. *D`) still passes, with the note
 "no External References table; cited inline"; an SDD with neither fails.
+
+## Added to a topology (item 5.2)
+
+C1 answers 5.2 from the repository: the component counts as added to a
+topology when a topology that the repository's CI builds instantiates it,
+directly or through the subtopologies it names (`instance Sub.Subtopology`,
+`import Sub.Topology`).  CI builds the F Prime project (the directory holding
+`settings.ini`) of every directory a building workflow under
+`.github/workflows/` names in `working-directory:` or `cd`, and the repository
+root; a workflow builds when it runs `fprime-util build`/`check` or the
+fprime-actions `build`/`run-unit-tests` actions.  The topology's FPP file must
+be named by the `CMakeLists.txt` beside it.  The note names the topology, the
+path through subtopologies and the workflow, deployments
+(`deployment topology`) first:
+
+```
+C1 pass (deployment Ref.Ref (TestDeploymentsProject/Ref/Top/topology.fpp) instantiates FileHandling.fileDownlink through FileHandling.Subtopology; built by CI workflow build-test-rhel8.yml (+1 more); not built by this run)
+```
+
+With `--build --deployment D` the deployment is built as before when it
+instantiates the component.  A component in no CI-built topology is NO.  Not
+checked: `include`d `.fppi` files are not spliced into the topology that
+includes them, and a CMake condition around `add_fprime_subdirectory` is not
+evaluated.

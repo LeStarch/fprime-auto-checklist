@@ -14,6 +14,7 @@ from typing import Dict, List, Optional
 
 from .checks import (
     _config,
+    _topology,
     check_build_warnings,
     check_ci_status,
     check_command_handlers,
@@ -45,7 +46,7 @@ from .checks import (
     check_ut_artifacts,
     check_ut_include_dependencies,
 )
-from .checks._fpp import load_module_model
+from .checks._fpp import _repo_root, load_module_model
 
 
 class ModuleOutsideProject(ValueError):
@@ -302,15 +303,18 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
             "unit-test",
             "the leak check (unit-test executable under LeakSanitizer/valgrind) has not been run",
         )
-        _not_done(
-            records_file,
-            module,
-            "C1",
-            "Component builds in the topology",
-            "close-out",
-            "no topology build performed by this run (pass --deployment with --build, "
-            "or the process builds the deployment)",
-        )
+        if _topology.ci_projects(_repo_root(opts.module) or opts.project):
+            _invoke(check_topology_build, base, records_file, log)
+        else:
+            _not_done(
+                records_file,
+                module,
+                "C1",
+                "Component builds in the topology",
+                "close-out",
+                "no topology build performed by this run (pass --deployment with --build, "
+                "or the process builds the deployment)",
+            )
     if opts.artifacts_dir is None:
         _not_done(
             records_file,
