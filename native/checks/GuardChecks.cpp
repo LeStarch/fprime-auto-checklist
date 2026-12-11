@@ -762,6 +762,8 @@ public:
       return;
     if (const auto *F = dyn_cast<ForStmt>(Loop); F && iteratorWalk(F))
       return;
+    const FunctionDecl *Fn = enclosingFunction(Loop, *R.Context);
+    const Scope Where{Loop, Fn ? Fn->getBody() : nullptr, R.Context};
     llvm::SmallVector<const BinaryOperator *, 4> Rels;
     collect<BinaryOperator>(Cond, Rels);
     bool AnyBound = false;
@@ -772,11 +774,11 @@ public:
       bool LessOnLeft = Rel->getOpcode() == BO_LT || Rel->getOpcode() == BO_LE;
       const Expr *Lesser = (LessOnLeft ? Rel->getLHS() : Rel->getRHS())->IgnoreParenImpCasts();
       const Expr *Greater = (LessOnLeft ? Rel->getRHS() : Rel->getLHS())->IgnoreParenImpCasts();
-      if (const ValueDecl *V = accessedDecl(Lesser); V && validBound(Greater, Loop, *R.Context)) {
+      if (const ValueDecl *V = accessedDecl(Lesser); V && validBound(Greater, Where)) {
         AnyBound = true;
         Counters.push_back({V, true});
       }
-      if (const ValueDecl *V = accessedDecl(Greater); V && validBound(Lesser, Loop, *R.Context)) {
+      if (const ValueDecl *V = accessedDecl(Greater); V && validBound(Lesser, Where)) {
         AnyBound = true;
         Counters.push_back({V, false});
       }
@@ -787,14 +789,21 @@ public:
     }
     bool Safe = false;
     llvm::SmallVector<std::pair<const ValueDecl *, bool>, 4> Unsafe;
+    llvm::SmallVector<const ValueDecl *, 4> Changed;
     for (auto [V, Upper] : Counters) {
-      if (alwaysStepped(V, Upper, Body, Inc, *R.Context))
-        Safe = true;
-      else
+      if (!alwaysStepped(V, Upper, Body, Inc, *R.Context))
         Unsafe.push_back({V, Upper});
+      else if (!onlySteppedIn(V, Upper, Where))
+        Changed.push_back(V);
+      else
+        Safe = true;
     }
     if (Safe)
       return;
+    for (const ValueDecl *V : Changed)
+      diag(Loop->getBeginLoc(), "The loop counter %0 is changed in the loop other than by its step.") << V->getName();
+    if (!Changed.empty())
+      return; // the other candidates are the operands of the bound, not counters
     for (auto [V, Upper] : Unsafe)
       diag(Loop->getBeginLoc(), "The loop counter %0 is not always %1 in the loop body.")
           << V->getName() << (Upper ? "incremented" : "decremented");
@@ -853,6 +862,22 @@ private:
       return isa<FieldDecl>(ME->getMemberDecl()) && isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()) ? ME->getMemberDecl() : nullptr;
     return nullptr;
   }
+  // One of the F Prime fixed-capacity containers (`Fw/DataStructures`): its capacity is fixed
+  // when it is built, so a walk over it is bounded.  Any other type with `begin()`/`end()`
+  // (`std::vector`, a project's own class, another class in `Fw`) can hold any number of elements.
+  static bool fixedCapacity(QualType T) {
+    const CXXRecordDecl *RD = T.getNonReferenceType()->getAsCXXRecordDecl();
+    if (!RD || !RD->getIdentifier())
+      return false;
+    const auto *NS = dyn_cast<NamespaceDecl>(RD->getDeclContext()->getEnclosingNamespaceContext());
+    if (!NS || !NS->getIdentifier() || NS->getName() != "Fw" || !NS->getParent()->isTranslationUnit() ||
+        RD->getDeclContext()->getRedeclContext() != NS)
+      return false;
+    static const char *const Known[] = {"ArrayMap",        "ArraySet",        "ExternalArrayMap",        "ExternalArraySet",
+                                        "RedBlackTreeMap", "RedBlackTreeSet", "ExternalRedBlackTreeMap", "ExternalRedBlackTreeSet",
+                                        "MapBase",         "SetBase"};
+    return llvm::is_contained(Known, RD->getName());
+  }
   static bool refersTo(const Expr *E, const ValueDecl *V) {
     const auto *DRE = dyn_cast_or_null<DeclRefExpr>(strip(E));
     return DRE && DRE->getDecl() == V;
@@ -880,7 +905,7 @@ private:
       C = containerOf(O->getArg(1), {"begin", "cbegin"});
     }
     const auto *ItVar = dyn_cast_or_null<VarDecl>(It);
-    if (!ItVar || !C || !ItVar->hasLocalStorage())
+    if (!ItVar || !C || !ItVar->hasLocalStorage() || !fixedCapacity(C->getType()))
       return false;
     // condition: `it != c.end()` on the same container
     const Expr *L = nullptr, *Rhs = nullptr;
@@ -974,18 +999,135 @@ private:
     const ValueDecl *VA = accessedDecl(A);
     return VA && VA == accessedDecl(B);
   }
-  // A value that cannot change while the loop runs: a constant, or a variable not written in it.
-  static bool stable(const Expr *E, const Stmt *Loop, ASTContext &Ctx) {
+  // ---- what a loop does to a variable ----
+  struct Scope {
+    const Stmt *Loop;
+    const Stmt *Function; // body of the enclosing function, or null
+    ASTContext *Ctx;
+  };
+  enum Use { Read, Write, Escape };
+  // How the reference `Ref` to a variable is used, from the expression around it.  Anything
+  // that is not plainly a read or a direct write lets the variable be changed out of sight:
+  // its address taken, bound to a reference, handed to a call.
+  static Use useOf(const Expr *Ref, const Stmt *&Writer, ASTContext &Ctx) {
+    DynTypedNode Cur = DynTypedNode::create(*Ref);
+    while (true) {
+      const auto &Parents = Ctx.getParents(Cur);
+      if (Parents.empty())
+        return Escape;
+      const Stmt *P = Parents[0].get<Stmt>();
+      if (!P)
+        return Escape; // initialiser of a declaration: a reference bound to the variable
+      // `c ? v : w` with both arms variables is itself the variable: its use decides.
+      if (isa<ParenExpr>(P) || isa<ConditionalOperator>(P)) {
+        Cur = Parents[0];
+        continue;
+      }
+      const Stmt *Child = Cur.get<Stmt>();
+      if (const auto *IC = dyn_cast<ImplicitCastExpr>(P)) {
+        if (IC->getCastKind() == CK_LValueToRValue)
+          return Read;
+        if (IC->getCastKind() == CK_NoOp && IC->getType().isConstQualified())
+          return Read; // bound to a `const T&`: nothing can be written through it
+        return Escape;
+      }
+      if (const auto *CE = dyn_cast<ExplicitCastExpr>(P))
+        return CE->getCastKind() == CK_ToVoid || CE->getCastKind() == CK_LValueToRValue ? Read : Escape;
+      if (isa<UnaryExprOrTypeTraitExpr>(P))
+        return Read;
+      if (const auto *U = dyn_cast<UnaryOperator>(P)) {
+        Writer = U;
+        return U->isIncrementDecrementOp() ? Write : Escape;
+      }
+      if (const auto *B = dyn_cast<BinaryOperator>(P)) {
+        Writer = B;
+        return B->isAssignmentOp() && B->getLHS() == Child ? Write : Escape;
+      }
+      if (const auto *E = dyn_cast<Expr>(P); E && (E->isTypeDependent() || E->isValueDependent()))
+        return Read; // uninstantiated template: the use cannot be told
+      return Escape;
+    }
+  }
+  // V is only read in S; with Step, steps of the counter in its direction are allowed too.
+  static bool untouchedIn(const Stmt *S, const ValueDecl *V, const bool *Upper, bool WritesAllowed, ASTContext &Ctx) {
+    if (!S)
+      return true;
+    if (const auto *E = dyn_cast<Expr>(S); E && accessedDecl(E) == V) {
+      // A member of some other object (`s.n`): that object can be changed as a whole.
+      if (const auto *ME = dyn_cast<MemberExpr>(E); ME && !isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()))
+        return false;
+      const Stmt *Writer = nullptr;
+      Use U = useOf(E, Writer, Ctx);
+      if (U == Escape)
+        return false;
+      if (U == Write && !WritesAllowed && !(Upper && isStep(Writer, V, *Upper, Ctx)))
+        return false;
+      return true;
+    }
+    if (isa<FieldDecl>(V)) {
+      // The object holding the member is reached through `this`: a non-const member function
+      // called on it, or `this` handed out, can change the member.
+      if (const auto *Call = dyn_cast<CXXMemberCallExpr>(S);
+          Call && Call->getMethodDecl() && !Call->getMethodDecl()->isConst() && Call->getImplicitObjectArgument() &&
+          isa<CXXThisExpr>(Call->getImplicitObjectArgument()->IgnoreParenImpCasts()))
+        return false;
+      if (const auto *This = dyn_cast<CXXThisExpr>(S)) {
+        const auto &Parents = Ctx.getParents(*This);
+        const Stmt *P = Parents.empty() ? nullptr : Parents[0].get<Stmt>();
+        while (P && (isa<ParenExpr>(P) || isa<ImplicitCastExpr>(P))) {
+          const auto &Up = Ctx.getParents(*P);
+          P = Up.empty() ? nullptr : Up[0].get<Stmt>();
+        }
+        if (!P || !(isa<MemberExpr>(P) || isa<CXXMemberCallExpr>(P)))
+          return false;
+      }
+    } else if (const auto *Var = dyn_cast<VarDecl>(V); (!Var || !Var->hasLocalStorage()) && isa<CallExpr>(S)) {
+      return false; // a global: any call can change it
+    }
+    for (const Stmt *C : S->children())
+      if (!untouchedIn(C, V, Upper, WritesAllowed, Ctx))
+        return false;
+    return true;
+  }
+  // Nothing in the function lets V be changed out of sight (address taken, reference bound).
+  static bool neverEscapes(const ValueDecl *V, const Scope &W) {
+    return !W.Function || untouchedIn(W.Function, V, nullptr, true, *W.Ctx);
+  }
+  // Nothing in the loop changes V, by any means.
+  static bool unchangedIn(const ValueDecl *V, const Scope &W) {
+    return neverEscapes(V, W) && untouchedIn(W.Loop, V, nullptr, false, *W.Ctx);
+  }
+  // The loop changes the counter V only by stepping it in its direction.  The for-init is the
+  // counter's start, not a change.
+  static bool onlySteppedIn(const ValueDecl *V, bool Upper, const Scope &W) {
+    if (!neverEscapes(V, W))
+      return false;
+    const auto *F = dyn_cast<ForStmt>(W.Loop);
+    for (const Stmt *C : W.Loop->children())
+      if (!(F && C == F->getInit()) && !untouchedIn(C, V, &Upper, false, *W.Ctx))
+        return false;
+    return true;
+  }
+  // A value that cannot change while the loop runs: a constant, or a variable the loop leaves alone.
+  static bool stable(const Expr *E, const Scope &W) {
     E = E->IgnoreParenImpCasts();
-    if (isConstantValue(E, Ctx))
+    if (isConstantValue(E, *W.Ctx))
       return true;
     const ValueDecl *V = accessedDecl(E);
-    return V && (V->getType().isConstQualified() || !writtenIn(Loop, V));
+    if (const auto *ME = dyn_cast<MemberExpr>(E); ME && !isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()))
+      return false;
+    return V && (V->getType().isConstQualified() || unchangedIn(V, W));
+  }
+  // The constant K really caps a value of type T: it leaves out part of T's range.
+  // (`n % 0xFFFFFFFFU` and `n & ~0U` on a U32 cap nothing.)
+  static bool caps(const llvm::APSInt &K, QualType T, ASTContext &Ctx) {
+    return !K.isNegative() && K.getActiveBits() < Ctx.getIntWidth(T);
   }
   // A run-time value held under a compile-time constant: the lesser of a stable value and a
   // constant (`FW_MIN(n, MAX)`, `(n < MAX) ? n : MAX`, `std::min(n, MAX)`), a remainder
   // (`n % MAX`) or a mask (`n & MASK`) by a constant.
-  static bool constantCapped(const Expr *E, const Stmt *Loop, ASTContext &Ctx) {
+  static bool constantCapped(const Expr *E, const Scope &W) {
+    ASTContext &Ctx = *W.Ctx;
     E = E->IgnoreParenImpCasts();
     if (const auto *CO = dyn_cast<ConditionalOperator>(E)) {
       const auto *Rel = dyn_cast<BinaryOperator>(CO->getCond()->IgnoreParenImpCasts());
@@ -997,16 +1139,19 @@ private:
       const Expr *T = CO->getTrueExpr(), *F = CO->getFalseExpr();
       if (!sameOperand(T, Lesser, Ctx) || !sameOperand(F, Greater, Ctx))
         return false;
-      return (isConstantValue(T->IgnoreParenImpCasts(), Ctx) && stable(F, Loop, Ctx)) ||
-             (isConstantValue(F->IgnoreParenImpCasts(), Ctx) && stable(T, Loop, Ctx));
+      return (isConstantValue(T->IgnoreParenImpCasts(), Ctx) && stable(F, W)) ||
+             (isConstantValue(F->IgnoreParenImpCasts(), Ctx) && stable(T, W));
     }
     if (const auto *B = dyn_cast<BinaryOperator>(E)) {
       Expr::EvalResult K;
+      const auto Capped = [&](const Expr *Constant, const Expr *Value) {
+        return !Constant->isValueDependent() && Constant->EvaluateAsInt(K, Ctx) && K.Val.getInt() > 0 &&
+               caps(K.Val.getInt(), Value->getType(), Ctx) && stable(Value, W);
+      };
       if (B->getOpcode() == BO_Rem && B->getLHS()->getType()->isUnsignedIntegerType())
-        return B->getRHS()->EvaluateAsInt(K, Ctx) && K.Val.getInt() > 0 && stable(B->getLHS(), Loop, Ctx);
+        return Capped(B->getRHS(), B->getLHS());
       if (B->getOpcode() == BO_And)
-        return (B->getRHS()->EvaluateAsInt(K, Ctx) && K.Val.getInt() >= 0 && stable(B->getLHS(), Loop, Ctx)) ||
-               (B->getLHS()->EvaluateAsInt(K, Ctx) && K.Val.getInt() >= 0 && stable(B->getRHS(), Loop, Ctx));
+        return Capped(B->getRHS(), B->getLHS()) || Capped(B->getLHS(), B->getRHS());
       return false;
     }
     if (const auto *Call = dyn_cast<CallExpr>(E)) {
@@ -1014,25 +1159,25 @@ private:
       if (!Callee || !Callee->isInStdNamespace() || !Callee->getIdentifier() || Callee->getName() != "min" || Call->getNumArgs() != 2)
         return false;
       const Expr *A = Call->getArg(0)->IgnoreParenImpCasts()->IgnoreImplicit(), *B = Call->getArg(1)->IgnoreParenImpCasts()->IgnoreImplicit();
-      return (isConstantValue(A, Ctx) && stable(B, Loop, Ctx)) || (isConstantValue(B, Ctx) && stable(A, Loop, Ctx));
+      return (isConstantValue(A, Ctx) && stable(B, W)) || (isConstantValue(B, Ctx) && stable(A, W));
     }
     return false;
   }
 
-  // Constant, const variable, variable not written inside the loop, or a constant-capped value.
-  static bool validBound(const Expr *E, const Stmt *Loop, ASTContext &Ctx) {
+  // Constant, const variable, variable the loop leaves alone, or a constant-capped value.
+  static bool validBound(const Expr *E, const Scope &W) {
     if (isa<CharacterLiteral>(E))
       return false;
-    if (isConstantValue(E, Ctx))
+    if (isConstantValue(E, *W.Ctx))
       return true;
-    if (constantCapped(E, Loop, Ctx))
+    if (constantCapped(E, W))
       return true;
     const ValueDecl *V = accessedDecl(E);
     if (!V)
       return false;
     if (V->getType().isConstQualified())
       return true;
-    return !writtenIn(Loop, V);
+    return !writtenIn(W.Loop, V);
   }
   static bool writtenIn(const Stmt *S, const ValueDecl *V) {
     if (!S)

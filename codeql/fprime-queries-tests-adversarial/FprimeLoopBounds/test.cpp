@@ -60,7 +60,7 @@ struct Entry {
   U32 value;
   bool same(const Entry& other) const { return value == other.value; }
 };
-struct Iter {
+} namespace Fw { using walks::Entry; struct Iter {
   const Entry* m_at;
   bool operator!=(const Iter& other) const { return m_at != other.m_at; }
   Iter& operator++() { ++m_at; return *this; }
@@ -69,7 +69,7 @@ struct Iter {
   const Entry& operator*() const { return *m_at; }
   const Entry* operator->() const { return m_at; }
 };
-struct Set {
+struct ArraySet {
   Entry m_entries[8];
   U32 m_size;
   Iter begin() const { return Iter{m_entries}; }
@@ -77,16 +77,16 @@ struct Set {
   U32 getSize() const { return m_size; }
   void insert(const Entry& e) { m_entries[m_size++] = e; }
   void clear() { m_size = 0; }
-};
-void take(Set& s);
+}; } namespace walks { using Fw::Iter; using Fw::ArraySet; // an F Prime fixed-capacity container
+void take(ArraySet& s);
 void advance(Iter& it);
 enum { MAX_ITEMS = 8 };
 struct WalkerBase { // stands for the autocoded base: it cannot name a member of the derived class
   void report(U32 v);
 };
 struct Walker : public WalkerBase {
-  Set m_set;
-  Set m_other;
+  ArraySet m_set;
+  ArraySet m_other;
   U32 m_count;
   void note(U32 v) { m_count += v; }
   void grow(const Entry& e) { m_set.insert(e); }
@@ -108,7 +108,7 @@ struct Walker : public WalkerBase {
     for (auto it = m_set.begin(); it != m_set.end(); it++) { note(it->value + m_set.getSize()); } // ok
     for (auto it = m_set.begin(); m_set.end() != it; ++it) { m_other.insert(*it); } // ok: another container
   }
-  void local(Set& s, const Entry& e) {
+  void local(ArraySet& s, const Entry& e) {
     for (Iter it = s.begin(); it != s.end(); ++it) { report((*it).value); } // ok
     Iter it = s.begin();
     for (it = s.begin(); it != s.end(); ++it) { report(it->value); } // ok
@@ -150,3 +150,82 @@ struct Walker : public WalkerBase {
   }
 };
 } // namespace walks
+
+// Review rows 2, 3, 13: the counter changed in the body, containers that are not F Prime's, caps that cap nothing.
+namespace std {
+template <typename T> struct vector {
+  T* m_first; T* m_last;
+  const T* begin() const { return m_first; }
+  const T* end() const { return m_last; }
+  void push_back(const T& v);
+};
+}
+namespace review {
+struct Growable { // begin()/end(), but not an F Prime container
+  walks::Entry m_entries[8]; U32 m_size;
+  Fw::Iter begin() const { return Fw::Iter{m_entries}; }
+  Fw::Iter end() const { return Fw::Iter{m_entries + m_size}; }
+};
+namespace nested { namespace Fw { struct Local { walks::Entry m_e[2]; ::Fw::Iter begin() const { return ::Fw::Iter{m_e}; } ::Fw::Iter end() const { return ::Fw::Iter{m_e + 2}; } }; } } // nested::Fw is not Fw
+enum { MAX_ITEMS = 8 };
+void touch(U32& v);
+void look(const U32& v);
+void use(U32 v);
+struct Pair { U32 n; };
+void touchPair(Pair& p);
+U32 g_count;
+struct Loops {
+  U32 m_i;
+  Fw::ArraySet m_set;
+  Growable m_grow;
+  void bump() { m_i = 0; }
+  U32 peek() const { return m_i; }
+  void counters(U32 n, Pair pair) {
+    for (U32 i = 0; i < FW_MIN(n, MAX_ITEMS); i++) { i--; } // BAD: stepped back
+    for (U32 i = 0; i < FW_MIN(n, MAX_ITEMS); i++) { i = 0; } // BAD: reset
+    for (U32 i = 0; i < FW_MIN(n, MAX_ITEMS); i++) { touch(i); } // BAD: handed out by reference
+    for (U32 i = 0; i < FW_MIN(n, MAX_ITEMS); i++) { U32* p = &i; *p = 0; } // BAD: written through a pointer
+    for (U32 i = 0; i < FW_MIN(n, MAX_ITEMS); i++) { U32& r = i; r = 0; } // BAD: written through a reference
+    U32 w = 0;
+    while (w < FW_MIN(n, MAX_ITEMS)) { w++; w--; } // BAD: stepped both ways
+    for (U32 i = 0; i < MAX_ITEMS; i++) { i--; } // BAD: constant bound, counter stepped back
+    for (U32 i = 0; i < MAX_ITEMS; i++) { i -= 1; } // BAD
+    for (U32 i = 0; i < MAX_ITEMS; i++) { i = i - 1; } // BAD
+    for (U32 i = 0; i < MAX_ITEMS; i++) { touch(i); } // BAD
+    for (U32 i = 0; i < MAX_ITEMS; i++) { auto f = [&i]() { i = 0; }; f(); } // BAD: written in a lambda
+    U32 k = 0;
+    U32* alias = &k;
+    for (k = 0; k < MAX_ITEMS; k++) { *alias = 0; } // BAD: address taken before the loop
+    for (m_i = 0; m_i < MAX_ITEMS; m_i++) { bump(); } // BAD: member counter, non-const member call
+    for (m_i = 0; m_i < MAX_ITEMS; m_i++) { Loops* self = this; self->m_i = 0; } // BAD: this handed out
+    for (g_count = 0; g_count < MAX_ITEMS; g_count++) { use(1); } // BAD: global counter, any call
+    for (pair.n = 0; pair.n < MAX_ITEMS; pair.n++) { touchPair(pair); } // BAD: counter inside another object
+    for (U32 i = 0; i < FW_MIN(n, MAX_ITEMS); i++) { touch(n); } // BAD: capped value handed out
+    for (U32 i = MAX_ITEMS; i > 0; i--) { i++; } // BAD: stepped up while counting down
+  }
+  void untouched() {
+    for (U32 i = 0; i < MAX_ITEMS; i++) { use(i); look(i); (void)i; i++; i += 2; } // ok: read, const reference, extra steps forward
+    for (m_i = 0; m_i < MAX_ITEMS; m_i++) { use(peek()); use(this->m_i); } // ok: const member call
+    for (U32 i = MAX_ITEMS; i > 0; i--) { use(i); } // ok: counts down
+  }
+  void containers(const std::vector<U32>& s, Growable& local) {
+    for (const U32* it = s.begin(); it != s.end(); ++it) { use(*it); } // BAD: std::vector
+    for (Fw::Iter it = local.begin(); it != local.end(); ++it) { use(it->value); } // BAD: not an F Prime container
+    for (Fw::Iter it = m_grow.begin(); it != m_grow.end(); ++it) { use(it->value); } // BAD
+    nested::Fw::Local other;
+    for (::Fw::Iter it = other.begin(); it != other.end(); ++it) { use(it->value); } // BAD: nested namespace named Fw
+    for (::Fw::Iter it = m_set.begin(); it != m_set.end(); ++it) { use(it->value); } // ok: Fw container
+  }
+  void caps(U32 n, unsigned long long big) {
+    for (U32 i = 0; i < (n & ~0U); i++) { } // BAD: the mask keeps every bit
+    for (U32 i = 0; i < n % 0xFFFFFFFFU; i++) { } // BAD: the modulus is the whole range
+    for (U32 i = 0; i < (0xFFFFFFFFU & n); i++) { } // BAD
+    for (U32 i = 0; i < (n & 0xFFFFU); i++) { } // ok: half the bits
+    for (unsigned long long i = 0; i < big % 0xFFFFFFFFU; i++) { } // ok: under the 64-bit range
+  }
+};
+} // namespace review
+namespace Fw { struct Pool { walks::Entry m_e[2]; Iter begin() const { return Iter{m_e}; } Iter end() const { return Iter{m_e + 2}; } }; }
+void notAContainer(const Fw::Pool& pool) {
+  for (Fw::Iter it = pool.begin(); it != pool.end(); ++it) { review::use(it->value); } // BAD: in Fw, but not one of its fixed-capacity containers
+}

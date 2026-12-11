@@ -12,3 +12,19 @@
 -137 bound capped by a constant through std::min; CodeQL accepts only a constant or a variable as the bound
 -138 bound is a remainder by a constant; CodeQL accepts only a constant or a variable as the bound
 -139 bound is a mask by a constant; CodeQL accepts only a constant or a variable as the bound
++33 counter stepped up and back down in the body (`i++; i--`); CodeQL only asks that an increment exists
++45 counter reset in the body (`i = 0`) after its step; CodeQL only asks that an increment exists
++191 constant bound, counter stepped back in the body (`i--`); CodeQL only asks that an increment exists
++192 constant bound, counter stepped back by `i -= 1`; CodeQL only asks that an increment exists
++193 constant bound, counter stepped back by `i = i - 1`; CodeQL only asks that an increment exists
++194 constant bound, counter handed to a callee by non-const reference; CodeQL does not follow the reference
++195 constant bound, counter written inside a lambda that captures it by reference; CodeQL does not look into the lambda
++198 constant bound, counter's address taken before the loop and written through the pointer in the body
++199 member counter with a non-const member function called on `this` in the body, which can write the member
++200 member counter with `this` handed out in the body and the member written through the copy
++201 global counter with a call in the body: any callee can write a global
++202 counter is a member of another object that the body hands out by reference
++204 down-counting loop whose body steps the counter up; CodeQL only asks that a decrement exists
+-217 iterator walk over an F Prime (`Fw`) fixed-capacity container; CodeQL sees no relational bound
+-223 bound masked by a constant that keeps half the bits; CodeQL accepts only a constant or a variable as the bound
+-224 64-bit value reduced modulo a 32-bit constant; CodeQL accepts only a constant or a variable as the bound
