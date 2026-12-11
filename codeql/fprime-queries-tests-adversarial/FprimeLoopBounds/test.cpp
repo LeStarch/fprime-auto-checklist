@@ -102,7 +102,7 @@ struct Walker : public WalkerBase {
     return false;
   }
   void dump() {
-    for (auto it = this->m_set.begin(); it != this->m_set.end(); ++it) { // BAD: the TimeConverter shape; the base function has no visible body and may reach a handler that changes the container
+    for (auto it = this->m_set.begin(); it != this->m_set.end(); ++it) { // BAD: a non-const base function with no visible body may reach a handler that changes the container (TimeConverter's `log_...` is const: see round3)
       this->report(it->value);
     }
     for (auto it = m_set.begin(); it != m_set.end(); it++) { note(it->value + m_set.getSize()); } // ok
