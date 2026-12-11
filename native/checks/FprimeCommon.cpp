@@ -235,6 +235,26 @@ bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, A
 }
 
 
+bool dominatesUse(const Expr *Guard, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx) {
+  if (!Guard || !Use || !F || !F->hasBody())
+    return false;
+  CFG::BuildOptions Options;
+  Options.setAllAlwaysAdd();
+  std::unique_ptr<CFG> G = CFG::buildCFG(F, F->getBody(), &Ctx, Options);
+  if (!G)
+    return false;
+  unsigned UseIndex = 0, GuardIndex = 0;
+  const CFGBlock *UseBlock = blockOfOrParent(*G, Use, Ctx, &UseIndex);
+  const CFGBlock *GuardBlock = blockOfOrParent(*G, Guard, Ctx, &GuardIndex);
+  if (!UseBlock || !GuardBlock)
+    return false;
+  if (GuardBlock == UseBlock)
+    return GuardIndex < UseIndex;
+  CFGDominatorTreeImpl<false> Dom;
+  Dom.buildDominatorTree(G.get());
+  return Dom.dominates(GuardBlock, UseBlock);
+}
+
 bool definedOnEveryPath(llvm::ArrayRef<const Stmt *> Defs, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx) {
   if (Defs.empty() || !F || !F->getBody())
     return false;

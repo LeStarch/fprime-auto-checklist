@@ -58,6 +58,9 @@ bool fromSource(SourceLocation Loc, const SourceManager &SM);
 // `Strict` = false also accepts a guard in the same basic block after the use (CodeQL bbDominates).
 bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict = true);
 
+// Does the condition or assertion `Guard` come before `Use` on every path to it?
+bool dominatesUse(const Expr *Guard, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx);
+
 // Is `Access` (a read of V) itself part of a condition or asserted expression? (checkingAccess)
 bool isCheckingAccess(const ValueDecl *V, const Expr *Access, const FunctionDecl *F, ASTContext &Ctx);
 

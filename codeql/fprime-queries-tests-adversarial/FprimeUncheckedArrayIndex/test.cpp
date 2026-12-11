@@ -64,3 +64,168 @@ U32 afterCheck(U32 param) {
   if (i < 4) { r += arr[i]; }
   return r;
 }
+
+// FPP enum validity, checked values reaching the index through a copy, loop-held indexes.
+namespace proven {
+typedef unsigned char U8;
+struct Slot { // the shape of an autocoded FPP enum
+  enum T { FIRST = 0, SECOND = 1, THIRD = 2 };
+  enum { NUM_CONSTANTS = 3 };
+  typedef U8 SerialType;
+  bool isValid() const;
+  T e;
+};
+struct Sparse { // explicit values: valid does not mean below NUM_CONSTANTS
+  enum T { LOW = 1, HIGH = 40 };
+  enum { NUM_CONSTANTS = 2 };
+  bool isValid() const;
+  T e;
+};
+enum LocalSlot { LOCAL_A, LOCAL_B, LOCAL_C };
+U32 hash(U32 id);
+void change(Slot& slot);
+void touch(U32& value);
+struct Db {
+  U32 m_db[Slot::NUM_CONSTANTS];
+  U32 m_small[2];
+  U32 m_sparse[Sparse::NUM_CONSTANTS];
+  U32 m_slots[16];
+  U32 get(const Slot& entry, const Slot& other) {
+    FW_ASSERT(entry.isValid(), entry.e);
+    U32 r = this->m_db[entry.e]; // ok: the PolyDb shape
+    r += m_db[other.e]; // BAD: another object was asserted
+    r += m_small[entry.e]; // BAD: the array does not hold every constant
+    return r;
+  }
+  U32 unasserted(const Slot& entry) {
+    U32 r = m_db[entry.e]; // BAD: never asserted
+    return r;
+  }
+  U32 late(const Slot& entry) {
+    U32 r = m_db[entry.e]; // BAD: asserted after the access
+    FW_ASSERT(entry.isValid());
+    return r;
+  }
+  U32 oneBranch(const Slot& entry, bool c) {
+    if (c) { FW_ASSERT(entry.isValid()); }
+    return m_db[entry.e]; // BAD: asserted on one path only
+  }
+  U32 sparse(const Sparse& entry) {
+    FW_ASSERT(entry.isValid());
+    return m_sparse[entry.e]; // BAD: a valid constant is 40
+  }
+  U32 changed(Slot entry) {
+    FW_ASSERT(entry.isValid());
+    change(entry);
+    return m_db[entry.e]; // BAD: changed after the assertion
+  }
+  U32 byValue(Slot entry) {
+    FW_ASSERT(entry.isValid());
+    return m_db[entry.e]; // ok: a copy nothing changes
+  }
+  U32 onlyTested(const Slot& entry) {
+    if (entry.isValid()) { m_db[0] = 1; }
+    return m_db[entry.e]; // BAD: tested, not asserted
+  }
+  U32 negated(const Slot& entry) {
+    FW_ASSERT(!entry.isValid());
+    return m_db[entry.e]; // BAD: asserted invalid
+  }
+  U32 copied(const Slot& id) {
+    FW_ASSERT(static_cast<Slot::SerialType>(id.e) < Slot::NUM_CONSTANTS, id.e);
+    U8 slot = LocalSlot(id.e);
+    U32 r = m_db[slot]; // ok: the Version shape
+    const U32 again = static_cast<U32>(slot);
+    r += m_db[again]; // BAD: a copy of a copy is not followed
+    return r;
+  }
+  U32 copiedLocal(U32 param) {
+    U32 raw = param;
+    if (raw >= 3) { return 0; }
+    U32 slot = static_cast<U8>(raw);
+    return m_db[slot]; // ok: range check on the value copied
+  }
+  U32 copiedBad(const Slot& id, U32 param) {
+    U8 early = static_cast<U8>(id.e);
+    FW_ASSERT(id.e < Slot::NUM_CONSTANTS);
+    U32 r = m_db[early]; // BAD: copied before the check
+    U8 reassigned = static_cast<U8>(id.e);
+    reassigned = static_cast<U8>(param);
+    r += m_db[reassigned]; // BAD: reassigned after the copy
+    U8 stepped = static_cast<U8>(id.e);
+    stepped++;
+    r += m_db[stepped]; // BAD: changed after the copy
+    U8 handed = static_cast<U8>(id.e);
+    touch(r);
+    U32 wide = id.e;
+    touch(wide);
+    r += m_db[wide]; // BAD: handed out by reference
+    U8 sum = static_cast<U8>(id.e + 1);
+    r += m_db[sum]; // BAD: arithmetic, not a copy
+    U32 raw = param;
+    U32 local = raw;
+    if (raw < 3) { raw = param; }
+    r += m_db[local]; // BAD: the checked value is reassigned
+    U32 equal = param;
+    FW_ASSERT(equal != 9);
+    U32 fromEqual = equal;
+    r += m_db[fromEqual]; // BAD: not a range check
+    return r + handed;
+  }
+  U32 hashed(U32 id) {
+    U32 index = hash(id);
+    return m_slots[index]; // BAD: a callee's return range is not trusted (the TlmChan shape)
+  }
+};
+void held(const char* base, U32 len, bool c) {
+  char name[8];
+  U32 n = 0;
+  for (U32 i = 0; i < len && n < static_cast<U32>(sizeof(name) - 1); i++) {
+    name[n++] = base[i];
+  }
+  name[n] = '\0'; // ok: the WasmSequencer shape
+  // Below, the bound is the right operand of && so that no condition reading the index comes
+  // before the access on every path (a condition that does is accepted by the older rule).
+  char full[8];
+  U32 f = 0;
+  for (U32 i = 0; i < len && f < sizeof(full); i++) { full[f++] = base[i]; }
+  full[f] = '\0'; // BAD: f can be 8
+  char twice[8];
+  U32 t = 0;
+  for (U32 i = 0; i < len && t < sizeof(twice) - 1; i++) { twice[t++] = 'a'; if (c) { t++; } }
+  twice[t] = '\0'; // BAD: two increments in one pass
+  char two[8];
+  U32 w = 0;
+  for (U32 i = 0; i < len && w < sizeof(two) - 2; i++) { two[w++] = 'a'; if (c) { w++; } }
+  two[w] = '\0'; // ok: at most 5 + 2
+  char runtime[8];
+  U32 r = 0;
+  for (U32 i = 0; i < len && r < len; i++) { r++; }
+  runtime[r] = '\0'; // BAD: run-time bound
+  char after[8];
+  U32 a = 0;
+  for (U32 i = 0; i < len && a < sizeof(after) - 1; i++) { a++; }
+  a += len;
+  after[a] = '\0'; // BAD: changed after the loop
+  char nested[8];
+  U32 m = 0;
+  for (U32 i = 0; i < len && m < sizeof(nested) - 1; i++) { for (U32 k = 0; k < len; k++) { m++; } }
+  nested[m] = '\0'; // BAD: stepped in a nested loop
+  char handed[8];
+  U32 h = 0;
+  for (U32 i = 0; i < len && h < sizeof(handed) - 1; i++) { touch(h); }
+  handed[h] = '\0'; // BAD: handed out by reference
+  char before[8];
+  U32 b = 0;
+  before[b] = 'a'; // BAD: before the loop
+  for (U32 i = 0; i < len && b < sizeof(before) - 1; i++) { b++; }
+  char started[8];
+  U32 s = len;
+  for (U32 i = 0; i < len && s < sizeof(started) - 1; i++) { s++; }
+  started[s] = '\0'; // BAD: starts at a run-time value
+  char inclusive[8];
+  U32 q = 0;
+  for (U32 i = 0; i < len && q <= sizeof(inclusive) - 2; i++) { q++; }
+  inclusive[q] = '\0'; // ok: at most 7
+}
+} // namespace proven

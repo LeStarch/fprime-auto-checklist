@@ -109,7 +109,283 @@ public:
       return;
     if (guardedBefore(V, AE, Fn, *R.Context))
       return;
+    if (validEnumIndex(AE, Fn, *R.Context) || checkedSource(V, AE, Fn, *R.Context) || loopBounded(V, AE, Fn, *R.Context))
+      return;
     diag(AE->getBeginLoc(), "Index %0 is not checked against the array bounds before this access.") << V->getName();
+  }
+
+private:
+  // A value named through one variable: the variable itself (`x`) or a field of it (`x.f`).
+  struct Path {
+    const VarDecl *Root = nullptr;
+    const FieldDecl *Field = nullptr;
+    explicit operator bool() const { return Root != nullptr; }
+    bool operator==(const Path &O) const { return Root == O.Root && Field == O.Field; }
+  };
+  static Path pathOfValue(const Expr *E) {
+    E = E ? E->IgnoreParenCasts() : nullptr;
+    Path P;
+    if (const auto *DRE = dyn_cast_or_null<DeclRefExpr>(E)) {
+      P.Root = dyn_cast<VarDecl>(DRE->getDecl());
+    } else if (const auto *ME = dyn_cast_or_null<MemberExpr>(E)) {
+      const auto *Base = dyn_cast<DeclRefExpr>(ME->getBase()->IgnoreParenImpCasts());
+      const auto *Field = dyn_cast<FieldDecl>(ME->getMemberDecl());
+      if (Base && Field && !ME->isArrow()) {
+        P.Root = dyn_cast<VarDecl>(Base->getDecl());
+        P.Field = Field;
+      }
+    }
+    if (P.Root && !P.Root->hasLocalStorage())
+      P.Root = nullptr;
+    return P;
+  }
+  static const Stmt *parentStmt(const Stmt *S, ASTContext &Ctx) {
+    const auto &Parents = Ctx.getParents(*S);
+    return Parents.empty() ? nullptr : Parents[0].get<Stmt>();
+  }
+  // The use of a reference: the nearest ancestor that is not a parenthesis or a no-op conversion.
+  static const Stmt *useOf(const Stmt *S, ASTContext &Ctx) {
+    const Stmt *P = parentStmt(S, Ctx);
+    while (P) {
+      const auto *IC = dyn_cast<ImplicitCastExpr>(P);
+      if (!isa<ParenExpr>(P) && !(IC && (IC->getCastKind() == CK_NoOp || IC->getCastKind() == CK_UncheckedDerivedToBase)))
+        break;
+      P = parentStmt(P, Ctx);
+    }
+    return P;
+  }
+  static bool isValueRead(const Stmt *Use) {
+    const auto *IC = dyn_cast_or_null<ImplicitCastExpr>(Use);
+    return IC && IC->getCastKind() == CK_LValueToRValue;
+  }
+  // Nothing in the function can change `Root` after it is initialized: it is const, or every
+  // mention of it reads its value, reads a field of it, or calls a const member function on it.
+  static bool neverWritten(const VarDecl *Root, const FunctionDecl *Fn, ASTContext &Ctx) {
+    if (Root->getType().getNonReferenceType().isConstQualified())
+      return true;
+    if (Root->getType()->isReferenceType())
+      return false; // a non-const reference names storage something else can change
+    llvm::SmallVector<const DeclRefExpr *, 16> Refs;
+    collect<DeclRefExpr>(Fn->getBody(), Refs);
+    for (const DeclRefExpr *Ref : Refs) {
+      if (Ref->getDecl() != Root)
+        continue;
+      const Stmt *Use = useOf(Ref, Ctx);
+      if (isValueRead(Use))
+        continue;
+      const auto *ME = dyn_cast_or_null<MemberExpr>(Use);
+      if (!ME)
+        return false;
+      const Stmt *MemberUse = useOf(ME, Ctx);
+      if (isa<FieldDecl>(ME->getMemberDecl()) && isValueRead(MemberUse))
+        continue;
+      const auto *Call = dyn_cast_or_null<CXXMemberCallExpr>(MemberUse);
+      if (Call && Call->getCallee()->IgnoreParens() == ME && Call->getMethodDecl() && Call->getMethodDecl()->isConst())
+        continue;
+      return false;
+    }
+    return true;
+  }
+  // Every condition evaluated in S: if/loop/?: conditions and the operands of && and ||.
+  static void conditions(const Stmt *S, llvm::SmallVectorImpl<const Expr *> &Out) {
+    if (!S || isa<LambdaExpr>(S))
+      return;
+    const Expr *Cond = nullptr;
+    if (const auto *I = dyn_cast<IfStmt>(S))
+      Cond = I->getCond();
+    else if (const auto *W = dyn_cast<WhileStmt>(S))
+      Cond = W->getCond();
+    else if (const auto *D = dyn_cast<DoStmt>(S))
+      Cond = D->getCond();
+    else if (const auto *F = dyn_cast<ForStmt>(S))
+      Cond = F->getCond();
+    else if (const auto *C = dyn_cast<ConditionalOperator>(S))
+      Cond = C->getCond();
+    if (Cond)
+      Out.push_back(Cond);
+    if (const auto *B = dyn_cast<BinaryOperator>(S); B && B->isLogicalOp()) {
+      Out.push_back(B->getLHS());
+      Out.push_back(B->getRHS());
+    }
+    for (const Stmt *C : S->children())
+      conditions(C, Out);
+  }
+  static bool arraySize(const ArraySubscriptExpr *AE, ASTContext &Ctx, llvm::APInt &Size) {
+    const auto *AT = Ctx.getAsConstantArrayType(AE->getBase()->IgnoreParenImpCasts()->getType());
+    if (!AT)
+      return false;
+    Size = AT->getSize();
+    return true;
+  }
+
+  // Cond is what an FW_ASSERT asserts: execution continues past it only when it is true.
+  static bool asserted(const Expr *Cond, ASTContext &Ctx) {
+    const auto *CO = dyn_cast_or_null<ConditionalOperator>(useOf(Cond, Ctx));
+    if (!CO || CO->getCond()->IgnoreParenImpCasts() != Cond->IgnoreParenImpCasts())
+      return false;
+    const SourceManager &SM = Ctx.getSourceManager();
+    for (SourceLocation Loc = CO->getBeginLoc(); Loc.isMacroID(); Loc = SM.getImmediateMacroCallerLoc(Loc))
+      if (Lexer::getImmediateMacroName(Loc, SM, Ctx.getLangOpts()) == "FW_ASSERT")
+        return true;
+    return false;
+  }
+
+  // (a) `arr[x.e]` where `x` is an FPP enum object asserted valid: `FW_ASSERT(x.isValid())`
+  // comes before the access on every path, `x` cannot change, and every constant of the enum is a
+  // position of the array (so an array sized by NUM_CONSTANTS holds them all when the enum
+  // counts from 0; an enum with larger explicit values is not accepted).
+  static bool validEnumIndex(const ArraySubscriptExpr *AE, const FunctionDecl *Fn, ASTContext &Ctx) {
+    Path Index = pathOfValue(AE->getIdx());
+    llvm::APInt Size;
+    if (!Index || !Index.Field || !arraySize(AE, Ctx, Size))
+      return false;
+    const auto *ET = Index.Field->getType()->getAs<EnumType>();
+    if (!ET || ET->getDecl()->enumerators().empty())
+      return false;
+    for (const EnumConstantDecl *K : ET->getDecl()->enumerators())
+      if (K->getInitVal().isNegative() || K->getInitVal().getExtValue() >= static_cast<int64_t>(Size.getLimitedValue(INT64_MAX)))
+        return false;
+    if (!neverWritten(Index.Root, Fn, Ctx))
+      return false;
+    llvm::SmallVector<const Expr *, 16> Conds;
+    conditions(Fn->getBody(), Conds);
+    for (const Expr *Cond : Conds) {
+      const auto *Call = dyn_cast<CXXMemberCallExpr>(Cond->IgnoreParenImpCasts());
+      if (!Call || !Call->getMethodDecl() || !Call->getMethodDecl()->getIdentifier() || Call->getMethodDecl()->getName() != "isValid" ||
+          Call->getNumArgs() != 0 || Call->getMethodDecl()->getParent() != Index.Field->getParent())
+        continue;
+      Path Object = pathOfValue(Call->getImplicitObjectArgument());
+      if (Object && !Object.Field && Object.Root == Index.Root && asserted(Cond, Ctx) && dominatesUse(Cond, AE, Fn, Ctx))
+        return true;
+    }
+    return false;
+  }
+
+  // (b) `arr[v]` where the local `v` is only ever a cast or copy of a value that a relational
+  // check before the copy reads (`FW_ASSERT(x.e < N); v = T(x.e); arr[v]`), and neither `v` nor
+  // the checked value can change.
+  static bool checkedSource(const ValueDecl *V, const ArraySubscriptExpr *AE, const FunctionDecl *Fn, ASTContext &Ctx) {
+    const auto *Local = dyn_cast<VarDecl>(V);
+    if (!Local || !Local->isLocalVarDecl() || !Local->getInit() || Local->getType()->isReferenceType())
+      return false;
+    Path Source = pathOfValue(Local->getInit());
+    if (!Source || Source.Root == Local || !neverWritten(Local, Fn, Ctx) || !neverWritten(Source.Root, Fn, Ctx))
+      return false;
+    const Stmt *Copy = nullptr; // the declaration statement of `v`
+    llvm::SmallVector<const DeclStmt *, 16> Decls;
+    collect<DeclStmt>(Fn->getBody(), Decls);
+    for (const DeclStmt *DS : Decls)
+      if (llvm::is_contained(DS->decls(), Local))
+        Copy = DS;
+    if (!Copy)
+      return false;
+    llvm::SmallVector<const Expr *, 16> Conds;
+    conditions(Fn->getBody(), Conds);
+    for (const Expr *Cond : Conds) {
+      const auto *Rel = dyn_cast<BinaryOperator>(Cond->IgnoreParenImpCasts());
+      if (!Rel || !Rel->isRelationalOp())
+        continue;
+      if (!(pathOfValue(Rel->getLHS()) == Source) && !(pathOfValue(Rel->getRHS()) == Source))
+        continue;
+      if (dominatesUse(Cond, Copy, Fn, Ctx))
+        return true;
+    }
+    return false;
+  }
+
+  // (c) `arr[n]` after a loop that holds `n` under a constant: `n` starts at a constant, is
+  // changed nowhere but by `++`/`+= 1` in that loop (not in a loop nested in it), and the loop
+  // condition requires `n < B` (or `n <= B`) before every pass, so `n` never exceeds B - 1 plus
+  // the number of increments in one pass; that must be a position of the array.
+  static bool loopBounded(const ValueDecl *V, const ArraySubscriptExpr *AE, const FunctionDecl *Fn, ASTContext &Ctx) {
+    const auto *N = dyn_cast<VarDecl>(V);
+    llvm::APInt Size;
+    Expr::EvalResult Start;
+    if (!N || !N->isLocalVarDecl() || N->getType()->isReferenceType() || !N->getType()->isIntegerType() || !N->getInit() ||
+        N->getInit()->isValueDependent() || !N->getInit()->EvaluateAsInt(Start, Ctx) || !arraySize(AE, Ctx, Size))
+      return false;
+    int64_t Limit = static_cast<int64_t>(Size.getLimitedValue(INT64_MAX)); // positions are 0 .. Limit - 1
+    if (Start.Val.getInt().isNegative() || Start.Val.getInt().getExtValue() >= Limit)
+      return false;
+    llvm::SmallVector<const Stmt *, 8> Loops;
+    collectLoops(Fn->getBody(), Loops);
+    const SourceManager &SM = Ctx.getSourceManager();
+    for (const Stmt *Loop : Loops) {
+      if (!SM.isBeforeInTranslationUnit(Loop->getEndLoc(), AE->getBeginLoc()))
+        continue; // the access must follow the loop
+      const Expr *Cond = isa<ForStmt>(Loop) ? cast<ForStmt>(Loop)->getCond() : cast<WhileStmt>(Loop)->getCond();
+      int64_t Most = 0; // the largest value `n` can have when a pass starts
+      if (!Cond || !heldUnder(Cond, N, Ctx, Most))
+        continue;
+      // Every mention of `n` in the function is a read, or an increment by one in this loop.
+      llvm::SmallVector<const DeclRefExpr *, 16> Refs;
+      collect<DeclRefExpr>(Fn->getBody(), Refs);
+      int64_t Steps = 0;
+      bool Sound = true;
+      for (const DeclRefExpr *Ref : Refs) {
+        if (Ref->getDecl() != N)
+          continue;
+        const Stmt *Use = useOf(Ref, Ctx);
+        if (isValueRead(Use))
+          continue;
+        bool Step = false;
+        if (const auto *U = dyn_cast_or_null<UnaryOperator>(Use))
+          Step = U->isIncrementOp();
+        Expr::EvalResult By;
+        if (const auto *B = dyn_cast_or_null<BinaryOperator>(Use))
+          Step = B->getOpcode() == BO_AddAssign && B->getLHS()->IgnoreParens() == Ref && B->getRHS()->EvaluateAsInt(By, Ctx) &&
+                 By.Val.getInt() == 1;
+        if (!Step || !directlyIn(Use, Loop, Ctx)) {
+          Sound = false;
+          break;
+        }
+        ++Steps;
+      }
+      if (Sound && Most + Steps < Limit)
+        return true;
+    }
+    return false;
+  }
+  static void collectLoops(const Stmt *S, llvm::SmallVectorImpl<const Stmt *> &Out) {
+    if (!S || isa<LambdaExpr>(S))
+      return;
+    if (isa<ForStmt>(S) || isa<WhileStmt>(S))
+      Out.push_back(S);
+    for (const Stmt *C : S->children())
+      collectLoops(C, Out);
+  }
+  // Cond is a chain of `&&` one of whose operands is `n < B` / `n <= B` (or mirrored) with B constant.
+  static bool heldUnder(const Expr *Cond, const VarDecl *N, ASTContext &Ctx, int64_t &Most) {
+    Cond = Cond->IgnoreParenImpCasts();
+    const auto *B = dyn_cast<BinaryOperator>(Cond);
+    if (!B)
+      return false;
+    if (B->getOpcode() == BO_LAnd)
+      return heldUnder(B->getLHS(), N, Ctx, Most) || heldUnder(B->getRHS(), N, Ctx, Most);
+    if (!B->isRelationalOp())
+      return false;
+    bool Less = B->getOpcode() == BO_LT || B->getOpcode() == BO_LE;
+    const Expr *Lesser = (Less ? B->getLHS() : B->getRHS())->IgnoreParenImpCasts();
+    const Expr *Greater = Less ? B->getRHS() : B->getLHS();
+    const auto *DRE = dyn_cast<DeclRefExpr>(Lesser);
+    Expr::EvalResult Bound;
+    if (!DRE || DRE->getDecl() != N || Greater->isValueDependent() || !Greater->EvaluateAsInt(Bound, Ctx))
+      return false;
+    if (Bound.Val.getInt().isNegative() || Bound.Val.getInt().getActiveBits() > 31)
+      return false;
+    bool Strict = B->getOpcode() == BO_LT || B->getOpcode() == BO_GT;
+    Most = Bound.Val.getInt().getExtValue() - (Strict ? 1 : 0);
+    return true;
+  }
+  // S is part of Loop and of no loop or lambda nested in it.
+  static bool directlyIn(const Stmt *S, const Stmt *Loop, ASTContext &Ctx) {
+    for (const Stmt *P = parentStmt(S, Ctx); P; P = parentStmt(P, Ctx)) {
+      if (P == Loop)
+        return true;
+      if (isa<ForStmt>(P) || isa<WhileStmt>(P) || isa<DoStmt>(P) || isa<CXXForRangeStmt>(P) || isa<LambdaExpr>(P))
+        return false;
+    }
+    return false;
   }
 };
 

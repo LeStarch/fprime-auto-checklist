@@ -1,0 +1,9 @@
+# Deliberate divergences from the CodeQL oracle (CodeQL is wrong here).
+# -N reason: CodeQL reports line N, this port does not.  +N reason: the reverse.
+-95 FPP enum object asserted with FW_ASSERT(entry.isValid()) indexing an array that holds every constant; CodeQL sees no check of the field `e`
+-124 the same on a by-value enum object that nothing changes; CodeQL sees no check of the field `e`
+-137 index is an unchanged cast of a value range-checked before the copy; CodeQL sees no check of the copy
+-146 index is an unchanged copy of a local range-checked before the copy; CodeQL sees no check of the copy
+-186 index held under a constant by the && condition of the loop that just ended; CodeQL does not see the right operand of && as coming before the access
+-200 index held under a constant with two increments a pass still inside the array; CodeQL does not see the right operand of && as coming before the access
+-229 index held under a constant by `<=` in the loop that just ended; CodeQL does not see the right operand of && as coming before the access

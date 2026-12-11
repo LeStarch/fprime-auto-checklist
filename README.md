@@ -200,6 +200,20 @@ bound expression alone (`first + entry.count`, `(i + CHUNK) <= dataSize`,
 iterator, and `it != other.end()`.  CodeQL reports all of these; the
 differences are listed in the fixture's `divergence.txt`.
 
+`unchecked-array-index` (clang-tidy) accepts three more proofs that an index
+is inside the array.  (a) `arr[x.e]` where `x` is an FPP enum object, an
+`FW_ASSERT(x.isValid())` comes before the access on every path, nothing in
+the function can change `x`, and every constant of the enum is a position of
+the array (an array sized by the enum's `NUM_CONSTANTS`).  (b) `arr[v]` where
+the local `v` is initialized by a cast or copy of a value that a relational
+check reads before the copy, and neither `v` nor the checked value is changed
+anywhere in the function.  (c) `arr[n]` after a loop whose `&&` condition
+requires `n < B` for a constant `B`, when `n` starts at a constant, is changed
+only by increments of one in that loop, and the largest value it can leave
+the loop with is a position of the array.  The value a function returns is
+never taken to be in range; an enum that is only tested with `if`, a copy of
+a copy, and arithmetic on the checked value are still reported.
+
 `basic-int-types` (clang-tidy) judges an `auto` variable by the declared type
 of its initializer: `const auto fuel = (fuelParam == 0) ? 1 : fuelParam` with
 a `U64 fuelParam` is a `U64`, although the arithmetic conversions leave only
