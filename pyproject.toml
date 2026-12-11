@@ -9,7 +9,7 @@ description = "Pre-fill the F Prime Component Development Checklist from CodeQL 
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["PyYAML>=5"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "License :: OSI Approved :: Apache Software License",

@@ -33,11 +33,18 @@ _DEPLOYMENT = """module Dep {
 """
 
 
+def _workflow(repo: Path, text: str) -> None:
+    """Write the CI workflow; one that names no trigger is given a CI trigger."""
+    if "on:" not in text:
+        text = "on: [push, pull_request]\n" + text
+    (repo / ".github" / "workflows" / "ci.yml").write_text(text)
+
+
 def _repo(tmp_path: Path, workflow: str = _WORKFLOW) -> Path:
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / ".git").mkdir()
     (tmp_path / ".github" / "workflows").mkdir(parents=True)
-    (tmp_path / ".github" / "workflows" / "ci.yml").write_text(workflow)
+    _workflow(tmp_path, workflow)
     (tmp_path / "settings.ini").write_text("[fprime]\n")
     for name in ("Thing", "Other", "Ghost", "Unused", "Local"):
         (tmp_path / "Svc" / name).mkdir(parents=True)
@@ -198,8 +205,8 @@ def test_build_in_another_directory_does_not_build_the_root_project(tmp_path):
     _old(repo, _REGISTERED)
     assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
     assert _c1(repo, "Thing", tmp_path)["status"] == "pass"
-    (repo / ".github" / "workflows" / "ci.yml").write_text(
-        "jobs:\n  b:\n    steps:\n      - run: |\n          cd ./Deployments\n          fprime-util build\n"
+    _workflow(
+        repo, "jobs:\n  b:\n    steps:\n      - run: |\n          cd ./Deployments\n          fprime-util build\n"
     )
     assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
     assert _c1(repo, "Thing", tmp_path)["status"] == "pass"
@@ -210,9 +217,7 @@ def test_build_in_a_sibling_directory_of_the_same_project_does_not_count(tmp_pat
     (repo / "examples" / "Other").mkdir(parents=True)
     _old(repo, _REGISTERED)
     assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
-    (repo / ".github" / "workflows" / "ci.yml").write_text(
-        "jobs:\n  b:\n    steps:\n      - run: cd examples/Old && fprime-util build -j4\n"
-    )
+    _workflow(repo, "jobs:\n  b:\n    steps:\n      - run: cd examples/Old && fprime-util build -j4\n")
     assert _c1(repo, "Unused", tmp_path)["status"] == "pass"
 
 
@@ -231,7 +236,7 @@ def test_text_that_only_mentions_a_build_is_not_a_build(tmp_path):
     for step in (
         "      - run: fprime-util generate && fprime-util build -j4 2>&1 | cat\n",
         "      - uses: nasa/fprime-actions/build@devel\n",
-        "      - run: fprime-util check --all\n        working-directory: ${{ github.workspace }}\n",
+        "      - run: fprime-util build --all\n        working-directory: ${{ github.workspace }}\n",
     ):
         repo = _repo(tmp_path / str(abs(hash(step))), "jobs:\n  b:\n    steps:\n" + step)
         assert list(_topology.ci_projects(repo)) == [repo.resolve()], step
@@ -251,3 +256,49 @@ def test_repository_without_the_deployment_keyword_reads_cmake_for_deployments(t
     # With the keyword in use anywhere, only the keyword counts.
     dep.write_text(dep.read_text().replace("topology Dep", "deployment topology Dep"))
     assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
+
+
+# Review round 2, row 4: the workflow is read as YAML; only a plain build that can run counts.
+def test_disabled_or_non_ci_build_is_not_a_build(tmp_path):
+    job = "jobs:\n  b:\n    steps:\n"
+    for name, workflow in {
+        "step-if-false": job
+        + "      - if: false\n        run: |\n          cd Deployments\n          fprime-util build\n",
+        "step-if-false-expression": job + "      - if: ${{ false }}\n        run: fprime-util build\n",
+        "job-if-false": "jobs:\n  b:\n    if: false\n    steps:\n      - run: fprime-util build\n",
+        "dispatch-only": "on:\n  workflow_dispatch:\n" + job + "      - run: fprime-util build\n",
+        "release-only": "on: release\n" + job + "      - run: fprime-util build\n",
+        "false-and": job + "      - run: false && fprime-util build\n",
+        "or": job + "      - run: fprime-util generate || fprime-util build\n",
+        "check": job + "      - run: fprime-util check --all\n",
+        "ut-build": job + "      - run: fprime-util build --ut\n",
+        "ut-action": job + "      - uses: nasa/fprime-actions/run-unit-tests@devel\n",
+        "heredoc": job
+        + "      - run: |\n          cat > notes.txt <<EOF\n          fprime-util build\n          EOF\n",
+        "comment": job + "      - run: |\n          ls # fprime-util build\n          # fprime-util build\n",
+        "quoted": job + "      - run: echo 'x; fprime-util build'\n",
+        "subshell-or": job + "      - run: true || (fprime-util build)\n",
+        "not-yaml": "jobs: [\n      - run: fprime-util build\n",
+    }.items():
+        repo = _repo(tmp_path / name, workflow)
+        assert _topology.ci_projects(repo) == {}, name
+        assert _c1(repo, "Thing", tmp_path)["status"] == "fail", name
+    for name, workflow in {
+        "if-expression": job + "      - if: github.event_name == 'push'\n        run: fprime-util build\n",
+        "schedule": "on:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_dispatch:\n"
+        + job
+        + "      - run: fprime-util build\n",
+        "after-heredoc": job
+        + "      - run: |\n          cat > n.txt <<EOF\n          text\n          EOF\n          fprime-util build -j4\n",
+        "continued": job
+        + "      - run: |\n          fprime-util generate &&\n            fprime-util build --all --jobs \"$(nproc || printf '%s\\n' 1)\" 2>&1 | cat\n",
+        "action-input": job
+        + '      - uses: nasa/fprime-actions/build@devel\n        with:\n          working-directory: "."\n',
+    }.items():
+        repo = _repo(tmp_path / name, workflow)
+        assert list(_topology.ci_projects(repo)) == [repo.resolve()], name
+    repo = _repo(
+        tmp_path / "job-default",
+        "jobs:\n  b:\n    defaults:\n      run:\n        working-directory: Deployments\n    steps:\n      - run: fprime-util build\n",
+    )
+    assert list(_topology.ci_projects(repo)) == [(repo / "Deployments").resolve()]

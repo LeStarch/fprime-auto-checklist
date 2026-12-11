@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+import yaml
+
 from ._fpp import strip_comments_and_strings
 
 _TOKEN_RE = re.compile(
@@ -21,13 +23,12 @@ _TOKEN_RE = re.compile(
     r"|\b(instance|import)\s+([\w.]+)"
     r"|[{}]"
 )
-_ACTION_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*nasa/fprime-actions/(build|run-unit-tests)\b")
-_COMMAND_RE = re.compile(r"fprime-util\s+(build|check)\b(.*)")
-_WORKDIR_RE = re.compile(r"^\s*(?:-\s*)?working-directory:\s*[\"']?([^\"'#]+?)[\"']?\s*(?:#.*)?$")
-_STEP_RE = re.compile(r"^\s*-\s")
-_RUN_RE = re.compile(r"^\s*(?:-\s*)?run:\s*[|>]?[-+]?\s*")
-_CD_RE = re.compile(r"cd\s+[\"']?([^\"'\s]+)[\"']?\s*$")
+_ACTION_RE = re.compile(r"^nasa/fprime-actions/build(@|$)")
+_HEREDOC_RE = re.compile(r"<<-?\s*[\"']?(\w+)")
 _WORKSPACE = "${{ github.workspace }}"
+#: Events that run a workflow as CI.  One started only by hand, by a release or by another
+#: workflow is not counted.
+_CI_EVENTS = {"push", "pull_request", "pull_request_target", "merge_group", "schedule"}
 _DEPLOYMENT_CMAKE_RE = re.compile(r"\bregister_fprime_deployment\s*\(")
 
 
@@ -152,52 +153,169 @@ def _within(directory: Path, root: Path) -> bool:
     return root in [directory, *directory.parents]
 
 
-def _step_builds(lines: List[str], root: Path) -> List[Path]:
-    """Directories in which one workflow step runs an F Prime build or unit-test run.
+def _disabled(node: dict) -> bool:
+    """``if: false`` (also ``${{ false }}``).  Any other condition is taken as one that can hold."""
+    condition = str(node.get("if", "")).strip()
+    match = re.fullmatch(r"\$\{\{(.*)\}\}", condition)
+    return (match.group(1).strip() if match else condition).lower() == "false"
 
-    The step's ``working-directory:`` and the ``cd`` commands before the build give the
-    directory.  Only a command that is ``fprime-util build``/``check`` counts (not text that
-    mentions it), and not one limited to a ``--target``.  A directory the reader cannot work
-    out (an expression other than the workspace) is not counted.
+
+def _commands(script: str):
+    """``(command, runs)`` for each command of a shell script, in order.
+
+    ``runs`` is false for a command that a literal ``false &&`` or any ``||`` guards, and for the
+    tail of a pipeline.  Heredoc bodies and comments are not commands.  Quotes, ``$( )`` and
+    parentheses are kept whole, so a subshell or an ``if``/``for`` body is not read as commands.
     """
-    start: Optional[Path] = root
-    action = False
-    for line in lines:
-        match = _WORKDIR_RE.match(line)
+    lines: List[str] = []
+    tag: Optional[str] = None
+    pending = ""
+    for raw in script.splitlines():
+        if tag is not None:
+            if raw.strip() == tag:
+                tag = None
+            continue
+        line = pending + raw.strip()
+        pending = ""
+        if line.endswith("\\"):
+            pending = line[:-1] + " "
+            continue
+        if line.endswith(("&&", "||", "|")):
+            pending = line + " "
+            continue
+        match = _HEREDOC_RE.search(line)
         if match:
-            value = match.group(1).strip()
-            if value == _WORKSPACE:
-                start = root
-            elif "$" in value:
-                start = None
-            else:
-                start = (root / value).resolve()
-        action |= bool(_ACTION_RE.match(line))
-    if start is None or not start.is_dir() or not _within(start, root):
-        return []
-    found = [start] if action else []
-    cwd: Optional[Path] = start
+            tag = match.group(1)
+        lines.append(line)
+    lines.append(pending)
     for line in lines:
-        for command in re.split(r"&&|\|\||[;|]", _RUN_RE.sub("", line, count=1)):
-            command = command.strip()
-            match = _CD_RE.match(command)
-            if match:
-                target = match.group(1)
-                cwd = None if cwd is None or "$" in target else (cwd / target).resolve()
-                if cwd is not None and not (cwd.is_dir() and _within(cwd, root)):
-                    cwd = None
+        parts: List[Tuple[str, str]] = []  # (operator before, command)
+        operator, current, quote, depth, i = ";", "", "", 0, 0
+        while i < len(line):
+            char = line[i]
+            if quote:
+                quote = "" if char == quote else quote
+            elif char in "\"'":
+                quote = char
+            elif char in "({":
+                depth += 1
+            elif char in ")}":
+                depth -= 1
+            elif char == "#" and depth == 0 and (not current or current[-1].isspace()):
+                break
+            elif depth == 0 and (char in ";|" or line.startswith("&&", i)):
+                parts.append((operator, current.strip()))
+                operator = line[i : i + 2] if line[i : i + 2] in ("&&", "||") else char
+                current = ""
+                i += len(operator)
                 continue
-            match = _COMMAND_RE.match(command)
-            if match and cwd is not None and "--target" not in match.group(2):
-                found.append(cwd)
+            current += char
+            i += 1
+        parts.append((operator, current.strip()))
+        runs = True
+        previous = ""
+        for operator, command in parts:
+            if operator == ";":
+                runs = True
+            elif operator == "&&":
+                runs = runs and previous != "false"
+            elif operator == "||":
+                runs = False
+            if command:
+                yield command, runs and operator != "|"
+            previous = command
+
+
+def _is_build(command: str) -> bool:
+    """``fprime-util build`` of the whole directory: not ``check``, not a unit-test build
+    (``--ut``), not limited to a ``--target``."""
+    words = command.split()
+    return words[:2] == ["fprime-util", "build"] and not any(
+        word.startswith(("--ut", "--target")) for word in words[2:]
+    )
+
+
+def _directory(value, root: Path) -> Optional[Path]:
+    """The directory a ``working-directory:`` names; None when the reader cannot work it out
+    (an expression other than the workspace) or it is not a directory of the repository."""
+    if value is None:
+        return root
+    value = str(value).strip()
+    if value == _WORKSPACE:
+        return root
+    if "$" in value:
+        return None
+    directory = (root / value).resolve()
+    return directory if directory.is_dir() and _within(directory, root) else None
+
+
+def _step_builds(step: dict, default, root: Path) -> List[Path]:
+    """Directories in which one workflow step runs an F Prime build.
+
+    The step's ``working-directory:`` (its own, its action input, or the job's or workflow's
+    default) and the ``cd`` commands before the build give the directory.  Only a step that
+    can run (no ``if: false``) counts, and in it only the fprime-actions ``build`` action or a
+    command that is a plain ``fprime-util build`` and is reached; see ``_commands`` and ``_is_build``.
+    """
+    if _disabled(step):
+        return []
+    inputs = step.get("with") if isinstance(step.get("with"), dict) else {}
+    start = _directory(step.get("working-directory", inputs.get("working-directory", default)), root)
+    if start is None:
+        return []
+    if _ACTION_RE.match(str(step.get("uses", ""))):
+        return [start]
+    found: List[Path] = []
+    cwd: Optional[Path] = start
+    for command, runs in _commands(str(step.get("run", ""))):
+        if not runs:
+            continue
+        words = command.split()
+        if words[0] == "cd":
+            target = words[1].strip("\"'") if len(words) == 2 else "$"
+            cwd = None if cwd is None or "$" in target else (cwd / target).resolve()
+            if cwd is not None and not (cwd.is_dir() and _within(cwd, root)):
+                cwd = None
+        elif cwd is not None and _is_build(command):
+            found.append(cwd)
+    return found
+
+
+def _default_directory(node: dict, inherited):
+    defaults = node.get("defaults")
+    run = defaults.get("run") if isinstance(defaults, dict) else None
+    return run.get("working-directory", inherited) if isinstance(run, dict) else inherited
+
+
+def _workflow_builds(text: str, root: Path) -> List[Path]:
+    try:
+        workflow = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return []
+    if not isinstance(workflow, dict):
+        return []
+    # YAML 1.1 reads the key `on` as the boolean true.
+    events = workflow.get("on", workflow.get(True))
+    events = [events] if isinstance(events, str) else list(events or [])
+    if not _CI_EVENTS.intersection(map(str, events)):
+        return []
+    found: List[Path] = []
+    jobs = workflow.get("jobs")
+    for job in jobs.values() if isinstance(jobs, dict) else []:
+        if not isinstance(job, dict) or _disabled(job) or not isinstance(job.get("steps"), list):
+            continue
+        default = _default_directory(job, _default_directory(workflow, None))
+        for step in job["steps"]:
+            if isinstance(step, dict):
+                found.extend(_step_builds(step, default, root))
     return found
 
 
 def ci_projects(root: Path) -> Dict[Path, str]:
     """``{directory: workflow file}`` for the directories in which the repository's CI builds.
 
-    A workflow step builds when it runs ``fprime-util build``/``check`` or uses the
-    fprime-actions ``build``/``run-unit-tests`` actions; see ``_step_builds`` for where.
+    A workflow counts when a CI event starts it (``_CI_EVENTS``); in it, every job and step
+    that is not disabled; see ``_step_builds`` for what a build is and where it runs.
     """
     root = root.resolve()
     builds: Dict[Path, str] = {}
@@ -207,18 +325,8 @@ def ci_projects(root: Path) -> Dict[Path, str]:
             text = workflow.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        step: List[str] = []
-        steps = [step]
-        for line in text.splitlines():
-            if line.lstrip().startswith("#"):
-                continue
-            if _STEP_RE.match(line):
-                step = []
-                steps.append(step)
-            step.append(line)
-        for step in steps:
-            for directory in _step_builds(step, root):
-                builds.setdefault(directory, workflow.name)
+        for directory in _workflow_builds(text, root):
+            builds.setdefault(directory, workflow.name)
     return builds
 
 
