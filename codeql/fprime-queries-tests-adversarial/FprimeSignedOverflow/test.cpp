@@ -54,3 +54,8 @@ I32 bounded(I32 a) {
   return a * 4;
 }
 I32 member(S s) { return s.a - s.b; }
+const I64 US_PER_S = 1000000;
+I64 widenedTimesConstant(U32 s, U32 us) { return static_cast<I64>(s) * US_PER_S + us; }
+I64 castAfterMultiply(I32 a, I32 b) { return static_cast<I64>(a * b); }
+I64 widenedTimesWide(U32 s, I64 scale) { return static_cast<I64>(s) * scale; }
+I32 narrowProduct(I16 a, I32 b) { return a * b; }

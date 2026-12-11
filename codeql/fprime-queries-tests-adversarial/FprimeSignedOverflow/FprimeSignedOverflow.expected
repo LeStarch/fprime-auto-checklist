@@ -12,3 +12,6 @@
 | test.cpp:49:49:49:53 | ... + ... | Signed int + may overflow; its operands are not range-checked beforehand. |
 | test.cpp:50:21:50:63 | ... + ... | Signed int + may overflow; its operands are not range-checked beforehand. |
 | test.cpp:56:26:56:34 | ... - ... | Signed int - may overflow; its operands are not range-checked beforehand. |
+| test.cpp:59:63:59:67 | ... * ... | Signed long long * may overflow; its operands are not range-checked beforehand. |
+| test.cpp:60:49:60:75 | ... * ... | Signed long long * may overflow; its operands are not range-checked beforehand. |
+| test.cpp:61:42:61:46 | ... * ... | Signed int * may overflow; its operands are not range-checked beforehand. |

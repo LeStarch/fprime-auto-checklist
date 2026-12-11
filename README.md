@@ -156,12 +156,26 @@ untouched and a stale entry fails the test.  Current divergences:
 function-like macro, not a constant; a call through a const-qualified
 function-pointer *variable* is a const call; an `if`/`switch` whose condition
 reads a field gates a cyclic event even inside `&&`/`||`; an array-typed
-parameter is a pointer that must be checked before use.  On nasa/fprime the two engines agree on
+parameter is a pointer that must be checked before use; a signed product or
+sum whose worst case over its operand types fits the result type cannot
+overflow.  On nasa/fprime the two engines agree on
 ~81% of findings; the residue is CodeQL's global call-graph purity analysis
 (`no-boolean-side-effects`), its range analysis (`signed-overflow`),
 cross-translation-unit deferred command responses, and CodeQL's reporting of
 template-instantiation literals at the template's line (`magic-numbers`).  A literal that is
 the whole array subscript (`a[14]`) is not a magic number; `a[n + 14]` is.
+
+`signed-overflow` (clang-tidy mode) does not report a signed `+`, `-` or `*`
+whose exact worst-case range fits the type it is computed in.  An operand's
+range is its type's (through value-preserving integer conversions and nested
+`+ - *`), or the single value of an integer literal, or of a `const`/`constexpr`
+integer or enumerator that is defined, with an initialiser built only from
+literals and other such constants, in a file under the analysed source's own
+directory.  A parameter, a non-const or volatile or weak variable, a member
+field, a template-dependent value, anything spelled through a macro, and a
+constant defined outside that directory or on a path containing `config` are
+bounded by their type only.  Shifts, division, calls and pointer differences
+are never narrowed below their type, so `ptr - base` is always reported.
 
 `command-response` accepts a handler that responds on every path, stores the
 opcode and sequence number in two members, or passes a record holding both

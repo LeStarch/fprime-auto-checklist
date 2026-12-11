@@ -6,6 +6,7 @@
 
 #include "clang/AST/ParentMapContext.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "llvm/Support/Path.h"
 
 using namespace clang::ast_matchers;
 
@@ -40,6 +41,176 @@ template <typename NodeT> void collect(const Stmt *S, llvm::SmallVectorImpl<cons
   for (const Stmt *C : S->children())
     collect<NodeT>(C, Out);
 }
+
+// Worst-case value ranges for cpp/fprime/signed-overflow: an operand is bounded by its type, or by
+// a constant fixed in the component's own sources; anything else keeps its full type range.
+class RangeProof {
+public:
+  explicit RangeProof(ASTContext &Ctx) : Ctx(Ctx), SM(Ctx.getSourceManager()) {}
+
+  // True when the exact result of this signed + - * fits its type for every operand value.
+  bool fits(const BinaryOperator *Op) const {
+    llvm::Optional<Range> Type = typeRange(Op->getType());
+    if (!Type || !Op->getType()->isSignedIntegerType())
+      return false;
+    llvm::Optional<Range> Result = arithmetic(Op);
+    return Result && within(*Result, *Type);
+  }
+
+private:
+  struct Range {
+    llvm::APInt Lo, Hi;
+  };
+  // Operand ranges stay within 64-bit types, so no product or sum leaves 160 signed bits.
+  static constexpr unsigned Bits = 160;
+  static constexpr unsigned MaxDepth = 64;
+  ASTContext &Ctx;
+  const SourceManager &SM;
+
+  static bool within(const Range &Inner, const Range &Outer) { return Inner.Lo.sge(Outer.Lo) && Inner.Hi.sle(Outer.Hi); }
+  static Range point(const llvm::APSInt &V) {
+    llvm::APInt Wide = V.isSigned() ? V.sext(Bits) : V.zext(Bits);
+    return {Wide, Wide};
+  }
+  llvm::Optional<Range> typeRange(QualType T) const {
+    T = T.getCanonicalType();
+    if (const auto *ET = T->getAs<EnumType>(); ET && ET->getDecl()->getIntegerType().isNull())
+      return llvm::None;
+    if (!T->isIntegralOrEnumerationType())
+      return llvm::None;
+    unsigned Width = Ctx.getIntWidth(T);
+    if (Width == 0 || Width > 64)
+      return llvm::None;
+    if (T->isSignedIntegerOrEnumerationType())
+      return Range{llvm::APInt::getSignedMinValue(Width).sext(Bits), llvm::APInt::getSignedMaxValue(Width).sext(Bits)};
+    return Range{llvm::APInt(Bits, 0), llvm::APInt::getMaxValue(Width).zext(Bits)};
+  }
+  llvm::Optional<Range> arithmetic(const BinaryOperator *Op, unsigned Depth = 0) const {
+    llvm::Optional<Range> L = rangeOf(Op->getLHS(), Depth + 1);
+    llvm::Optional<Range> R = rangeOf(Op->getRHS(), Depth + 1);
+    if (!L || !R)
+      return llvm::None;
+    switch (Op->getOpcode()) {
+    case BO_Add:
+      return Range{L->Lo + R->Lo, L->Hi + R->Hi};
+    case BO_Sub:
+      return Range{L->Lo - R->Hi, L->Hi - R->Lo};
+    case BO_Mul: {
+      llvm::APInt Products[] = {L->Lo * R->Lo, L->Lo * R->Hi, L->Hi * R->Lo, L->Hi * R->Hi};
+      Range Out{Products[0], Products[0]};
+      for (const llvm::APInt &P : Products) {
+        Out.Lo = llvm::APIntOps::smin(Out.Lo, P);
+        Out.Hi = llvm::APIntOps::smax(Out.Hi, P);
+      }
+      return Out;
+    }
+    default:
+      return llvm::None;
+    }
+  }
+  // The range of E's value; None when E is not an integer of at most 64 bits.
+  llvm::Optional<Range> rangeOf(const Expr *E, unsigned Depth) const {
+    llvm::Optional<Range> Type = typeRange(E->getType());
+    if (!Type || Depth > MaxDepth || spelledInMacro(E->getSourceRange()))
+      return Type;
+    if (const auto *P = dyn_cast<ParenExpr>(E))
+      return narrowed(rangeOf(P->getSubExpr(), Depth + 1), Type);
+    if (const auto *L = dyn_cast<IntegerLiteral>(E))
+      return narrowed(point(llvm::APSInt(L->getValue(), E->getType()->isUnsignedIntegerType())), Type);
+    if (const auto *C = dyn_cast<CastExpr>(E)) {
+      // A conversion keeps the value only when the operand's whole range is representable.
+      if (C->getCastKind() == CK_LValueToRValue || C->getCastKind() == CK_NoOp || C->getCastKind() == CK_IntegralCast)
+        return narrowed(rangeOf(C->getSubExpr(), Depth + 1), Type);
+      return Type;
+    }
+    if (const auto *B = dyn_cast<BinaryOperator>(E))
+      return narrowed(arithmetic(B, Depth), Type);
+    if (isa<DeclRefExpr>(E) || isa<MemberExpr>(E)) {
+      const ValueDecl *D = isa<DeclRefExpr>(E) ? cast<DeclRefExpr>(E)->getDecl() : cast<MemberExpr>(E)->getMemberDecl();
+      if (llvm::Optional<llvm::APSInt> V = fixedConstant(D, Depth + 1))
+        return narrowed(point(*V), Type);
+    }
+    return Type;
+  }
+  // `Sub` when every value of it is representable in the type, else the whole type.
+  static llvm::Optional<Range> narrowed(llvm::Optional<Range> Sub, llvm::Optional<Range> Type) {
+    return Sub && within(*Sub, *Type) ? Sub : Type;
+  }
+
+  bool spelledInMacro(SourceRange R) const { return R.getBegin().isMacroID() || R.getEnd().isMacroID(); }
+  // Written in the directory of the file being analysed (the component), never under config/.
+  bool inComponentSources(SourceLocation Loc) const {
+    if (Loc.isInvalid() || Loc.isMacroID())
+      return false;
+    const FileEntry *Main = SM.getFileEntryForID(SM.getMainFileID());
+    const FileEntry *File = SM.getFileEntryForID(SM.getFileID(Loc));
+    if (!Main || !File || Main->tryGetRealPathName().empty() || File->tryGetRealPathName().empty())
+      return false;
+    StringRef Dir = llvm::sys::path::parent_path(Main->tryGetRealPathName());
+    StringRef Path = File->tryGetRealPathName();
+    if (Dir.empty() || !Path.consume_front(Dir) || !Path.startswith("/"))
+      return false;
+    return !File->tryGetRealPathName().contains_insensitive("config");
+  }
+  // The value of a const integer or enumerator whose initialiser is built only from literals
+  // and other such constants, all written in the component's own sources and outside macros.
+  llvm::Optional<llvm::APSInt> fixedConstant(const ValueDecl *D, unsigned Depth) const {
+    if (Depth > MaxDepth)
+      return llvm::None;
+    if (const auto *EC = dyn_cast<EnumConstantDecl>(D)) {
+      const auto *ED = cast<EnumDecl>(EC->getDeclContext());
+      if (ED->isDependentContext() || !inComponentSources(ED->getBeginLoc()) || !inComponentSources(ED->getEndLoc()))
+        return llvm::None;
+      for (const EnumConstantDecl *Each : ED->enumerators())
+        if (spelledInMacro(Each->getSourceRange()) || (Each->getInitExpr() && !fixedInitialiser(Each->getInitExpr(), Depth + 1)))
+          return llvm::None;
+      return EC->getInitVal();
+    }
+    const auto *VD = dyn_cast<VarDecl>(D);
+    if (!VD || isa<ParmVarDecl>(VD))
+      return llvm::None;
+    const VarDecl *Def = nullptr;
+    const Expr *Init = VD->getAnyInitializer(Def);
+    QualType T = VD->getType();
+    if (!Init || !Def || !T.isConstQualified() || T.isVolatileQualified() || !T->isIntegralOrEnumerationType() ||
+        !typeRange(T))
+      return llvm::None;
+    if (Def->isWeak() || Def->getDeclContext()->isDependentContext() || Init->isValueDependent() ||
+        isTemplateInstantiation(Def->getTemplateSpecializationKind()))
+      return llvm::None;
+    for (const VarDecl *Redecl : Def->redecls())
+      if (!inComponentSources(Redecl->getBeginLoc()) || !inComponentSources(Redecl->getEndLoc()))
+        return llvm::None;
+    if (!fixedInitialiser(Init, Depth + 1))
+      return llvm::None;
+    Expr::EvalResult Value;
+    if (!Init->EvaluateAsInt(Value, Ctx) || Value.HasSideEffects || Value.HasUndefinedBehavior)
+      return llvm::None;
+    return Value.Val.getInt();
+  }
+  bool fixedInitialiser(const Expr *E, unsigned Depth) const {
+    if (Depth > MaxDepth || spelledInMacro(E->getSourceRange()) || !typeRange(E->getType()))
+      return false;
+    if (const auto *F = dyn_cast<FullExpr>(E))
+      return fixedInitialiser(F->getSubExpr(), Depth + 1);
+    if (const auto *P = dyn_cast<ParenExpr>(E))
+      return fixedInitialiser(P->getSubExpr(), Depth + 1);
+    if (isa<IntegerLiteral>(E))
+      return true;
+    if (const auto *C = dyn_cast<CastExpr>(E))
+      return (C->getCastKind() == CK_LValueToRValue || C->getCastKind() == CK_NoOp ||
+              C->getCastKind() == CK_IntegralCast) &&
+             fixedInitialiser(C->getSubExpr(), Depth + 1);
+    if (const auto *U = dyn_cast<UnaryOperator>(E))
+      return (U->getOpcode() == UO_Minus || U->getOpcode() == UO_Plus) && fixedInitialiser(U->getSubExpr(), Depth + 1);
+    if (const auto *B = dyn_cast<BinaryOperator>(E))
+      return (B->getOpcode() == BO_Add || B->getOpcode() == BO_Sub || B->getOpcode() == BO_Mul) &&
+             fixedInitialiser(B->getLHS(), Depth + 1) && fixedInitialiser(B->getRHS(), Depth + 1);
+    if (const auto *R = dyn_cast<DeclRefExpr>(E))
+      return fixedConstant(R->getDecl(), Depth + 1).has_value();
+    return false;
+  }
+};
 
 } // namespace
 
@@ -128,6 +299,8 @@ public:
     QualType T = fullyConvertedType(Op, *R.Context);
     if (!T->isSignedIntegerType() || T->isEnumeralType())
       return;
+    if (RangeProof(*R.Context).fits(Op))
+      return; // the worst case over the operand types and component constants cannot overflow
     const Expr *L = Op->getLHS()->IgnoreParenImpCasts();
     const Expr *Rr = Op->getRHS()->IgnoreParenImpCasts();
     if (isa<IntegerLiteral>(L) || isa<IntegerLiteral>(Rr) || isa<CharacterLiteral>(L) || isa<CharacterLiteral>(Rr))
