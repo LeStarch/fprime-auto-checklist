@@ -14,6 +14,7 @@ FIXTURES = ROOT / "native" / "test" / "fixtures"
 
 #: fixture file -> the check it exercises
 CASES = {
+    "basic_int_auto.cpp": "fprime-basic-int-types",
     "magic_numbers_float_unit.cpp": "fprime-magic-numbers",
     "command_response_nonlocal_storage.cpp": "fprime-command-response",
 }

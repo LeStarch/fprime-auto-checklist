@@ -184,6 +184,16 @@ Floating 0, 1 and -1 (`0.0`, `1.0f`, `-1.0f`) are trivial values in
 both engines, as integer 0 and 1 are; no other value was added, and a
 literal in a `case` label or a `static_assert` is still reported.
 
+`basic-int-types` (clang-tidy) judges an `auto` variable by the declared type
+of its initializer: `const auto fuel = (fuelParam == 0) ? 1 : fuelParam` with
+a `U64 fuelParam` is a `U64`, although the arithmetic conversions leave only
+`unsigned long` to deduce.  The initializer is followed through parentheses,
+implicit conversions, the arms of `?:` and the operands of arithmetic to an
+operand declared with a sized typedef whose type is exactly the deduced one.
+Still reported: `auto x = 1`, `auto x = rawCall()` returning a basic type, a
+promotion (`auto x = u8 + 1` is an `int`), `sizeof`, and a basic type spelled
+out.
+
 `command-response` accepts a handler that responds on every path, stores the
 opcode and sequence number in two places of non-local storage, or passes a
 record holding both to a call (such as a state machine `sendSignal` or a queue
