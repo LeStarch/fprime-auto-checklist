@@ -36,15 +36,14 @@
 +265 `goto` in the loop body; CodeQL only asks for a bound and a step
 +268 label in the loop body, entered from outside the loop; CodeQL only asks for a bound and a step
 +273 `case` of an enclosing `switch` inside the loop body; CodeQL only asks for a bound and a step
--316 iterator walk whose body calls a visible member function that leaves the container alone and a const base function; CodeQL sees no relational bound
 -317 iterator walk whose body calls a by-value free function and copies a record out; CodeQL sees no relational bound
--318 iterator walk whose body uses a local object, a const call and a scalar member write; CodeQL sees no relational bound
 -352 iterator walk over a local container whose body calls a visible clean function; CodeQL sees no relational bound
 -359 iterator walk whose body calls a visible const member function that only reads; CodeQL sees no relational bound
--360 iterator walk whose body calls an unseen const function of a class that holds no pointer; CodeQL sees no relational bound
--366 iterator walk whose body uses a local object of a class that holds no pointer; CodeQL sees no relational bound
 -379 iterator walk whose body writes a local array and a scalar member and copies the element out; CodeQL sees no relational bound
 +391 constant bound the U8 counter cannot reach (`i < 300`), so the loop never ends; CodeQL accepts any constant bound
 +392 `i <= 255` on a U8 counter is always true; CodeQL accepts any constant bound
 -394 remainder by a constant that fits the counter (`p % 200`, U8 counter); CodeQL has no constant-cap rule
 -397 remainder by a constant that fits the counter (`p % 1000`, U32 counter); CodeQL has no constant-cap rule
+-429 iterator walk whose body builds and copies a trivially constructed record; CodeQL sees no relational bound
+-430 iterator walk whose body builds an object whose constructor and destructor are visible and write only the object; CodeQL sees no relational bound
+-434 iterator walk whose body calls a visible const member function that only reads; CodeQL sees no relational bound

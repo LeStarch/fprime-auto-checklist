@@ -1185,6 +1185,58 @@ private:
         return false;
     return true;
   }
+  // A type whose implicit special member functions run no code this check has not read: an
+  // arithmetic or enumeration type, or a class with no user-declared constructor, destructor or
+  // assignment and no default member initializer, made only of such types.
+  static bool plainType(QualType T, unsigned Depth = 0) {
+    T = T.getCanonicalType();
+    while (const auto *A = dyn_cast<ArrayType>(T.getTypePtr()))
+      T = A->getElementType().getCanonicalType();
+    if (T->isArithmeticType() || T->isEnumeralType())
+      return true;
+    const CXXRecordDecl *RD = T->getAsCXXRecordDecl();
+    RD = RD ? RD->getDefinition() : nullptr;
+    if (!RD || Depth > 8 || RD->isUnion() || RD->isLambda() || RD->isPolymorphic() || RD->hasUserDeclaredConstructor() ||
+        RD->hasUserDeclaredDestructor() || RD->hasUserDeclaredCopyAssignment() || RD->hasUserDeclaredMoveAssignment() ||
+        RD->hasInClassInitializer())
+      return false;
+    return memberwise(RD, Depth);
+  }
+  static bool memberwise(const CXXRecordDecl *RD, unsigned Depth = 0) {
+    for (const CXXBaseSpecifier &B : RD->bases())
+      if (!plainType(B.getType(), Depth + 1))
+        return false;
+    for (const FieldDecl *F : RD->fields())
+      if (!plainType(F->getType(), Depth + 1))
+        return false;
+    return true;
+  }
+  // A special member function (constructor, destructor, assignment) the body may run: trivial,
+  // implicit over plain members, or written out in this translation unit and itself accepted.
+  static bool special(const CXXMethodDecl *M, Walk &W, unsigned Depth) {
+    if (!M || M->isDeleted() || M->isVirtual())
+      return false;
+    if (M->isTrivial())
+      return true;
+    if (M->isImplicit() || M->isDefaulted())
+      return !M->getParent()->hasInClassInitializer() && !M->getParent()->isPolymorphic() && memberwise(M->getParent());
+    return followed(M, W, Own, Depth);
+  }
+  // Destroying an object of type T runs only code the body may run.
+  static bool destroyed(QualType T, Walk &W, unsigned Depth) {
+    T = T.getNonReferenceType().getCanonicalType();
+    while (const auto *A = dyn_cast<ArrayType>(T.getTypePtr()))
+      T = A->getElementType().getCanonicalType();
+    const CXXRecordDecl *RD = T->getAsCXXRecordDecl();
+    RD = RD ? RD->getDefinition() : nullptr;
+    if (!RD)
+      return !T->isRecordType() && !T->isDependentType();
+    if (RD->hasTrivialDestructor())
+      return true;
+    if (const CXXDestructorDecl *D = RD->getDestructor(); D && !D->isImplicit() && !D->isDefaulted())
+      return special(D, W, Depth) && memberwise(RD);
+    return !RD->isPolymorphic() && memberwise(RD);
+  }
   // No parameter gives the callee something to write through.
   static bool takesNothingToWrite(const FunctionDecl *F) {
     if (F->isVariadic())
@@ -1268,11 +1320,8 @@ private:
     Obj = Obj->IgnoreParenImpCasts();
     const bool OnThis = isa<CXXThisExpr>(Obj);
     const bool Visible = M->hasBody() && !(M->isImplicit() || M->isDefaulted());
-    if (M->isConst()) {
-      if (Visible)
-        return followed(M, W, OnThis ? (Me == Own ? Other : Me) : Other, Depth);
-      return sealed(QualType(M->getParent()->getTypeForDecl(), 0), W, true);
-    }
+    if (M->isConst()) // one with no body here may write the container through a global
+      return Visible && followed(M, W, OnThis ? (Me == Own ? Other : Me) : Other, Depth);
     if (OnThis && Me == Component)
       return Visible && followed(M, W, Component, Depth);
     QualType T = OnThis ? QualType(M->getParent()->getTypeForDecl(), 0) : Obj->getType();
@@ -1280,7 +1329,9 @@ private:
       return false;
     if (!T->getAsCXXRecordDecl() || !sealed(T, W, false))
       return false;
-    return !Visible || followed(M, W, Own, Depth);
+    if (M->isImplicit() || M->isDefaulted())
+      return special(M, W, Depth);
+    return Visible && followed(M, W, Own, Depth);
   }
   // Nothing in S can change the iterator or the container.  S is accepted only if it is one of
   // the statements and expressions listed here; the iterator is only dereferenced, the container
@@ -1298,7 +1349,7 @@ private:
     if (const auto *DS = dyn_cast<DeclStmt>(S)) {
       for (const Decl *D : DS->decls()) {
         const auto *V = dyn_cast<VarDecl>(D);
-        if (!V || !V->hasLocalStorage() || isa<DecompositionDecl>(V))
+        if (!V || !V->hasLocalStorage() || isa<DecompositionDecl>(V) || !destroyed(V->getType(), W, Depth))
           return false;
       }
       return Rest(S);
@@ -1341,7 +1392,14 @@ private:
       return Rest(Call, Call->getCallee(), Skip);
     }
     if (const auto *Ctor = dyn_cast<CXXConstructExpr>(E))
-      return takesNothingToWrite(Ctor->getConstructor()) && sealed(Ctor->getType(), W, true) && Rest(E);
+      return takesNothingToWrite(Ctor->getConstructor()) && sealed(Ctor->getType(), W, true) &&
+             special(Ctor->getConstructor(), W, Depth) && destroyed(Ctor->getType(), W, Depth) && Rest(E);
+    if (const auto *DI = dyn_cast<CXXDefaultInitExpr>(E))
+      return clean(DI->getExpr(), W, Me, Depth);
+    if (const auto *DA = dyn_cast<CXXDefaultArgExpr>(E))
+      return clean(DA->getExpr(), W, Me, Depth);
+    if (isa<CXXBindTemporaryExpr>(E) || isa<InitListExpr>(E) || isa<MaterializeTemporaryExpr>(E))
+      return destroyed(E->getType(), W, Depth) && Rest(E);
     if (const auto *U = dyn_cast<UnaryOperator>(E)) {
       if (W.It && U->getOpcode() == UO_Deref && refersTo(U->getSubExpr(), W.It))
         return true;

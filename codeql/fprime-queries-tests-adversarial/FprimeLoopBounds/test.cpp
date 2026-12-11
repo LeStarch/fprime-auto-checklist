@@ -313,9 +313,9 @@ struct Alias : public AliasBase {
     for (auto it = m_map.begin(); it != m_map.end(); ++it) { freeOut(&m_count); } // BAD: free function given a non-const pointer
     for (auto it = m_map.begin(); it != m_map.end(); ++it) { m = ref; } // BAD: whole container assigned through the reference
     for (auto it = ref.begin(); it != ref.end(); ++it) { this->log_out(it->value); } // BAD: a reference parameter may be the member
-    for (auto it = m_map.begin(); it != m_map.end(); ++it) { count(it->value + this->peek()); } // ok: visible clean callee, const call
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { count(it->value + this->peek()); } // BAD: const base function with no body here
     for (auto it = m_map.begin(); it != m_map.end(); ++it) { freeValue(it->value); out = *it; } // ok: by-value free function, record copy
-    for (auto it = m_map.begin(); it != m_map.end(); ++it) { Plain h; h.set(m_plain.get()); m_count++; } // ok: local object, const call, scalar write
+    for (auto it = m_map.begin(); it != m_map.end(); ++it) { Plain h; h.set(m_plain.get()); m_count++; } // BAD: functions with no body here, on a local and on a member object
   }
 };
 } // namespace round3
@@ -357,13 +357,13 @@ struct Comp {
     for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(m_helper.far()); } // BAD: unseen const function of a class holding a pointer
     for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(unseen()); } // BAD: unseen const function of this class, which holds a pointer
     for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(quiet()); } // ok: visible const function that only reads
-    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(m_plain.get()); } // ok: unseen const function of a class holding no pointer
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { seen(m_plain.get()); } // BAD: const function with no body here, even of a class holding no pointer
   }
   void opaqueCalls(ArraySet& s) {
     for (Iter it = g_set.begin(); it != g_set.end(); ++it) { opaque(); } // BAD: global container, unseen free function
     for (Iter it = s.begin(); it != s.end(); ++it) { opaque(); } // BAD: reference container, unseen free function
     for (Iter it = m_map.begin(); it != m_map.end(); ++it) { Helper h = m_helper; h.poke(); } // BAD: local copy of a helper holding a pointer
-    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { Plain q = m_plain; q.set(it->value); q.far(1); } // ok: local object holding no pointer
+    for (Iter it = m_map.begin(); it != m_map.end(); ++it) { Plain q = m_plain; q.set(it->value); q.far(1); } // BAD: function with no body here called on a local object
   }
   void own(U32* raw, Entry& out, Plain& other) {
     // attacks of our own
@@ -397,3 +397,42 @@ void fits(U64c p, U32 n) {
   for (U32 i = 0; i < p % 1000; i++) { use(i); } // ok
 }
 } // namespace round4caps
+namespace round5 {
+using walks::Entry; using walks::ArraySet; using Fw::Iter;
+struct Comp; extern Comp* g_c; extern ArraySet* g_ps; U32 freeRet();
+struct W1 { W1(); };
+struct W2 { W2() { g_ps->clear(); } };
+struct W3 { W3(); U32 x; };
+struct W4 { U32 x; ~W4(); };
+struct W5 { U32 x = 0; W5() { g_ps->clear(); } };
+struct W6 { U32 x; ~W6() { g_ps->clear(); } };
+struct W7 { U32 x = freeRet(); };
+struct W8 { W1 inner; };
+struct P1 { U32 x; U32 y; };
+struct P2 { U32 x; P2() : x(0) {} ~P2() { x = 1; } };
+struct Comp {
+  ArraySet m_set;
+  U32 m_count;
+  U32 constOpq() const;
+  U32 constVis() const { return m_count; }
+  void ctors() {
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { W1 w; (void)w; } // BAD: constructor with no body here
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { W2 w; (void)w; } // BAD: constructor clears through a global
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { W3 w; (void)w; } // BAD: constructor with no body here
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { W4 w{1}; (void)w; } // BAD: destructor with no body here
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { W5 w; (void)w; } // BAD: constructor clears through a global
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { W1(); } // BAD: temporary with an unseen constructor
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { W6 w{1}; (void)w; } // BAD: destructor clears through a global
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { W7 w; (void)w; } // BAD: default member initializer calls an unseen function
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { W8 w; (void)w; } // BAD: member with an unseen constructor
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { struct L { ~L() { g_ps->clear(); } } l; (void)l; } // BAD: local class destructor
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { P1 p{it->value, 0}; P1 q = p; m_count += q.x; } // ok: trivially constructed, copied and destroyed
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { P2 p; m_count += p.x; } // ok: constructor and destructor are here and write only the object
+  }
+  void opaqueConst() {
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { U32 v = constOpq(); (void)v; } // BAD: const function with no body here
+    for (Iter it = m_set.begin(); it != m_set.end(); ++it) { U32 v = constVis(); (void)v; } // ok: body is here and only reads
+  }
+};
+W1::W1() { g_c->m_set.clear(); }
+} // namespace round5

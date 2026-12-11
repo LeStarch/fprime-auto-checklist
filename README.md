@@ -195,18 +195,16 @@ write a local object named directly or a scalar member of `this`.  A call is
 accepted when it is given nothing to write through, is not virtual, and is one
 of: a const function of the container, its iterator or its entry; a function
 whose body is visible and is itself accepted (free, static, non-virtual const
-member, non-virtual member of the walk's own object); a non-virtual const
-member function with no visible body, when its class holds no pointer,
-reference, member pointer, function pointer or `mutable` member, directly or
-in a base or member object; a non-virtual member function of a local object
-of such a class.  Reported: a container whose address or reference is taken
-anywhere in the function and then written through; a call through a pointer
-or reference; a non-const call on another member object; a virtual call; a
-builtin; `new`; a lambda; a pointer to member; a free function with no
-visible body; and an unseen const member function of a class that holds a
-pointer.  The last includes the autocoded `log_*`, `tlmWrite_*` and `*_out`
-functions, because an F Prime component base class holds port pointers: an
-iterator walk that logs an event is reported
+member, non-virtual member of the walk's own object, non-virtual member of a
+local object whose class holds no pointer or reference).  An object built in
+the body must be trivially constructed and destroyed, or have its constructor
+and destructor written out in the same file and accepted.  Reported: a
+container whose address or reference is taken anywhere in the function and
+then written through; a call through a pointer or reference; a non-const call
+on another member object; a virtual call; a builtin; `new`; a lambda; a
+pointer to member; and any function, constructor or destructor with no visible
+body, const or not.  The last includes the autocoded `log_*`, `tlmWrite_*` and
+`*_out` functions: an iterator walk that logs an event is reported
 (`Svc/TimeConverter/TimeConverter.cpp`).  A
 bound that is a run-time value held under a compile-time constant is a bound:
 `FW_MIN(n, MAX)`, `(n < MAX) ? n : MAX`, `std::min(n, MAX)`, `n % MAX`,
