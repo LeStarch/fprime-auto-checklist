@@ -437,6 +437,9 @@ tracks no file in them (`git ls-files` in the repository or submodule that
 holds the directory is empty): what is in them is then build output, produced
 from the sources already read, and reading the copies would define every name
 twice.  A directory of such a name with a tracked file is read like any other.
+Every git call the tool makes runs without the `GIT_*` variables of the
+caller's environment (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, ...), so
+git answers for the directory it is asked about.
 When git cannot be asked, every deployment read from that checkout is
 undecided.  A file is known by its real path: one reached both through an
 `include` and as a source (through a symbolic link, say) leaves the

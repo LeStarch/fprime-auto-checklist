@@ -299,3 +299,49 @@ def test_run_build_without_deployment_still_runs_c1(tmp_path, monkeypatch):
     assert "C1" in data["checks"]  # C1 ran and left a record: 5.2 is not left without evidence
     assert check_topology_build.__name__.endswith("check_topology_build")
 
+
+def test_git_calls_ignore_git_environment(tmp_path, monkeypatch):
+    """Round 13: ``GIT_DIR`` and the like in the caller's environment must not point the tool's git
+    at another repository."""
+    from fprime_auto_checklist import runner
+    from fprime_auto_checklist.checks import _git, _topology
+
+    def git(*arguments, cwd):
+        subprocess.run(["git", *arguments], cwd=cwd, check=True, capture_output=True, env=_git.environment())
+
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    here, other = tmp_path / "here", tmp_path / "other"
+    for repository in (here, other):
+        (repository / "build-artifacts").mkdir(parents=True)
+        git("init", "-q", cwd=repository)
+    (here / "build-artifacts" / "s.fpp").write_text("module M { }\n")
+    git("add", "-A", cwd=here)
+    git(*identity, "commit", "-qm", "here", cwd=here)
+    git(*identity, "commit", "-qm", "other", "--allow-empty", cwd=other)
+    head = runner._git_head(here)
+    tracked = _topology._tracked(here / "build-artifacts")
+    assert head and tracked is True
+    for name, value in [
+        ("GIT_DIR", str(other / ".git")),
+        ("GIT_WORK_TREE", str(other)),
+        ("GIT_INDEX_FILE", str(other / ".git" / "index")),
+        ("GIT_CEILING_DIRECTORIES", str(tmp_path)),
+    ]:
+        monkeypatch.setenv(name, value)
+    assert (
+        _git.environment().keys().isdisjoint({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES"})
+    )
+    assert runner._git_head(here) == head
+    assert _topology._tracked(here / "build-artifacts") is True
+    assert _topology._tracked(other / "build-artifacts") is False
+
+
+def test_no_git_call_bypasses_the_helper():
+    """Every git call goes through ``checks/_git.py``, the one place that strips ``GIT_*``."""
+    source = Path(cli.__file__).resolve().parent
+    offenders = [
+        str(path.relative_to(source))
+        for path in source.rglob("*.py")
+        if path.name != "_git.py" and ('["git"' in path.read_text() or "'git'" in path.read_text())
+    ]
+    assert offenders == []

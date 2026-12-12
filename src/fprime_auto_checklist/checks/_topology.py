@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from . import _git
+
 #: Directories ``fprime-util`` generates; what is in them is produced from the sources read.
 _BUILD_DIR_RE = re.compile(r"build-fprime-|build-artifacts$")
 FPP_SYNTAX = "fpp-syntax"
@@ -235,9 +237,7 @@ def _fpp_files(root: Path) -> List[Path]:
 def _tracked(directory: Path) -> bool:
     """Whether git tracks a file below ``directory``, in the repository or submodule holding it."""
     try:
-        done = subprocess.run(
-            ["git", "-C", str(directory), "ls-files", "--", "."], capture_output=True, text=True, timeout=120
-        )
+        done = _git.run(["-C", str(directory), "ls-files", "--", "."])
     except (OSError, subprocess.SubprocessError) as error:
         raise Unreadable(f"git could not be asked whether {directory} is build output: {error}") from error
     if done.returncode != 0:

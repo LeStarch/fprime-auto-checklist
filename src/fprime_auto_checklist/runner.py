@@ -14,6 +14,7 @@ from typing import Dict, List, Optional
 
 from .checks import (
     _config,
+    _git,
     check_build_warnings,
     check_ci_status,
     check_command_handlers,
@@ -191,10 +192,8 @@ def grade_sdd_record(module: Path, project: Path) -> dict:
 
 def _git_remote_repo(project: Path) -> Optional[str]:
     try:
-        url = subprocess.run(
-            ["git", "-C", str(project), "remote", "get-url", "origin"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+        url = _git.run(["-C", str(project), "remote", "get-url", "origin"], check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
         return None
     for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/"):
         if url.startswith(prefix):
@@ -204,13 +203,8 @@ def _git_remote_repo(project: Path) -> Optional[str]:
 
 def _git_head(project: Path) -> Optional[str]:
     try:
-        return (
-            subprocess.run(
-                ["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-            ).stdout.strip()
-            or None
-        )
-    except (OSError, subprocess.CalledProcessError):
+        return _git.run(["-C", str(project), "rev-parse", "HEAD"], check=True).stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
         return None
 
 

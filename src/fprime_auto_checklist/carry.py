@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from .checks import _git
 from .fingerprint import SECTION_INPUTS
 from .results import BY_REVIEW, BY_TOOL, NA, NO, OVERRIDE, REVIEW, UNCHECKED, YES, Verdict
 from .stages import Decision, decisions_from_json
@@ -121,9 +121,7 @@ def section_sources_changed(
     rels = [str(q.resolve().relative_to(project.resolve())) for q in paths if q.exists()]
     if not rels:
         return None
-    proc = subprocess.run(
-        ["git", "diff", "--quiet", since, current, "--", *rels], cwd=project, capture_output=True, text=True
-    )
+    proc = _git.run(["diff", "--quiet", since, current, "--", *rels], cwd=project, timeout=None)
     return False if proc.returncode == 0 else True if proc.returncode == 1 else None
 
 
@@ -133,12 +131,7 @@ def sources_changed(project: Path, module_rel: str, since: Optional[str], curren
         return None
     if since == current or current.startswith(since) or since.startswith(current):
         return False
-    proc = subprocess.run(
-        ["git", "diff", "--quiet", since, current, "--", module_rel],
-        cwd=project,
-        capture_output=True,
-        text=True,
-    )
+    proc = _git.run(["diff", "--quiet", since, current, "--", module_rel], cwd=project, timeout=None)
     if proc.returncode == 0:
         return False
     if proc.returncode == 1:
