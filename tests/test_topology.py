@@ -412,6 +412,8 @@ def test_deployment_registered_in_a_turned_off_branch_is_not_a_deployment(tmp_pa
         "${{ fromJSON('false') }}",
         "${{ fromJSON('0') }}",
         "${{ 0x0 }}",
+        "${{ NaN }}",
+        "${{ NaN == NaN }}",
         "${{ -0 }}",
         "${{ 0 != '' }}",
         "${{ null != false }}",
@@ -510,4 +512,58 @@ def test_a_build_with_an_option_that_is_not_understood_is_not_a_build(tmp_path, 
 )
 def test_a_build_with_known_options_is_a_build(tmp_path, command):
     repo = _repo(tmp_path, "jobs:\n  b:\n    steps:\n      - run: |\n          " + command + "\n")
+    assert list(_topology.ci_projects(repo)) == [repo.resolve()]
+
+
+# Review round 5, row 8: a job or workflow that cannot run, and a step no shell reads.
+_BUILD_JOB = "    steps:\n      - run: fprime-util build\n"
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        "jobs:\n  a:\n    if: false\n    steps: []\n  b:\n    needs: a\n" + _BUILD_JOB,
+        "jobs:\n  a:\n    if: ${{ 1 > 2 }}\n    steps: []\n  b:\n    needs: [a]\n" + _BUILD_JOB,
+        "jobs:\n  a:\n    if: false\n    steps: []\n  m:\n    needs: a\n    steps: []\n  b:\n    needs: [m]\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    needs: nowhere\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    needs: b\n" + _BUILD_JOB,
+        "jobs:\n  a:\n    needs: b\n    steps: []\n  b:\n    needs: a\n" + _BUILD_JOB,
+        "jobs:\n  a:\n    if: false\n    steps: []\n  b:\n    needs: a\n    if: always()\n" + _BUILD_JOB,
+        "on:\n  push:\n    branches-ignore: ['**']\njobs:\n  b:\n" + _BUILD_JOB,
+        "on:\n  push:\n    branches-ignore: '**'\njobs:\n  b:\n" + _BUILD_JOB,
+        "on:\n  push:\n    branches: []\njobs:\n  b:\n" + _BUILD_JOB,
+        "on:\n  pull_request:\n    types: []\njobs:\n  b:\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    strategy: {matrix: {x: []}}\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    strategy: {matrix: {x: [1], y: []}}\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    steps:\n      - shell: python\n        run: fprime-util build\n",
+        "jobs:\n  b:\n    steps:\n      - shell: pwsh\n        run: fprime-util build\n",
+        "jobs:\n  b:\n    defaults: {run: {shell: python}}\n" + _BUILD_JOB,
+        "defaults: {run: {shell: 'cmd'}}\njobs:\n  b:\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    steps:\n      - shell: 'echo {0}'\n        run: fprime-util build\n",
+    ],
+)
+def test_a_job_that_cannot_run_or_a_step_no_shell_reads_builds_nothing(tmp_path, workflow):
+    assert _topology.ci_projects(_repo(tmp_path, workflow)) == {}
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        "jobs:\n  a:\n    steps: []\n  b:\n    needs: a\n" + _BUILD_JOB,
+        "jobs:\n  a:\n    if: github.event_name == 'push'\n    steps: []\n  b:\n    needs: [a]\n" + _BUILD_JOB,
+        "on:\n  push:\n    branches-ignore: ['gh-pages']\njobs:\n  b:\n" + _BUILD_JOB,
+        "on:\n  push:\n    branches-ignore: ['**']\n    tags: ['v*']\njobs:\n  b:\n" + _BUILD_JOB,
+        "on:\n  push:\n    branches-ignore: ['**']\n  pull_request:\njobs:\n  b:\n" + _BUILD_JOB,
+        "on:\n  push:\n    branches: [devel]\n    paths-ignore: ['docs/**']\njobs:\n  b:\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    strategy: {matrix: {x: [1, 2]}}\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    strategy: {matrix: {x: [], include: [{x: 1}]}}\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    strategy: {matrix: {x: '${{ fromJSON(needs.a.outputs.m) }}'}}\n" + _BUILD_JOB,
+        "jobs:\n  b:\n    steps:\n      - shell: bash\n        run: fprime-util build\n",
+        "jobs:\n  b:\n    steps:\n      - shell: bash -l {0}\n        run: fprime-util build\n",
+        "defaults: {run: {shell: python}}\njobs:\n  b:\n    steps:\n      - shell: sh\n        run: fprime-util build\n",
+        "defaults: {run: {shell: python}}\njobs:\n  b:\n    steps:\n      - uses: nasa/fprime-actions/build@devel\n",
+    ],
+)
+def test_a_job_that_can_run_still_builds(tmp_path, workflow):
+    repo = _repo(tmp_path, workflow)
     assert list(_topology.ci_projects(repo)) == [repo.resolve()]

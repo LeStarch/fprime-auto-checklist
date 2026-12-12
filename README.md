@@ -426,7 +426,12 @@ expressions are evaluated (`false`, `${{ false && true }}`, `x && false`,
 `!true`, `1 == 2`, `1 > 2`, `failure()`, `!always()`, `contains('a', 'b')`,
 `startsWith`, `endsWith`, `fromJSON('false')`), with GitHub's loose comparison
 (`0 == ''` and `null == false` are true; strings compare without regard to
-case); a condition that depends on the run is taken as one that can hold.  Shell control flow inside a step (`if`, `for`,
+case); a condition that depends on the run is taken as one that can hold.  A job does not count either when a job it `needs:`
+cannot run (whatever its own `if:` says), when its matrix has an empty axis
+and no `include`, or when the event is filtered by `branches-ignore: ['**']`
+with no `tags`, or by an empty `branches`, `paths` or `types` list.  A `run:`
+step counts only under `bash` or `sh` (the step's `shell:` or the job or
+workflow default).  Shell control flow inside a step (`if`, `for`,
 functions, subshells) is not followed: a build written there does not count,
 and a build after an `exit` still does.  The evidence line says so.  The topology's FPP file must
 be named, outside a comment, by the `CMakeLists.txt` beside it.  In a repository

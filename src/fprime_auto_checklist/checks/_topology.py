@@ -259,6 +259,8 @@ def _literal(token: str):
         return lowered == "true"
     if lowered == "null":
         return None
+    if token == "NaN":
+        return math.nan
     if token.startswith("'") and token.endswith("'") and len(token) >= 2:
         return token[1:-1].replace("''", "'")
     if re.fullmatch(r"0x[0-9a-f]+|[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?", lowered):
@@ -519,10 +521,85 @@ def _step_builds(step: dict, default, root: Path) -> List[Path]:
     return found
 
 
-def _default_directory(node: dict, inherited):
+def _default(node: dict, key: str, inherited):
     defaults = node.get("defaults")
     run = defaults.get("run") if isinstance(defaults, dict) else None
-    return run.get("working-directory", inherited) if isinstance(run, dict) else inherited
+    return run.get(key, inherited) if isinstance(run, dict) else inherited
+
+
+def _default_directory(node: dict, inherited):
+    return _default(node, "working-directory", inherited)
+
+
+def _shell_reads(shell) -> bool:
+    """The step's ``run:`` text is read by a POSIX shell: no ``shell:``, or ``bash``/``sh``."""
+    return shell is None or (isinstance(shell, str) and shell.split()[:1] in (["bash"], ["sh"]))
+
+
+def _starts(events) -> bool:
+    """A CI event that can start the workflow.
+
+    An event filtered by ``branches-ignore`` holding ``**`` (and no ``tags`` filter), or by
+    an empty ``branches``/``paths``/``types`` list, never starts it.  Other filters are
+    taken as ones that can match.
+    """
+    if isinstance(events, str):
+        events = [events]
+    if not isinstance(events, (list, dict)):
+        return False
+    for name in events:
+        if str(name) not in _CI_EVENTS:
+            continue
+        filters = events[name] if isinstance(events, dict) else None
+        if not isinstance(filters, dict):
+            return True
+        ignored = filters.get("branches-ignore")
+        ignored = [ignored] if isinstance(ignored, str) else ignored
+        if isinstance(ignored, list) and "**" in map(str, ignored) and "tags" not in filters:
+            continue
+        if any(filters.get(key) == [] for key in ("branches", "paths", "types")):
+            continue
+        return True
+    return False
+
+
+def _no_matrix_jobs(job: dict) -> bool:
+    """The job's matrix has an empty axis and no ``include``: it expands to no job."""
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    if not isinstance(matrix, dict) or matrix.get("include"):
+        return False
+    return any(value == [] for key, value in matrix.items() if key not in ("include", "exclude"))
+
+
+def _live_jobs(jobs: dict) -> Dict[str, dict]:
+    """Jobs that can run: not disabled themselves, and needing only jobs that can run.
+
+    A job that needs a job which never runs is skipped by GitHub unless its own ``if:``
+    overrides that with a status function; this reader does not weigh that and drops the
+    job.  A ``needs:`` naming no job of the workflow, or a cycle, drops the job too.
+    """
+    live = {
+        str(name): job
+        for name, job in jobs.items()
+        if isinstance(job, dict) and not _disabled(job) and not _no_matrix_jobs(job)
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name, job in list(live.items()):
+            needs = job.get("needs") or []
+            needs = [needs] if isinstance(needs, str) else needs
+            if not isinstance(needs, list) or any(str(need) not in live for need in needs):
+                del live[name]
+                changed = True
+    # A cycle survives the loop above; GitHub rejects such a workflow.
+    def reaches(name: str, seen: Tuple[str, ...]) -> bool:
+        needs = live[name].get("needs") or []
+        needs = [needs] if isinstance(needs, str) else needs
+        return any(str(need) in seen or reaches(str(need), seen + (str(need),)) for need in needs)
+
+    return {name: job for name, job in live.items() if not reaches(name, (name,))}
 
 
 def _workflow_builds(text: str, root: Path) -> List[Path]:
@@ -533,18 +610,17 @@ def _workflow_builds(text: str, root: Path) -> List[Path]:
     if not isinstance(workflow, dict):
         return []
     # YAML 1.1 reads the key `on` as the boolean true.
-    events = workflow.get("on", workflow.get(True))
-    events = [events] if isinstance(events, str) else list(events or [])
-    if not _CI_EVENTS.intersection(map(str, events)):
+    if not _starts(workflow.get("on", workflow.get(True))):
         return []
     found: List[Path] = []
     jobs = workflow.get("jobs")
-    for job in jobs.values() if isinstance(jobs, dict) else []:
-        if not isinstance(job, dict) or _disabled(job) or not isinstance(job.get("steps"), list):
+    for job in _live_jobs(jobs).values() if isinstance(jobs, dict) else []:
+        if not isinstance(job.get("steps"), list):
             continue
         default = _default_directory(job, _default_directory(workflow, None))
+        shell = _default(job, "shell", _default(workflow, "shell", None))
         for step in job["steps"]:
-            if isinstance(step, dict):
+            if isinstance(step, dict) and ("run" not in step or _shell_reads(step.get("shell", shell))):
                 found.extend(_step_builds(step, default, root))
     return found
 
