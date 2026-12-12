@@ -22,7 +22,6 @@ import sys
 from pathlib import Path
 
 from . import _topology
-from ._fpp import _repo_root
 from ._report import finish, make_parser
 
 FIELDS = ("platform", "deployment", "commit", "date", "result", "tester")
@@ -81,7 +80,7 @@ def main(argv=None) -> int:
     hardware, unread = [], ""
     if record is None:
         # No record: a listed deployment that CI runs on hardware and that instantiates the component attests it.
-        evidence = _topology.ci_evidence(_repo_root(args.module), args.module, args.ci_projects)
+        evidence = _topology.ci_evidence(None, args.module, args.ci_projects)
         hardware = evidence.hardware
         if evidence.unavailable:
             unread = f"; CI deployments not read: {'; '.join(evidence.unavailable)}"

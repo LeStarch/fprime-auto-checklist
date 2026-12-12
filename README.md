@@ -355,18 +355,33 @@ C1 (5.2) and C2 (5.3) take their CI evidence from a list checked in with the
 tool, `src/fprime_auto_checklist/data/ci_deployments.json`.  The tool reads no
 workflow, shell script or CMake file.  Each entry names a deployment that
 nasa/fprime CI builds: its repository, the nasa/fprime workflow files that
-build it, the FPP files holding its topology, the branch the workflow checks
-out, and `hardware: true` when a job of that workflow runs the deployment on a
-hardware runner (`runs_on` records what the workflow says).  The list is
-maintained by hand when the workflows change.
+build it, the FPP files holding its topology, the qualified name of the
+deployment topology (`topology`), the branch the workflow checks out, the
+events that start the workflow (`trigger`), and `hardware: true` when a job of
+that workflow runs the deployment on a hardware runner (`runs_on` records what
+the workflow says).  The list is maintained by hand when the workflows change.
 
-For each entry the tool reads the listed topology files, follows `instance`
-and `import` statements into the subtopologies they name (read from the F Prime
-checkout that holds the module, e.g. `Svc/Subtopologies`), and looks for an
-instance whose type is the module's component.  Types are compared by
-fully-qualified name, resolved through the enclosing modules as FPP does, so
-`A.Foo` is never taken for `B.Foo`; a name defined in more than one file is not
-resolved.  A subtopology that no listed deployment names gives nothing.
+The list applies only to a module inside an F Prime checkout: the nearest
+directory above the module that holds all of `.git`, `cmake/FPrime.cmake` and
+the `Fw/Types` directory.  A module anywhere else gets no evidence from the
+list, and the note says why (5.2 UNCHECKED, 5.3 decided by the record alone).
+
+For each entry the tool walks the one topology the entry names, and only that
+one: its `instance` statements, and the subtopologies it names with `import`
+or `instance`, transitively (read from the F Prime checkout that holds the
+module, e.g. `Svc/Subtopologies`).  Another topology in the same file is not
+read.  It looks for an instance whose type is the module's component.  Types
+are compared by fully-qualified name, resolved through the enclosing modules as
+FPP does, so `A.Foo` is never taken for `B.Foo`.  A component's
+`state machine instance` is not a component instance.  A subtopology that no
+listed deployment names gives nothing.
+
+A deployment is unreadable, and so can only leave the item undecided, when the
+named topology is not in the listed file or is defined twice; when a
+subtopology it names is not found or is defined twice; when an instance it
+names is not defined in any `.fpp` file read; or when an instance that could be
+the component, or the component itself, is defined more than once.  `.fppi`
+files are not read, so an instance defined in one is "not defined".
 
 A deployment of nasa/fprime is read from the checkout that holds the module.
 A deployment of an external project is read from a local checkout,
@@ -376,7 +391,8 @@ The tool does not clone.  A project with no checkout gives no evidence, and
 the note names it.
 
 - **5.2** is YES when any listed deployment instantiates the component; the
-  evidence names the instance, the deployment and the workflow.  It is NO when
+  evidence names the instance, the deployment and the workflow, and says so
+  when that workflow does not run on pull requests.  It is NO when
   every listed deployment was read and none does, and UNCHECKED when none does
   but some could not be read.
 - **5.3** is decided by the hardware-run record `docs/hardware-run.md` when the
@@ -384,6 +400,7 @@ the note names it.
   `hardware: true` deployment instantiates the component (the note names the
   deployment, workflow and platform), and NO otherwise, as before.
 
-Not checked: `include`d `.fppi` files are not spliced into the topology that
-includes them; the tool does not verify that the workflow still exists or
+Not checked: every `.fpp` file of a checkout is read, whether or not the build
+uses it, so an instance definition in an unused file counts; the tool does not
+verify that the workflow still exists or
 passed (item 5.4 reads the CI status).

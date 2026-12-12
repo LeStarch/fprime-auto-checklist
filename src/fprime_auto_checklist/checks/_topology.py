@@ -4,8 +4,13 @@ The deployments are those listed in ``data/ci_deployments.json``; no workflow, s
 CMake file is read.  For each listed deployment the tool reads its topology FPP files,
 follows ``instance`` and ``import`` statements into the subtopologies they name, and
 matches instances by the fully-qualified type of the component, resolving names through
-the enclosing modules as FPP does.  ``include`` files are read as files of their own,
-not spliced in.  A name defined more than once is not resolved.
+the enclosing modules as FPP does.
+
+Only the topology an entry names is walked, with the subtopologies it imports.  Evidence
+is given only for a module inside an F Prime checkout (see ``framework_root``).  ``.fppi``
+files are not read.  Whatever cannot be read for certain -- a name defined more than once,
+an instance or import that resolves to nothing -- makes the deployment unreadable when it
+would otherwise say "not instantiated": the result is then not decided, never a credit.
 """
 
 from __future__ import annotations
@@ -20,12 +25,16 @@ from typing import Dict, List, Optional, Set, Tuple
 from ._fpp import strip_comments_and_strings
 
 _TOKEN_RE = re.compile(
-    r"\b(module|component|interface)\s+(\w+)\s*\{"
-    r"|\b(deployment\s+)?topology\s+(\w+)\s*\{"
-    r"|\binstance\s+\$?(\w+)\s*:\s*([\w.$]+)"
-    r"|\b(instance|import)\s+([\w.$]+)"
+    r"\bstate\s+machine\s+instance\b"  # a component's state machine instance: not a component instance
+    r"|\b(?P<scope>module|component|interface)\s+(?P<scoped>\w+)\s*\{"
+    r"|\b(?:deployment\s+)?topology\s+(?P<topology>\w+)\s*\{"
+    r"|\binstance\s+\$?(?P<defined>\w+)\s*:\s*(?P<type>[\w.$]+)"
+    r"|\b(?P<ref>instance|import)\s+(?P<name>[\w.$]+)"
     r"|[{}]"
 )
+_QUALIFIED_RE = re.compile(r"\w+(\.\w+)*")
+#: What marks a directory as an F Prime checkout (all three must be there).
+FRAMEWORK_MARKERS = (".git", "cmake/FPrime.cmake", "Fw/Types")
 CATALOG = Path(__file__).resolve().parent.parent / "data" / "ci_deployments.json"
 PROJECTS_ENV = "FPRIME_AUTO_CHECKLIST_PROJECTS"
 FRAMEWORK = "nasa/fprime"
@@ -35,9 +44,9 @@ FRAMEWORK = "nasa/fprime"
 class Topology:
     name: str  # qualified
     path: Path
-    deployment: bool
     scope: Tuple[str, ...]
-    refs: List[str] = field(default_factory=list)
+    #: ("instance" | "import", name as written)
+    refs: List[Tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -59,10 +68,17 @@ class Deployment:
     hardware: bool
     ref: str = ""
     platform: str = ""
+    #: qualified name of the deployment topology; the only one walked
+    topology: str = ""
+    #: the events that start the workflow(s), e.g. ("pull_request", "schedule")
+    trigger: Tuple[str, ...] = ("pull_request",)
 
     def label(self) -> str:
         where = "" if self.repository == FRAMEWORK else f" of {self.repository}"
-        return f"deployment {self.name}{where}, built by nasa/fprime workflow {', '.join(self.workflows)}"
+        text = f"deployment {self.name}{where}, built by nasa/fprime workflow {', '.join(self.workflows)}"
+        if "pull_request" not in self.trigger:
+            text += f" (not run on pull requests; started by: {', '.join(self.trigger)})"
+        return text
 
 
 @dataclass
@@ -93,6 +109,11 @@ def load_catalog(path: Path = CATALOG) -> List[Deployment]:
             raise ValueError(f"deployment list: {name}: no workflow named")
         if any(Path(t).is_absolute() or ".." in Path(t).parts for t in topologies):
             raise ValueError(f"deployment list: {name}: topology paths must stay inside the repository")
+        topology, trigger = entry.get("topology", ""), entry["trigger"]
+        if topologies and not (isinstance(topology, str) and _QUALIFIED_RE.fullmatch(topology)):
+            raise ValueError(f"deployment list: {name}: topology must be the qualified name of the deployment topology")
+        if not (isinstance(trigger, list) and trigger and all(isinstance(t, str) and t for t in trigger)):
+            raise ValueError(f"deployment list: {name}: trigger must list the events that start the workflow")
         deployments.append(
             Deployment(
                 name,
@@ -102,6 +123,8 @@ def load_catalog(path: Path = CATALOG) -> List[Deployment]:
                 hardware,
                 str(entry.get("ref", "")),
                 str(entry.get("platform", "")),
+                topology or "",
+                tuple(trigger),
             )
         )
     return deployments
@@ -116,6 +139,21 @@ def projects_dir(given: Optional[Path] = None) -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "fprime-auto-checklist" / "projects"
 
 
+def framework_root(module: Path) -> Optional[Path]:
+    """The F Prime checkout holding ``module``: its nearest ancestor that has every one of
+    ``FRAMEWORK_MARKERS`` (a ``.git``, ``cmake/FPrime.cmake`` and the ``Fw/Types`` directory)."""
+    for parent in module.resolve().parents:
+        if is_framework(parent):
+            return parent
+    return None
+
+
+def is_framework(root: Path) -> bool:
+    return (
+        (root / ".git").exists() and (root / "cmake" / "FPrime.cmake").is_file() and (root / "Fw" / "Types").is_dir()
+    )
+
+
 def _fpp_files(root: Path) -> List[Path]:
     """FPP files of one checkout; build caches, hidden directories and nested checkouts are skipped."""
     found: List[Path] = []
@@ -124,7 +162,7 @@ def _fpp_files(root: Path) -> List[Path]:
         names[:] = sorted(
             n for n in names if not n.startswith(("build-", ".")) and not (here / n / ".git").exists()
         )
-        found.extend(here / f for f in sorted(files) if f.endswith((".fpp", ".fppi")))
+        found.extend(here / f for f in sorted(files) if f.endswith(".fpp"))
     return found
 
 
@@ -140,21 +178,22 @@ def parse(text: str, path: Path, model: Model) -> None:
         elif token == "}":
             if scopes and scopes.pop()[0] == "topology":
                 current = None
-        elif match.group(1):
-            scopes.append((match.group(1), match.group(2)))
-            if match.group(1) == "component":
-                model.components.setdefault(".".join(modules + (match.group(2),)), set()).add(path)
-        elif match.group(4):
-            scopes.append(("topology", match.group(4)))
-            current = Topology(".".join(modules + (match.group(4),)), path, bool(match.group(3)), modules)
+        elif match.group("scope"):
+            scopes.append((match.group("scope"), match.group("scoped")))
+            if match.group("scope") == "component":
+                model.components.setdefault(".".join(modules + (match.group("scoped"),)), set()).add(path)
+        elif match.group("topology"):
+            scopes.append(("topology", match.group("topology")))
+            current = Topology(".".join(modules + (match.group("topology"),)), path, modules)
             model.topologies.setdefault(current.name, []).append(current)
-        elif match.group(5):
-            if current is None:
-                model.instances.setdefault(".".join(modules + (match.group(5),)), []).append(
-                    (match.group(6).replace("$", ""), modules)
+        elif match.group("defined"):
+            # A component instance is defined in a module (or at the top of a file), nowhere else.
+            if len(modules) == len(scopes):
+                model.instances.setdefault(".".join(modules + (match.group("defined"),)), []).append(
+                    (match.group("type").replace("$", ""), modules)
                 )
-        elif current is not None and scopes and scopes[-1][0] == "topology":
-            current.refs.append(match.group(8).replace("$", ""))
+        elif match.group("ref") and current is not None and scopes and scopes[-1][0] == "topology":
+            current.refs.append((match.group("ref"), match.group("name").replace("$", "")))
 
 
 def load(*roots: Path) -> Model:
@@ -193,36 +232,54 @@ def component_names(module: Path) -> Dict[str, Set[Path]]:
     return model.components
 
 
-def instance_of(model: Model, top: Topology, components: Dict[str, Set[Path]]) -> Optional[List[str]]:
-    """``[topology, subtopology, ..., instance]`` when ``top`` reaches an instance of one of
-    ``components``, directly or through the topologies it names.
+def instance_of(
+    model: Model, top: Topology, components: Dict[str, Set[Path]]
+) -> Tuple[Optional[List[str]], List[str]]:
+    """``([topology, subtopology, ..., instance], problems)``: the chain when ``top`` reaches an
+    instance of one of ``components``, directly or through the topologies it imports, and
+    what could not be read on the way.
 
     The instance's type is resolved against every component known, and only then compared:
     ``Foo`` written in module ``A`` is ``A.Foo`` when that exists, never another module's ``Foo``.
     """
+    problems: List[str] = []
 
     def matches(instance: str) -> bool:
         definitions = model.instances[instance]
+        found = [c for c in (_resolve(w, scope, model.components) for w, scope in definitions) if c in components]
+        if not found:
+            return False  # no definition of the instance, however many there are, is of the component
+        component = found[0]
         if len(definitions) != 1:
+            problems.append(f"instance {instance} is defined {len(definitions)} times")
             return False
-        written, scope = definitions[0]
-        component = _resolve(written, scope, model.components)
-        return component in components and model.components[component] == components[component]
+        if model.components[component] != components[component]:
+            problems.append(f"component {component} is defined in more than one place")
+            return False
+        return True
 
     def walk(node: Topology, seen: Tuple[str, ...]) -> Optional[List[str]]:
-        for ref in node.refs:
-            instance = _resolve(ref, node.scope, model.instances)
-            if instance is not None and matches(instance):
+        # ``import T`` names a topology; ``instance X`` names a component instance or a topology.
+        subtopologies = []
+        for kind, ref in node.refs:
+            instance = _resolve(ref, node.scope, model.instances) if kind == "instance" else None
+            if instance is None:
+                subtopologies.append(ref)
+            elif matches(instance):
                 return [node.name, instance]
-        for ref in node.refs:
+        for ref in subtopologies:
             sub = _resolve(ref, node.scope, model.topologies)
-            if sub is not None and sub not in seen and len(model.topologies[sub]) == 1:
+            if sub is None:
+                problems.append(f"{ref}, named by {node.name}, is not defined in a file read")
+            elif len(model.topologies[sub]) != 1:
+                problems.append(f"topology {sub} is defined {len(model.topologies[sub])} times")
+            elif sub not in seen:
                 chain = walk(model.topologies[sub][0], seen + (sub,))
                 if chain is not None:
                     return [node.name] + chain
         return None
 
-    return walk(top, (top.name,))
+    return walk(top, (top.name,)), problems
 
 
 def ci_evidence(
@@ -236,10 +293,29 @@ def ci_evidence(
     ``framework`` is the F Prime checkout holding the module: nasa/fprime deployments are read
     from it, and so are the subtopologies an external deployment imports.  An external project
     is read from ``<projects>/<repository name>``; when that is absent it gives no evidence.
+
+    Nothing is credited unless ``framework`` (by default the nearest ancestor of the module that
+    qualifies) is an F Prime checkout by ``FRAMEWORK_MARKERS`` and holds the module.
     """
     evidence = Evidence()
     components = component_names(module)
-    if framework is None or not components:
+    if not components:
+        return evidence
+    if framework is None:
+        framework = framework_root(module)
+    markers = ", ".join(FRAMEWORK_MARKERS)
+    if framework is None:
+        evidence.unavailable.append(
+            f"{module} is not inside an F Prime checkout (no directory above it holds {markers}), "
+            "so the list of CI-built deployments does not apply"
+        )
+        return evidence
+    framework = framework.resolve()
+    if not is_framework(framework) or framework not in module.resolve().parents:
+        evidence.unavailable.append(
+            f"{framework} is not an F Prime checkout holding {module} (it must hold {markers}), "
+            "so the list of CI-built deployments does not apply"
+        )
         return evidence
     directory = projects_dir(projects)
     models: Dict[Path, Model] = {}
@@ -258,18 +334,24 @@ def ci_evidence(
         if root not in models:
             models[root] = load(root, framework)
         model = models[root]
-        wanted = {f.resolve() for f in files}
-        for definitions in model.topologies.values():
-            if len(definitions) != 1 or definitions[0].path not in wanted:
-                continue
-            chain = instance_of(model, definitions[0], components)
-            if chain is None:
-                continue
-            via = f" through {' -> '.join(chain[1:-1])}" if len(chain) > 2 else ""
-            line = f"instance {chain[-1]}{via} in {deployment.label()}"
-            evidence.built.append(line)
-            if deployment.hardware:
-                platform = f" and run on hardware ({deployment.platform})" if deployment.platform else " and run on hardware"
-                evidence.hardware.append(line + platform)
-            break
+        definitions = model.topologies.get(deployment.topology, [])
+        if len(definitions) != 1 or definitions[0].path not in {f.resolve() for f in files}:
+            evidence.unavailable.append(
+                f"{deployment.name}: topology {deployment.topology} is defined {len(definitions)} times"
+                if len(definitions) > 1
+                else f"{deployment.name}: topology {deployment.topology} not found in {', '.join(deployment.topologies)}"
+            )
+            continue
+        chain, problems = instance_of(model, definitions[0], components)
+        if chain is None:
+            if problems:
+                more = f" (+{len(problems) - 1} more)" if len(problems) > 1 else ""
+                evidence.unavailable.append(f"{deployment.name}: {problems[0]}{more}")
+            continue
+        via = f" through {' -> '.join(chain[1:-1])}" if len(chain) > 2 else ""
+        line = f"instance {chain[-1]}{via} in {deployment.label()}"
+        evidence.built.append(line)
+        if deployment.hardware:
+            platform = f" and run on hardware ({deployment.platform})" if deployment.platform else " and run on hardware"
+            evidence.hardware.append(line + platform)
     return evidence

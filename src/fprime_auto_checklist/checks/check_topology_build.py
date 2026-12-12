@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 from . import _topology
-from ._fpp import _repo_root, strip_comments
+from ._fpp import strip_comments
 from ._report import finish, make_parser
 
 
@@ -53,7 +53,7 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--repository", type=Path, default=None,
         help="F Prime checkout holding the in-repository deployments and the subtopologies "
-        "(default: the git checkout holding the module)",
+        "(default: the nearest directory above the module that holds .git, cmake/FPrime.cmake and Fw/Types)",
     )
     parser.add_argument(
         "--ci-projects", type=Path, default=None,
@@ -66,8 +66,7 @@ def main(argv=None) -> int:
     skipped_reason = None
     failures = []
     built = 0
-    repository = args.repository or _repo_root(args.module)
-    evidence = _topology.ci_evidence(repository, args.module, args.ci_projects)
+    evidence = _topology.ci_evidence(args.repository, args.module, args.ci_projects)
     ci_uses = evidence.built
     unread = (
         f"; not read: {'; '.join(evidence.unavailable)}" if evidence.unavailable else ""

@@ -45,8 +45,10 @@ _BOARD = """module Board {
 }
 """
 
-REF = Deployment("Ref", "nasa/fprime", ("ref.yml",), ("Ref/Top/topology.fpp",), False)
-BOARD = Deployment("Board", "acme/board", ("ext-board.yml",), ("Board/Top/topology.fpp",), True, "devel", "Acme board")
+REF = Deployment("Ref", "nasa/fprime", ("ref.yml",), ("Ref/Top/topology.fpp",), False, topology="Ref.Ref")
+BOARD = Deployment(
+    "Board", "acme/board", ("ext-board.yml",), ("Board/Top/topology.fpp",), True, "devel", "Acme board", "Board.Board"
+)
 CATALOG = [REF, BOARD]
 
 
@@ -62,6 +64,9 @@ def tree(tmp_path):
     """An F Prime checkout with the Ref deployment and a checkout of the external project."""
     fprime = tmp_path / "fprime"
     (fprime / ".git").mkdir(parents=True)
+    (fprime / "cmake").mkdir()
+    (fprime / "cmake" / "FPrime.cmake").write_text("")
+    (fprime / "Fw" / "Types").mkdir(parents=True)
     for name in ("Thing", "Other", "Ghost", "Unused", "Declared", "Twin"):
         _component(fprime, "Svc", name)
     _component(fprime, "Drv", "Flash")
@@ -119,11 +124,16 @@ def test_shipped_list_names_the_ci_deployments():
         {"topologies": ["/abs/topology.fpp"]},
         {"repository": "fprime"},
         {"name": ""},
+        {"topology": ""},
+        {"topology": "Ref Ref"},
+        {"trigger": []},
+        {"trigger": "pull_request"},
     ],
 )
 def test_malformed_entry_is_an_error(tmp_path, change):
     entry = {"name": "Ref", "repository": "nasa/fprime", "workflows": ["ref.yml"], "topologies": ["a.fpp"]}
-    entry["hardware"] = False
+    entry.update({"hardware": False, "topology": "Ref.Ref", "trigger": ["pull_request"]})
+    _topology.load_catalog(_write(tmp_path, entry))
     entry.update(change)
     path = tmp_path / "list.json"
     path.write_text(json.dumps({"deployments": [entry]}))
@@ -131,12 +141,27 @@ def test_malformed_entry_is_an_error(tmp_path, change):
         _topology.load_catalog(path)
 
 
-def test_entry_without_hardware_flag_is_an_error(tmp_path):
+def _write(tmp_path, entry):
     path = tmp_path / "list.json"
-    entry = {"name": "Ref", "repository": "nasa/fprime", "workflows": ["ref.yml"], "topologies": ["a.fpp"]}
     path.write_text(json.dumps({"deployments": [entry]}))
+    return path
+
+
+@pytest.mark.parametrize("missing", ["hardware", "trigger"])
+def test_entry_without_hardware_flag_or_trigger_is_an_error(tmp_path, missing):
+    entry = {"name": "Ref", "repository": "nasa/fprime", "workflows": ["ref.yml"], "topologies": ["a.fpp"]}
+    entry.update({"hardware": False, "topology": "Ref.Ref", "trigger": ["pull_request"]})
+    del entry[missing]
     with pytest.raises(KeyError):
-        _topology.load_catalog(path)
+        _topology.load_catalog(_write(tmp_path, entry))
+
+
+def test_shipped_entries_name_their_topology_and_trigger():
+    catalog = {d.name: d for d in _topology.load_catalog()}
+    assert catalog["Ref"].topology == "Ref.Ref"
+    assert all(d.topology for d in catalog.values() if d.topologies)
+    not_on_pull_requests = [d.name for d in catalog.values() if "pull_request" not in d.trigger]
+    assert not_on_pull_requests == ["FprimeSoakTestReference"]
 
 
 # --- 5.2 ----------------------------------------------------------------------------------------
@@ -202,14 +227,20 @@ def test_component_defined_twice_is_not_matched(tree):
     fprime, projects = tree
     _component(projects / "board", "Svc", "Flash")
     _component(projects / "board", "Drv", "Flash")
-    assert _evidence(tree, "Drv/Flash").built == []
+    evidence = _evidence(tree, "Drv/Flash")
+    assert evidence.built == []
+    assert evidence.unavailable == ["Board: component Drv.Flash is defined in more than one place"]
 
 
 def test_instance_defined_twice_is_not_matched(tree):
     fprime, _ = tree
     (fprime / "Ref" / "Top" / "more.fpp").write_text("module Ref {\n  instance other: Svc.Ghost base id 1\n}\n")
-    assert _evidence(tree, "Svc/Other").built == []
-    assert _evidence(tree, "Svc/Ghost").built == []
+    for module in ("Svc/Other", "Svc/Ghost"):
+        evidence = _evidence(tree, module)
+        assert evidence.built == []
+        assert evidence.unavailable == ["Ref: instance Ref.other is defined 2 times"]
+    # the doubt is about Other and Ghost only: no definition of Ref.other is a Declared
+    assert _evidence(tree, "Svc/Declared").unavailable == []
 
 
 def test_topology_not_in_the_list_gives_nothing(tree):
@@ -220,6 +251,144 @@ def test_topology_not_in_the_list_gives_nothing(tree):
         "module Extra {\n  instance g: Svc.Ghost base id 1\n  deployment topology Extra {\n    instance g\n  }\n}\n"
     )
     assert _evidence(tree, "Svc/Ghost").built == []
+
+
+# --- round 8 ------------------------------------------------------------------------------------
+
+
+def test_m1_framework_named_component_outside_f_prime_is_not_credited(tree, tmp_path, monkeypatch):
+    """A repository that is not F Prime defines its own Svc.Other: the list says nothing about it."""
+    _, projects = tree
+    other = tmp_path / "t8"
+    (other / ".git").mkdir(parents=True)
+    module = _component(other, "Svc", "Other")
+    evidence = _topology.ci_evidence(None, module, projects, CATALOG)
+    assert evidence.built == [] and evidence.hardware == []
+    assert "is not inside an F Prime checkout" in evidence.unavailable[0]
+    assert ".git, cmake/FPrime.cmake, Fw/Types" in evidence.unavailable[0]
+    monkeypatch.setattr(_topology, "load_catalog", lambda: CATALOG)
+    out = tmp_path / "records.jsonl"
+    arguments = ["--module", str(module), "--ci-projects", str(projects), "--json-output", str(out)]
+    assert check_topology_build.main(arguments) == 0
+    assert check_hardware_run.main(arguments) == 1
+    c1, c2 = (json.loads(line) for line in out.read_text().splitlines())
+    assert c1["status"] == "skip" and "not inside an F Prime checkout" in c1["detail"]
+    assert "not inside an F Prime checkout" in c2["failures"][0]
+
+
+@pytest.mark.parametrize("marker", [".git", "cmake/FPrime.cmake", "Fw/Types"])
+def test_m1_every_marker_is_needed(tree, marker):
+    fprime, _ = tree
+    target = fprime / marker
+    target.rename(fprime / "gone")
+    assert _topology.framework_root(fprime / "Svc" / "Other") is None
+    assert _evidence(tree, "Svc/Other").built == []
+    (fprime / "gone").rename(target)
+    assert _topology.framework_root(fprime / "Svc" / "Other") == fprime.resolve()
+
+
+def test_m1_given_repository_must_be_f_prime_and_hold_the_module(tree, tmp_path):
+    fprime, projects = tree
+    other = tmp_path / "t8"
+    (other / ".git").mkdir(parents=True)
+    module = _component(other, "Svc", "Other")
+    for framework, mod in ((other, module), (fprime, module)):
+        evidence = _topology.ci_evidence(framework, mod, projects, CATALOG)
+        assert evidence.built == [] and "is not an F Prime checkout holding" in evidence.unavailable[0]
+
+
+def test_m2_only_the_named_topology_is_walked(tree):
+    """Another topology in the listed file instantiates the component; the deployment does not."""
+    _, projects = tree
+    (projects / "board" / "Board" / "Top" / "topology.fpp").write_text(
+        "module Board {\n  instance ghost: Svc.Ghost base id 0x100\n"
+        "  topology Experimental {\n    instance ghost\n  }\n"
+        "  topology Board {\n  }\n}\n"
+    )
+    evidence = _evidence(tree, "Svc/Ghost")
+    assert evidence.built == [] and evidence.hardware == [] and evidence.unavailable == []
+
+
+def test_m2_named_topology_not_found_is_unreadable(tree):
+    absent = Deployment("Ref", "nasa/fprime", ("ref.yml",), ("Ref/Top/topology.fpp",), False, topology="Ref.Other")
+    elsewhere = Deployment(
+        "Ref", "nasa/fprime", ("ref.yml",), ("Ref/Top/topology.fpp",), False, topology="Sub.Subtopology"
+    )
+    for deployment in (absent, elsewhere):
+        evidence = _evidence(tree, "Svc/Other", catalog=[deployment])
+        assert evidence.built == []
+        assert evidence.unavailable == [f"Ref: topology {deployment.topology} not found in Ref/Top/topology.fpp"]
+
+
+def test_m2_named_topology_defined_twice_is_unreadable(tree):
+    fprime, _ = tree
+    (fprime / "Ref" / "Top" / "again.fpp").write_text("module Ref {\n  topology Ref {\n  }\n}\n")
+    evidence = _evidence(tree, "Svc/Other", catalog=[REF])
+    assert evidence.built == [] and evidence.unavailable == ["Ref: topology Ref.Ref is defined 2 times"]
+
+
+def test_s2_state_machine_instance_is_not_a_component_instance(tree):
+    fprime, _ = tree
+    (fprime / "Ref" / "Top" / "topology.fpp").write_text(
+        "module Ref {\n  state machine instance other: Svc.Other\n"
+        "  active component Holder {\n    state machine instance ghost: Svc.Ghost priority 9\n  }\n"
+        "  instance ghost: Svc.Ghost base id 0x100\n"
+        "  deployment topology Ref {\n    instance other\n    instance Holder.ghost\n  }\n}\n"
+    )
+    assert _evidence(tree, "Svc/Other", catalog=[REF]).built == []
+    assert _evidence(tree, "Svc/Ghost", catalog=[REF]).built == []
+
+
+def test_s3_evidence_says_when_the_workflow_does_not_run_on_pull_requests(tree):
+    soak = Deployment(
+        "Board", "acme/board", ("soak.yml",), ("Board/Top/topology.fpp",), True, "", "", "Board.Board",
+        ("release", "schedule"),
+    )  # fmt: skip
+    evidence = _evidence(tree, "Drv/Flash", catalog=[soak])
+    expected = (
+        "instance Board.flash in deployment Board of acme/board, built by nasa/fprime workflow soak.yml "
+        "(not run on pull requests; started by: release, schedule)"
+    )
+    assert evidence.built == [expected] and evidence.hardware == [expected + " and run on hardware"]
+    assert "not run on pull requests" not in _evidence(tree, "Drv/Flash").built[0]
+
+
+def test_s5_unreadable_import_is_not_a_no(tree):
+    fprime, _ = tree
+    (fprime / "Svc" / "Subtopologies" / "Sub.fpp").unlink()
+    evidence = _evidence(tree, "Svc/Thing", catalog=[REF])
+    assert evidence.built == []
+    assert evidence.unavailable == ["Ref: Sub.Subtopology, named by Ref.Ref, is not defined in a file read"]
+    # what the deployment names itself is still found
+    assert len(_evidence(tree, "Svc/Other", catalog=[REF]).built) == 1
+
+
+def test_s5_ambiguous_import_is_not_a_no(tree, monkeypatch, tmp_path):
+    fprime, _ = tree
+    (fprime / "Svc" / "Subtopologies" / "Again.fpp").write_text("module Sub {\n  topology Subtopology {\n  }\n}\n")
+    evidence = _evidence(tree, "Svc/Thing", catalog=[REF])
+    assert evidence.built == [] and evidence.unavailable == ["Ref: topology Sub.Subtopology is defined 2 times"]
+    code, record = _run(check_topology_build, tree, "Svc/Thing", monkeypatch, tmp_path, catalog=[REF])
+    assert code == 0 and record["status"] == "skip" and "defined 2 times" in record["detail"]
+
+
+def test_fppi_files_are_not_read(tree):
+    """An instance defined in an include file is unknown, so the deployment naming it is unreadable."""
+    fprime, _ = tree
+    (fprime / "Ref" / "Top" / "topology.fpp").write_text(
+        'module Ref {\n  include "instances.fppi"\n  deployment topology Ref {\n    instance ghost\n  }\n}\n'
+    )
+    (fprime / "Ref" / "Top" / "instances.fppi").write_text("instance ghost: Svc.Ghost base id 0x100\n")
+    evidence = _evidence(tree, "Svc/Ghost", catalog=[REF])
+    assert evidence.built == []
+    assert evidence.unavailable == ["Ref: ghost, named by Ref.Ref, is not defined in a file read"]
+
+
+def test_instance_statement_naming_a_topology_is_followed(tree):
+    fprime, _ = tree
+    text = (fprime / "Ref" / "Top" / "topology.fpp").read_text()
+    (fprime / "Ref" / "Top" / "topology.fpp").write_text(text.replace("import Sub.", "instance Sub."))
+    assert len(_evidence(tree, "Svc/Thing", catalog=[REF]).built) == 1
 
 
 def test_missing_external_checkout_gives_no_evidence_and_says_so(tree):
