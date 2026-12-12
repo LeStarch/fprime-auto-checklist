@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """U4 -- Memory leak check passes.
 
-Builds the component's unit tests with ``fprime-util build --ut``, asks CTest which tests
-CMake registered for the module (``ctest --show-only=json-v1`` in the unit-test build cache:
-the tests whose registration or working directory is in the module directory), and runs each
-test executable itself, in the working directory CMake gave it, with an environment the
-check controls.  CTest only lists the tests; it does not run them, so nothing CMake can
-attach to a test (``ENVIRONMENT``, ``DISABLED``, ``WILL_FAIL``, pass/fail regular
-expressions, ``CTestCustom.cmake``) reaches the result.
+Builds the component's unit tests with ``fprime-util build --ut`` and asks CTest which tests
+CMake registered (``ctest --show-only=json-v1`` in the unit-test build cache).  The module's
+tests are those added by the ``CMakeLists.txt`` of the module directory itself; a test added
+by a ``CMakeLists.txt`` in a directory below belongs to that directory.  Each of them is
+brought up to date by building its executable as a target in the cache
+(``cmake --build <cache> --target <executable>``) and only then run, directly, in the working
+directory CMake gave it, with an environment the check controls.  CTest only lists the tests;
+it does not run them, so nothing CMake can attach to a test (``ENVIRONMENT``, ``DISABLED``,
+``WILL_FAIL``, pass/fail regular expressions, ``CTestCustom.cmake``) reaches the result, and
+no executable left by an earlier build is run as it is.
 
 F Prime native unit-test builds are AddressSanitizer builds; LeakSanitizer is switched on
 through the environment and a leaking test exits with a code of its own.  The result
 separates three outcomes: a leak or memory error (fail), a unit test that fails without one
 (fail, reported as a test failure), and a run that could not have detected a leak -- no
-test listed, a test that is disabled or has no command, a command with arguments (they can
-select tests), no working directory, or an executable that is not a sanitizer build --
-which is skipped (not checked), never passed.
+test of the module's own, a test that is disabled or has no command, a command with
+arguments (they can select tests), no working directory, an executable that could not be
+rebuilt in this run, or one that is not a sanitizer build -- which is skipped (not checked),
+never passed.
 """
 
 import json
@@ -70,26 +74,17 @@ def leak_environment(base=None) -> dict:
     return env
 
 
-def _within(path: str, directory: Path) -> bool:
-    try:
-        Path(path).resolve().relative_to(directory.resolve())
-    except (OSError, ValueError):
-        return False
-    return True
-
-
-def _registered_in(test: dict, graph: dict, module: Path) -> bool:
-    """Whether a CMake file in the module directory is on the call stack that added the test."""
+def _registering_directory(test: dict, graph: dict) -> Optional[Path]:
+    """The directory whose CMakeLists.txt added the test: the file at the root of its call stack."""
     nodes, files = graph.get("nodes") or [], graph.get("files") or []
-    index, seen = test.get("backtrace"), set()
+    index, seen, file = test.get("backtrace"), set(), None
     while isinstance(index, int) and 0 <= index < len(nodes) and index not in seen:
         seen.add(index)
-        node = nodes[index]
-        file = node.get("file")
-        if isinstance(file, int) and 0 <= file < len(files) and _within(str(files[file]), module):
-            return True
-        index = node.get("parent")
-    return False
+        file = nodes[index].get("file")
+        index = nodes[index].get("parent")
+    if not isinstance(file, int) or not 0 <= file < len(files):
+        return None
+    return Path(str(files[file])).resolve().parent
 
 
 def _property(test: dict, name: str):
@@ -117,12 +112,40 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
     tests = [test for test in listing["tests"] if isinstance(test, dict)]
     if len(tests) != len(listing["tests"]):
         return None, f"'ctest --show-only=json-v1' in {cache.name} gave a test list that is not understood"
-    return [
-        test
-        for test in tests
-        if _registered_in(test, graph, module)
-        or (isinstance(_property(test, "WORKING_DIRECTORY"), str) and _within(_property(test, "WORKING_DIRECTORY"), module))
-    ], ""
+    here = module.resolve()
+    return [test for test in tests if _registering_directory(test, graph) == here], ""
+
+
+def _build(cache: Path, target: str) -> Optional[str]:
+    """None when the target was brought up to date in the cache, else what the build said."""
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        return "cmake not found on PATH"
+    try:
+        done = subprocess.run(
+            [cmake, "--build", str(cache), "--target", target],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_TEST_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return str(error)
+    return None if done.returncode == 0 else ((done.stdout or "") + (done.stderr or ""))[-600:].strip()
+
+
+def bring_up_to_date(cache: Path, test: dict) -> Optional[str]:
+    """Build the test's executable in this run; None when done, else why it could not be.
+
+    The executable file is the build target (a Ninja build names every output), so what is
+    run is what the build system says is current for the sources as they are now."""
+    command = test.get("command")
+    try:
+        target = Path(command[0]).resolve().relative_to(cache.resolve()).as_posix()
+    except (OSError, ValueError, TypeError, IndexError):
+        return "runs an executable that is not in the unit-test build cache, so it cannot be rebuilt"
+    why = _build(cache, target)
+    return None if why is None else f"could not be brought up to date before running ({target}): {why}"
 
 
 def unrunnable(test: dict) -> Optional[str]:
@@ -131,11 +154,16 @@ def unrunnable(test: dict) -> Optional[str]:
     if _property(test, "DISABLED"):
         return "is disabled in CMake"
     if not isinstance(command, list) or not command or not all(isinstance(part, str) for part in command):
-        return "has no command"
+        return "has no command, so its executable is not known"
     if len(command) > 1:
         return "is registered with arguments, which can select what runs"
     if not isinstance(_property(test, "WORKING_DIRECTORY"), str):
         return "has no working directory"
+    return None
+
+
+def unsanitized(test: dict) -> Optional[str]:
+    command = test["command"]
     if not Path(command[0]).is_file():
         return f"executable {command[0]} was not built"
     if not is_asan_instrumented(Path(command[0])):
@@ -180,15 +208,27 @@ def judge(module: Path):
     if len(caches) != 1:
         found = ", ".join(c.name for c in caches) or "none"
         return [], f"one unit-test build cache is needed to list the module's tests; found: {found}", ""
-    tests, why = module_tests(caches[0], module)
+    cache = caches[0]
+    tests, why = module_tests(cache, module)
     if tests is None:
         return [], why, ""
     if not tests:
-        return [], f"CTest lists no unit test for the module in {caches[0].name}, so no leak check was made", ""
+        return [], (
+            f"no unit test is registered by the CMakeLists.txt of the module directory itself in "
+            f"{cache.name}, so no leak check was made (tests of nested directories belong to those)"
+        ), ""
+    # A test not built yet has no command: build the target of its name, then list again.
+    pending = sorted(str(test.get("name")) for test in tests if not test.get("command") and not _property(test, "DISABLED"))
+    for name in pending:
+        _build(cache, name)
+    if pending:
+        tests, why = module_tests(cache, module)
+        if tests is None:
+            return [], why, ""
     failures: List[str] = []
     unproven: List[str] = []
     for test in tests:
-        reason = unrunnable(test)
+        reason = unrunnable(test) or bring_up_to_date(cache, test) or unsanitized(test)
         if reason is not None:
             unproven.append(f"{test.get('name')} {reason}")
         else:
@@ -198,7 +238,7 @@ def judge(module: Path):
     if unproven:
         return [], "; ".join(sorted(unproven)), ""
     names = ", ".join(sorted(str(test["name"]) for test in tests))
-    return [], None, f"{len(tests)} unit test executable(s) run directly, clean under LeakSanitizer: {names}"
+    return [], None, f"{len(tests)} unit test executable(s) rebuilt and run directly, clean under LeakSanitizer: {names}"
 
 
 def main(argv=None) -> int:

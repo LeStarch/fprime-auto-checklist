@@ -59,7 +59,12 @@ class Project:
         self.cache.mkdir()
         (self.cache / "CMakeCache.txt").write_text("")
         self.tests = []
-        self.files = [str(self.module / "CMakeLists.txt"), str(root / "Other" / "CMakeLists.txt")]
+        self.files = [
+            str(self.module / "CMakeLists.txt"),
+            str(root / "Other" / "CMakeLists.txt"),
+            str(self.module / "Nested" / "CMakeLists.txt"),
+            str(root / "cmake" / "ut.cmake"),
+        ]
         self.listing = None
         bindir = root / "fakebin"
         _script(
@@ -78,12 +83,28 @@ class Project:
             f"assert os.getcwd() == {str(self.cache)!r}, os.getcwd()\n"
             "sys.stdout.write(open(os.path.join(here, 'listing.json')).read())\n",
         )
+        _script(
+            bindir / "cmake",
+            "import json, os, shutil, sys\n"
+            f"here, cache = {str(root)!r}, {str(self.cache)!r}\n"
+            "assert sys.argv[1:4] == ['--build', cache, '--target'], sys.argv\n"
+            "target = sys.argv[4]\n"
+            "open(os.path.join(here, 'targets.txt'), 'a').write(target + '\\n')\n"
+            "fresh = os.path.join(here, 'fresh', target)\n"
+            "if os.path.exists(fresh):\n"
+            "    shutil.copy(fresh, os.path.join(cache, target))\n"
+            "after = os.path.join(here, 'listing-after.json')\n"
+            "if os.path.exists(after):\n"
+            "    shutil.copy(after, os.path.join(here, 'listing.json'))\n"
+            "code = os.path.join(here, 'cmake-exit.txt')\n"
+            "sys.exit(int(open(code).read()) if os.path.exists(code) else 0)\n",
+        )
         monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
 
     def add(self, name, body=CLEAN, *, instrumented=True, here=True, cwd=None, properties=(), **entry):
-        """Register a test; ``here`` says whether the module's CMakeLists.txt added it."""
+        """Register a test; ``here`` is whether the module's CMakeLists.txt added it (or "nested": one below)."""
         exe = _script(self.cache / "bin" / "Linux" / name, body + ("# __asan_init\n" if instrumented else ""))
-        test = {"name": name, "command": [str(exe)], "backtrace": 0 if here else 1}
+        test = {"name": name, "command": [str(exe)], "backtrace": 4 if here == "nested" else 3 if here else 1}
         test["properties"] = [{"name": "WORKING_DIRECTORY", "value": str(cwd or self.module)}, *properties]
         test.update(entry)
         self.tests.append({key: value for key, value in test.items() if value is not None})
@@ -92,7 +113,8 @@ class Project:
     def run(self):
         listing = self.listing
         if listing is None:
-            graph = {"files": self.files, "nodes": [{"file": 0}, {"file": 1}]}
+            nodes = [{"file": 0}, {"file": 1}, {"file": 2}, {"file": 3, "parent": 0}, {"file": 3, "parent": 2}]
+            graph = {"files": self.files, "nodes": nodes}
             listing = json.dumps({"kind": "ctestInfo", "backtraceGraph": graph, "tests": self.tests})
         (self.root / "listing.json").write_text(listing)
         records = self.root / "records.jsonl"
@@ -113,7 +135,7 @@ def test_clean_run_passes_after_building_through_fprime_util(project):
     project.add("Lib_Comp_ut_exe")
     code, record = project.run()
     assert code == 0 and record["status"] == "pass"
-    assert "1 unit test executable(s) run directly" in record["detail"] and "Lib_Comp_ut_exe" in record["detail"]
+    assert "1 unit test executable(s) rebuilt and run directly" in record["detail"] and "Lib_Comp_ut_exe" in record["detail"]
     call = json.loads((project.root / "call.json").read_text())
     assert call == {"argv": ["build", "--ut", "-j", "4"], "cwd": str(project.module)}
 
@@ -249,9 +271,84 @@ def test_every_test_of_the_module_is_run_whatever_it_is_called(project):
     assert "CompTestError, CompTestNominal" in record["detail"]
 
 
-def test_a_test_registered_elsewhere_that_runs_in_the_module_is_the_modules(project):
+def test_a_test_registered_elsewhere_that_runs_in_the_module_is_not_the_modules(project):
     project.add("Helper_ut_exe", LEAK, here=False)
-    assert project.run()[1]["status"] == "fail"
+    assert project.run()[1]["status"] == "skip"
+
+
+def test_a_stale_executable_is_rebuilt_before_it_is_run(project):
+    """The binary on disk is clean, the sources now leak: the rebuilt binary is what is judged."""
+    exe = project.add("Lib_Comp_ut_exe")
+    target = exe.relative_to(project.cache).as_posix()
+    _script(project.root / "fresh" / target, LEAK + "# __asan_init\n")
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail"
+    assert (project.root / "targets.txt").read_text().split() == [target]
+
+
+def test_every_selected_test_is_built_by_its_executable_path(project):
+    project.add("One")
+    project.add("Two")
+    project.add("Other_ut_exe", here=False)
+    code, record = project.run()
+    assert record["status"] == "pass" and "rebuilt and run directly" in record["detail"]
+    assert (project.root / "targets.txt").read_text().split() == ["bin/Linux/One", "bin/Linux/Two"]
+
+
+def test_a_test_that_cannot_be_rebuilt_is_unchecked_and_not_run(project, tmp_path):
+    out = tmp_path / "ran.json"
+    project.add("Lib_Comp_ut_exe", f"open({str(out)!r}, 'w').write('ran')\n")
+    (project.root / "cmake-exit.txt").write_text("1")
+    code, record = project.run()
+    assert record["status"] == "skip" and "could not be brought up to date" in record["detail"]
+    assert not out.exists()
+
+
+def test_an_executable_outside_the_build_cache_is_unchecked(project, tmp_path):
+    project.add("Lib_Comp_ut_exe")
+    project.tests[-1]["command"] = [str(_script(tmp_path / "elsewhere" / "exe", LEAK + "# __asan_init\n"))]
+    code, record = project.run()
+    assert record["status"] == "skip" and "not in the unit-test build cache" in record["detail"]
+    assert not (project.root / "targets.txt").exists()
+
+
+def test_no_cmake_is_unchecked(project, monkeypatch):
+    project.add("Lib_Comp_ut_exe", LEAK)
+    which = check_leaks.shutil.which
+    monkeypatch.setattr(check_leaks.shutil, "which", lambda name: None if name == "cmake" else which(name))
+    code, record = project.run()
+    assert record["status"] == "skip" and "cmake not found" in record["detail"]
+
+
+def test_a_test_not_built_yet_is_built_by_name_then_listed_again(project):
+    """CTest gives no command for a test whose executable does not exist yet."""
+    exe = project.add("Lib_Comp_ut_exe", LEAK)
+    built = json.dumps(
+        {
+            "backtraceGraph": {"files": project.files, "nodes": [{"file": 0}]},
+            "tests": [{**project.tests[0], "backtrace": 0}],
+        }
+    )
+    (project.root / "listing-after.json").write_text(built)
+    project.tests[0].pop("command")
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail"
+    assert (project.root / "targets.txt").read_text().split() == [
+        "Lib_Comp_ut_exe",
+        exe.relative_to(project.cache).as_posix(),
+    ]
+
+
+def test_a_test_of_a_nested_directory_belongs_to_that_directory(project):
+    """A stale or leaking test registered below the module is not the module's; alone it decides nothing."""
+    project.add("Lib_Comp_Nested_ut_exe", LEAK, here="nested")
+    code, record = project.run()
+    assert record["status"] == "skip" and "no unit test is registered" in record["detail"]
+    assert not (project.root / "targets.txt").exists()
+    project.add("Lib_Comp_ut_exe")
+    code, record = project.run()
+    assert record["status"] == "pass" and "1 unit test executable(s)" in record["detail"]
+    assert "Nested" not in record["detail"]
 
 
 def test_build_failure_is_a_failure_and_nothing_is_run(project):
@@ -264,7 +361,7 @@ def test_build_failure_is_a_failure_and_nothing_is_run(project):
 def test_no_test_listed_for_the_module_is_unchecked_not_passed(project):
     project.add("Other_ut_exe", here=False, cwd=project.root)
     code, record = project.run()
-    assert code == 0 and record["status"] == "skip" and "lists no unit test for the module" in record["detail"]
+    assert code == 0 and record["status"] == "skip" and "no unit test is registered" in record["detail"]
 
 
 @pytest.mark.parametrize("listing", ["", "not json", "[]", '{"tests": 3}', '{"tests": ["x"]}'])

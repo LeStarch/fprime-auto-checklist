@@ -188,22 +188,31 @@ both engines, as integer 0 and 1 are; no other value was added, and a
 literal in a `case` label or a `static_assert` is still reported.
 
 `U4` (leak check, `--build`) builds the module's unit tests with
-`fprime-util build --ut`, takes the module's tests from
-`ctest --show-only=json-v1` in the unit-test build cache (the tests a CMake
-file of the module directory registered, or whose working directory is in
-it), and runs each test executable itself, in the working directory CMake
-registered.  CTest only lists the tests and never runs them, so no CTest
-property (`ENVIRONMENT`, `DISABLED`, `WILL_FAIL`, pass/fail regular
-expressions, `CTestCustom.cmake`) reaches the result.  The environment is
-the current one without any `GTEST_*` or `CTEST_*` variable and without
-`ASAN_OPTIONS`, `LSAN_OPTIONS` and `UBSAN_OPTIONS`; `ASAN_OPTIONS` and
-`LSAN_OPTIONS` are then set to switch LeakSanitizer on.  A leak or memory
-error the sanitizer reports is a failure; a test that exits non-zero without
-one is a failure reported as a test failure, not a leak.  UNCHECKED, never
-YES: the listing cannot be obtained or read, there is not exactly one
-unit-test build cache, no test is listed for the module, or a listed test is
-`DISABLED`, has no command, is registered with arguments (they can select
-what runs), has no working directory, or its executable is missing or not an
+`fprime-util build --ut` and takes the tests from
+`ctest --show-only=json-v1` in the unit-test build cache.  One selection
+rule: the module's tests are those added by the `CMakeLists.txt` of the
+module directory itself.  A test added by a `CMakeLists.txt` in a directory
+below belongs to that directory (run the tool on it), and a module with no
+test of its own is UNCHECKED.  Before a test is run its executable is
+brought up to date in this run: `cmake --build <cache> --target <executable
+path>` (a test not built yet has no command; the target of its name is built
+first and the tests are listed again).  An executable left by an earlier
+build is therefore never run as it is; a test that cannot be rebuilt this
+way (build error, executable outside the cache, a generator that has no
+target per output file, i.e. not Ninja) is UNCHECKED.  Each executable is
+then run directly, in the working directory CMake registered.  CTest only
+lists the tests and never runs them, so no CTest property (`ENVIRONMENT`,
+`DISABLED`, `WILL_FAIL`, pass/fail regular expressions, `CTestCustom.cmake`)
+reaches the result.  The environment is the current one without any
+`GTEST_*` or `CTEST_*` variable and without `ASAN_OPTIONS`, `LSAN_OPTIONS`
+and `UBSAN_OPTIONS`; `ASAN_OPTIONS` and `LSAN_OPTIONS` are then set to
+switch LeakSanitizer on.  A leak or memory error the sanitizer reports is a
+failure; a test that exits non-zero without one is a failure reported as a
+test failure, not a leak.  UNCHECKED, never YES: the listing cannot be
+obtained or read, there is not exactly one unit-test build cache, the
+module has no test of its own, or a test is `DISABLED`, has no command, is
+registered with arguments (they can select what runs), has no working
+directory, could not be rebuilt, or its executable is missing or not an
 AddressSanitizer build.  valgrind is no longer used.
 
 `U5` (coverage) reads the `coverage/summary.txt` that
