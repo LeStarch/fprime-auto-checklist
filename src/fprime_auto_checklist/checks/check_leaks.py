@@ -175,10 +175,12 @@ def _property(test: dict, name: str):
 
 
 def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
-    """(the module's tests as CTest lists them in the build cache, "") or (None, why not).
+    """(the tests to run as CTest lists them in the build cache, why none is the module's own) or (None, why not).
 
-    A test is the module's when it is registered in the module directory, or in a directory below
-    with no directory that registers a module on the way down to it."""
+    Every test registered in the module directory or anywhere below it is run, those of nested
+    modules included, so leaving a test out can never give YES.  A test is the module's *own* when
+    no directory on the way down to it registers a module; the second value is "" when at least one
+    test is, and the module is only judged then."""
     modules, unknown, why = module_directories(cache)
     if modules is None:
         return None, why
@@ -198,7 +200,7 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
     tests = [test for test in listing["tests"] if isinstance(test, dict)]
     if len(tests) != len(listing["tests"]):
         return None, f"'ctest --show-only=json-v1' in {cache.name} gave a test list that is not understood"
-    here, selected = module.resolve(), []
+    here, selected, own, undecided = module.resolve(), [], False, set()
     for test in tests:
         where = _registering_directory(test, graph)
         if where is None:
@@ -206,16 +208,24 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
         if where != here and here not in where.parents:
             continue
         below = [d for d in [where, *where.parents] if here in d.parents]
+        selected.append(test)
         if any(d in modules for d in below):
             continue
-        undecided = sorted(str(d) for d in below if d in unknown)
-        if undecided:
-            return None, (
-                f"test {test.get('name')} is registered below the module, and the build does not say whether "
-                f"{', '.join(undecided)} is a module of its own"
-            )
-        selected.append(test)
-    return selected, ""
+        if any(d in unknown for d in below):
+            undecided.update(str(d) for d in below if d in unknown)
+        else:
+            own = True
+    if own:
+        return selected, ""
+    if undecided:
+        return selected, (
+            f"the build does not say whether {', '.join(sorted(undecided))} is a module of its own, so no unit "
+            f"test in {cache.name} is known to be this module's"
+        )
+    return selected, (
+        f"no unit test of this module's own is registered in {cache.name} (in the module directory, or in a "
+        "directory below it with no module, library or implementation registered on the way down)"
+    )
 
 
 def _build(cache: Path, target: str) -> Optional[str]:
@@ -316,22 +326,17 @@ def build_cache(module: Path) -> Tuple[Optional[Path], str]:
 
 def judge(module: Path, cache: Path):
     """(failures, skipped_reason, detail) for the module's unit tests, already built."""
-    tests, why = module_tests(cache, module)
+    tests, no_own = module_tests(cache, module)
     if tests is None:
-        return [], why, ""
-    if not tests:
-        return [], (
-            f"no unit test is registered in the module directory, or in a directory below it that is not a "
-            f"module of its own, in {cache.name}, so no leak check was made"
-        ), ""
+        return [], no_own, ""
     # A test not built yet has no command: build the target of its name, then list again.
     pending = sorted(str(test.get("name")) for test in tests if not test.get("command") and not _property(test, "DISABLED"))
     for name in pending:
         _build(cache, name)
     if pending:
-        tests, why = module_tests(cache, module)
+        tests, no_own = module_tests(cache, module)
         if tests is None:
-            return [], why, ""
+            return [], no_own, ""
     failures: List[str] = []
     unproven: List[str] = []
     for test in tests:
@@ -344,6 +349,8 @@ def judge(module: Path, cache: Path):
         return failures, None, ""
     if unproven:
         return [], "; ".join(sorted(unproven)), ""
+    if no_own:
+        return [], f"{no_own}, so no leak check counts for it ({len(tests)} test(s) below it ran clean)", ""
     names = ", ".join(sorted(str(test["name"]) for test in tests))
     return [], None, f"{len(tests)} unit test executable(s) rebuilt and run directly, clean under LeakSanitizer: {names}"
 

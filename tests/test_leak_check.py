@@ -403,17 +403,24 @@ def test_a_test_not_built_yet_is_built_by_name_then_listed_again(project):
     ]
 
 
-def test_a_test_of_a_nested_directory_belongs_to_that_directory(project):
-    """A stale or leaking test registered below the module is not the module's; alone it decides nothing."""
-    project.add("Lib_Comp_Nested_ut_exe", LEAK, here="nested")
+def test_a_test_of_a_nested_module_is_run_but_is_not_the_modules_own(project):
+    """Clean tests of a module below are run, but alone they do not make the module above YES."""
+    project.add("Lib_Comp_Nested_ut_exe", here="nested")
     code, record = project.run()
-    assert record["status"] == "skip" and "no unit test is registered" in record["detail"]
-    assert not (project.root / "targets.txt").exists()
+    assert record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
+    assert "1 test(s) below it ran clean" in record["detail"]
+    assert "Lib_Comp_Nested_ut_exe" in (project.root / "targets.txt").read_text()
     project.add("Lib_Comp_ut_exe")
     shutil.rmtree(project.root / "reply")
     code, record = project.run()
-    assert record["status"] == "pass" and "1 unit test executable(s)" in record["detail"]
-    assert "Nested" not in record["detail"]
+    assert record["status"] == "pass" and "2 unit test executable(s)" in record["detail"]
+    assert "Lib_Comp_Nested_ut_exe" in record["detail"]
+
+
+def test_a_leak_below_is_a_failure_even_with_no_test_of_the_modules_own(project):
+    project.add("Lib_Comp_Nested_ut_exe", LEAK, here="nested")
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail" and "Lib_Comp_Nested_ut_exe" in record["failures"][0]
 
 
 def test_build_failure_is_a_failure_and_nothing_is_run(project):
@@ -426,7 +433,7 @@ def test_build_failure_is_a_failure_and_nothing_is_run(project):
 def test_no_test_listed_for_the_module_is_unchecked_not_passed(project):
     project.add("Other_ut_exe", here=False, cwd=project.root)
     code, record = project.run()
-    assert code == 0 and record["status"] == "skip" and "no unit test is registered" in record["detail"]
+    assert code == 0 and record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
 
 
 @pytest.mark.parametrize("listing", ["", "not json", "[]", '{"tests": 3}', '{"tests": ["x"]}'])
@@ -509,23 +516,49 @@ def test_clean_tests_beside_and_below_the_module_pass_together(project):
 @pytest.mark.parametrize(
     "command", ["register_fprime_module", "register_fprime_library", "register_fprime_implementation"]
 )
-def test_a_module_below_keeps_its_own_leaking_test(project, command):
-    """Negative: the module below is judged on its own; the one above is unaffected by its leak."""
+def test_a_leaking_test_of_a_module_below_fails_the_module_above(project, command):
+    """Negative: leaving a test out can never give YES, whoever the test belongs to."""
     below = project.module / "Sub"
     project.targets[below] = [["add_library", "some_wrapper", command, "project_macro"]]
     project.add("Lib_Comp_ut_exe")
     project.add("Lib_Comp_Sub_ut_exe", LEAK, here=below)
     code, record = project.run()
-    assert record["status"] == "pass" and "1 unit test executable(s)" in record["detail"]
-    assert "Sub" not in record["detail"]
+    assert code == 1 and record["status"] == "fail" and "Lib_Comp_Sub_ut_exe" in record["failures"][0]
 
 
-def test_a_test_directory_below_a_nested_module_belongs_to_the_nested_module(project):
+def test_a_leak_in_a_test_directory_below_a_nested_module_fails_the_module_above(project):
     below = project.module / "Sub"
     project.targets[below] = [["add_library", "register_fprime_module"]]
     project.add("Lib_Comp_ut_exe")
     project.add("Lib_Comp_Sub_extra", LEAK, here=below / "test" / "extra")
-    assert project.run()[1]["status"] == "pass"
+    assert project.run()[1]["status"] == "fail"
+
+
+def test_a_leaking_test_beside_a_registered_library_fails_the_module(project):
+    """The reviewer's case: test/ut registers a support library and the leaking test; nobody else owns it."""
+    ut = project.module / "test" / "ut"
+    project.targets[ut] = [["add_library", "register_fprime_library"]]
+    project.add("Lib_Comp_Smoke")
+    project.add("Lib_Comp_ut_exe", LEAK, here=ut)
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail" and "Lib_Comp_ut_exe" in record["failures"][0]
+
+
+def test_clean_tests_of_the_module_and_of_a_module_below_pass_together(project):
+    below = project.module / "Sub"
+    project.targets[below] = [["add_library", "register_fprime_module"]]
+    project.add("Lib_Comp_ut_exe")
+    project.add("Lib_Comp_Sub_ut_exe", here=below)
+    code, record = project.run()
+    assert record["status"] == "pass" and "2 unit test executable(s)" in record["detail"]
+
+
+def test_a_test_below_that_cannot_be_rebuilt_is_unchecked(project):
+    below = project.module / "Sub"
+    project.targets[below] = [["add_library", "register_fprime_module"]]
+    project.add("Lib_Comp_ut_exe")
+    project.add("Lib_Comp_Sub_ut_exe", here=below, instrumented=False)
+    assert project.run()[1]["status"] == "skip"
 
 
 def test_a_library_of_its_own_does_not_make_a_test_directory_a_module(project):
@@ -536,14 +569,16 @@ def test_a_library_of_its_own_does_not_make_a_test_directory_a_module(project):
     assert project.run()[1]["status"] == "fail"
 
 
-def test_a_directory_the_build_cannot_place_is_unchecked(project):
-    """A target with no record of what created it: module or not is not known, so nothing is passed."""
+def test_a_directory_the_build_cannot_place_gives_the_module_no_test_of_its_own(project):
+    """A target with no record of what created it: module or not is not known, so its test is nobody's own."""
     extra = project.module / "test" / "extra"
     project.targets[extra] = [[]]
-    project.add("Lib_Comp_clean")
     project.add("Lib_Comp_ut_exe", here=extra)
     code, record = project.run()
     assert record["status"] == "skip" and "does not say whether" in record["detail"]
+    project.add("Lib_Comp_leaky", LEAK, here=extra)
+    shutil.rmtree(project.root / "reply")
+    assert project.run()[1]["status"] == "fail"
 
 
 def test_no_record_of_the_targets_is_unchecked(project):
