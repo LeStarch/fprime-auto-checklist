@@ -238,7 +238,9 @@ def test_instance_defined_twice_is_not_matched(tree):
     for module in ("Svc/Other", "Svc/Ghost"):
         evidence = _evidence(tree, module)
         assert evidence.built == []
-        assert evidence.unavailable == ["Ref: instance Ref.other is defined 2 times"]
+        assert evidence.unavailable == [
+            "Ref: instance Ref.other is defined 2 times and only some definitions use the component"
+        ]
     # the doubt is about Other and Ghost only: no definition of Ref.other is a Declared
     assert _evidence(tree, "Svc/Declared").unavailable == []
 
@@ -367,7 +369,9 @@ def test_s5_ambiguous_import_is_not_a_no(tree, monkeypatch, tmp_path):
     fprime, _ = tree
     (fprime / "Svc" / "Subtopologies" / "Again.fpp").write_text("module Sub {\n  topology Subtopology {\n  }\n}\n")
     evidence = _evidence(tree, "Svc/Thing", catalog=[REF])
-    assert evidence.built == [] and evidence.unavailable == ["Ref: topology Sub.Subtopology is defined 2 times"]
+    assert evidence.built == [] and evidence.unavailable == [
+        "Ref: topology Sub.Subtopology is defined 2 times and only some definitions use the component"
+    ]
     code, record = _run(check_topology_build, tree, "Svc/Thing", monkeypatch, tmp_path, catalog=[REF])
     assert code == 0 and record["status"] == "skip" and "defined 2 times" in record["detail"]
 
@@ -411,8 +415,137 @@ def test_nested_checkout_in_external_project_is_not_read(tree):
     fprime, projects = tree
     copy = projects / "board" / "lib" / "fprime"
     _component(copy, "Drv", "Flash")
-    (copy / ".git").write_text("gitdir: ../../.git/modules/fprime\n")
+    (copy / "cmake").mkdir()
+    (copy / "cmake" / "FPrime.cmake").write_text("")
+    (copy / "Fw" / "Types").mkdir(parents=True)
     assert len(_evidence(tree, "Drv/Flash").built) == 1
+
+
+# --- round 9: library submodules and names defined more than once -------------------------------
+
+_SENSORS = (
+    "module Sensors {\n  instance bus: Drv.Flash base id 0x700\n  topology Subtopology {\n    instance bus\n  }\n}\n"
+)
+_USES_SENSORS = "module Board {\n  deployment topology Board {\n    import Sensors.Subtopology\n  }\n}\n"
+
+
+def _library(projects, text=_SENSORS):
+    """The external project names a subtopology of a library submodule, here checked out."""
+    library = projects / "board" / "lib" / "sensors"
+    library.mkdir(parents=True)
+    (library / ".git").write_text("gitdir: ../../.git/modules/sensors\n")
+    (library / "Sensors.fpp").write_text(text)
+    (projects / "board" / "Board" / "Top" / "topology.fpp").write_text(_USES_SENSORS)
+    (projects / "board" / ".gitmodules").write_text(
+        '[submodule "lib/sensors"]\n\tpath = lib/sensors\n\turl = x\n[submodule "lib/fprime"]\n\tpath = lib/fprime\n'
+    )
+    return library
+
+
+def test_library_submodule_of_external_project_is_read(tree):
+    _, projects = tree
+    _library(projects)
+    evidence = _evidence(tree, "Drv/Flash", catalog=[BOARD])
+    assert (
+        len(evidence.built) == 1 and "Sensors.bus through Sensors.Subtopology in deployment Board" in evidence.built[0]
+    )
+    assert len(evidence.hardware) == 1
+    assert _evidence(tree, "Svc/Ghost", catalog=[BOARD]).unavailable == []  # read, and not there: decided
+
+
+def test_library_submodule_not_checked_out_is_unreadable_and_named(tree):
+    _, projects = tree
+    library = _library(projects)
+    (library / "Sensors.fpp").unlink()
+    (library / ".git").unlink()
+    evidence = _evidence(tree, "Drv/Flash", catalog=[BOARD])
+    assert evidence.built == [] and evidence.hardware == []
+    assert evidence.unavailable == [
+        "Board: Sensors.Subtopology, named by Board.Board, is not defined in a file read; "
+        f"submodules of {projects / 'board'} not checked out: lib/sensors, lib/fprime"
+    ]
+
+
+def test_copy_of_f_prime_in_a_library_is_not_read_either(tree):
+    _, projects = tree
+    library = _library(projects)
+    copy = library / "deps" / "fprime"
+    (copy / "cmake").mkdir(parents=True)
+    (copy / "cmake" / "FPrime.cmake").write_text("")
+    (copy / "Fw" / "Types").mkdir(parents=True)
+    _component(copy, "Drv", "Flash")
+    assert len(_evidence(tree, "Drv/Flash", catalog=[BOARD]).built) == 1
+
+
+def _twice(projects, second):
+    library = _library(projects)
+    (library / "Again.fpp").write_text(second)
+
+
+def test_topology_defined_twice_no_definition_uses_it_is_decided(tree):
+    _, projects = tree
+    _twice(projects, "module Sensors {\n  topology Subtopology {\n  }\n}\n")
+    evidence = _evidence(tree, "Svc/Ghost", catalog=[BOARD])
+    assert evidence.built == [] and evidence.unavailable == []
+
+
+def test_topology_defined_twice_every_definition_uses_it_is_credited(tree):
+    _, projects = tree
+    _twice(
+        projects,
+        "module Sensors {\n  instance spare: Drv.Flash base id 1\n  topology Subtopology {\n    instance spare\n  }\n}\n",
+    )
+    evidence = _evidence(tree, "Drv/Flash", catalog=[BOARD])
+    assert len(evidence.built) == 1 and evidence.unavailable == []
+
+
+def test_topology_defined_twice_definitions_disagree_is_never_credited(tree):
+    _, projects = tree
+    _twice(projects, "module Sensors {\n  topology Subtopology {\n  }\n}\n")
+    evidence = _evidence(tree, "Drv/Flash", catalog=[BOARD])
+    assert evidence.built == [] and evidence.hardware == []
+    assert evidence.unavailable == [
+        "Board: topology Sensors.Subtopology is defined 2 times and only some definitions use the component"
+    ]
+
+
+def test_instance_defined_twice_every_definition_is_the_component(tree):
+    fprime, _ = tree
+    (fprime / "Ref" / "Top" / "more.fpp").write_text("module Ref {\n  instance other: Svc.Other base id 9\n}\n")
+    evidence = _evidence(tree, "Svc/Other", catalog=[REF])
+    assert len(evidence.built) == 1 and evidence.unavailable == []
+
+
+def test_disagreement_does_not_hide_a_certain_credit(tree):
+    """Ref.other is in doubt, but the deployment also names Sub.Subtopology, which has Thing for certain."""
+    fprime, _ = tree
+    (fprime / "Ref" / "Top" / "more.fpp").write_text("module Ref {\n  instance other: Svc.Thing base id 1\n}\n")
+    evidence = _evidence(tree, "Svc/Thing", catalog=[REF])
+    assert len(evidence.built) == 1 and "Sub.thing through Sub.Subtopology" in evidence.built[0]
+
+
+def test_c1_verdicts_over_decided_and_undecided_deployments(tree, monkeypatch, tmp_path):
+    """NO only when every deployment is decided; UNCHECKED when one is not; YES when any credits."""
+    _, projects = tree
+    _twice(projects, "module Sensors {\n  topology Subtopology {\n  }\n}\n")
+    code, record = _run(check_topology_build, tree, "Svc/Ghost", monkeypatch, tmp_path)
+    assert code == 1 and record["status"] == "fail"  # both decided, neither uses Ghost
+    code, record = _run(check_topology_build, tree, "Drv/Flash", monkeypatch, tmp_path)
+    assert code == 0 and record["status"] == "skip"  # Board undecided, Ref does not use it
+    code, record = _run(check_topology_build, tree, "Svc/Thing", monkeypatch, tmp_path)
+    assert code == 0 and record["status"] == "pass"  # Ref credits
+
+
+def test_s1_module_in_a_projects_copy_of_f_prime(tree, tmp_path):
+    """MyProj/lib/fprime/Svc/Other: the framework is lib/fprime (nearest markers), not MyProj."""
+    fprime, projects = tree
+    project = tmp_path / "MyProj"
+    (project / ".git").mkdir(parents=True)
+    (project / "lib").mkdir()
+    fprime.rename(project / "lib" / "fprime")
+    inner = project / "lib" / "fprime"
+    assert _topology.framework_root(inner / "Svc" / "Other") == inner.resolve()
+    assert len(_topology.ci_evidence(None, inner / "Svc" / "Other", projects, CATALOG).built) == 1
 
 
 def test_projects_directory_from_environment(tree, monkeypatch):

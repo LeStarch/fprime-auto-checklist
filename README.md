@@ -376,11 +376,13 @@ FPP does, so `A.Foo` is never taken for `B.Foo`.  A component's
 `state machine instance` is not a component instance.  A subtopology that no
 listed deployment names gives nothing.
 
-A deployment is unreadable, and so can only leave the item undecided, when the
-named topology is not in the listed file or is defined twice; when a
-subtopology it names is not found or is defined twice; when an instance it
-names is not defined in any `.fpp` file read; or when an instance that could be
-the component, or the component itself, is defined more than once.  `.fppi`
+A deployment is decided when everything it names can be read.  It is
+undecided, and so can only leave the item UNCHECKED, when the named topology
+is not in the listed file or is defined twice; when a subtopology or instance
+it names is not defined in any `.fpp` file read; or when a name is defined
+more than once and the definitions disagree.  A name defined more than once is
+evaluated once per definition: every definition uses the component, credit;
+none does, no credit, decided; some do, undecided, never a credit.  `.fppi`
 files are not read, so an instance defined in one is "not defined".
 
 A deployment of nasa/fprime is read from the checkout that holds the module.
@@ -388,13 +390,19 @@ A deployment of an external project is read from a local checkout,
 `<dir>/<repository name>`, where `<dir>` is `--ci-projects`, else
 `$FPRIME_AUTO_CHECKLIST_PROJECTS`, else `~/.cache/fprime-auto-checklist/projects`.
 The tool does not clone.  A project with no checkout gives no evidence, and
-the note names it.
+the note names it.  Check the projects out with their submodules
+(`git clone --recurse-submodules`): library submodules are read, since a
+deployment may import their subtopologies, and when one that is needed is not
+checked out the deployment is undecided and the note names the missing paths.
+A copy of F Prime inside a project (any directory holding
+`cmake/FPrime.cmake` and `Fw/Types`) is not read: framework definitions come
+from the checkout that holds the module.
 
 - **5.2** is YES when any listed deployment instantiates the component; the
   evidence names the instance, the deployment and the workflow, and says so
   when that workflow does not run on pull requests.  It is NO when
-  every listed deployment was read and none does, and UNCHECKED when none does
-  but some could not be read.
+  every listed deployment is decided and none does, and UNCHECKED when none
+  does but at least one is undecided or could not be read.
 - **5.3** is decided by the hardware-run record `docs/hardware-run.md` when the
   module has one, exactly as before.  With no record, it is YES when a listed
   `hardware: true` deployment instantiates the component (the note names the

@@ -8,9 +8,13 @@ the enclosing modules as FPP does.
 
 Only the topology an entry names is walked, with the subtopologies it imports.  Evidence
 is given only for a module inside an F Prime checkout (see ``framework_root``).  ``.fppi``
-files are not read.  Whatever cannot be read for certain -- a name defined more than once,
-an instance or import that resolves to nothing -- makes the deployment unreadable when it
-would otherwise say "not instantiated": the result is then not decided, never a credit.
+files are not read.  An external project is read with its library submodules; a copy of
+F Prime inside it is not read (the framework comes from the module's checkout).
+
+A name defined more than once is evaluated once per definition: the deployment credits
+the component when every definition does, does not when none does, and is undecided when
+they disagree.  A name that resolves to nothing also leaves the deployment undecided,
+unless something else it names credits the component for certain.
 """
 
 from __future__ import annotations
@@ -149,21 +153,33 @@ def framework_root(module: Path) -> Optional[Path]:
 
 
 def is_framework(root: Path) -> bool:
-    return (
-        (root / ".git").exists() and (root / "cmake" / "FPrime.cmake").is_file() and (root / "Fw" / "Types").is_dir()
-    )
+    return (root / ".git").exists() and _has_framework_files(root)
+
+
+def _has_framework_files(root: Path) -> bool:
+    return (root / "cmake" / "FPrime.cmake").is_file() and (root / "Fw" / "Types").is_dir()
 
 
 def _fpp_files(root: Path) -> List[Path]:
-    """FPP files of one checkout; build caches, hidden directories and nested checkouts are skipped."""
+    """FPP files of one checkout, its library submodules included.  Build caches and hidden
+    directories are skipped, and so is a copy of F Prime below the root (a directory holding
+    ``cmake/FPrime.cmake`` and ``Fw/Types``): the framework is read from the module's checkout."""
     found: List[Path] = []
     for directory, names, files in os.walk(root):
         here = Path(directory)
-        names[:] = sorted(
-            n for n in names if not n.startswith(("build-", ".")) and not (here / n / ".git").exists()
-        )
+        names[:] = sorted(n for n in names if not n.startswith(("build-", ".")) and not _has_framework_files(here / n))
         found.extend(here / f for f in sorted(files) if f.endswith(".fpp"))
     return found
+
+
+def missing_submodules(root: Path) -> List[str]:
+    """Paths ``.gitmodules`` of ``root`` names that are not checked out."""
+    try:
+        text = (root / ".gitmodules").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    paths = re.findall(r"^\s*path\s*=\s*(\S+)\s*$", text, re.MULTILINE)
+    return [p for p in paths if not (root / p / ".git").exists()]
 
 
 def parse(text: str, path: Path, model: Model) -> None:
@@ -232,54 +248,71 @@ def component_names(module: Path) -> Dict[str, Set[Path]]:
     return model.components
 
 
+YES, NO, UNDECIDED = "yes", "no", "undecided"
+
+
 def instance_of(
     model: Model, top: Topology, components: Dict[str, Set[Path]]
-) -> Tuple[Optional[List[str]], List[str]]:
-    """``([topology, subtopology, ..., instance], problems)``: the chain when ``top`` reaches an
-    instance of one of ``components``, directly or through the topologies it imports, and
-    what could not be read on the way.
+) -> Tuple[str, List[str], List[str]]:
+    """``(verdict, [topology, subtopology, ..., instance], problems)`` for the topology ``top``.
+
+    ``yes``: ``top`` reaches an instance of one of ``components``, directly or through the
+    topologies it names, whichever definition of each name is the real one; the chain is given.
+    ``no``: it reaches none, whichever definition is the real one.  ``undecided``: the
+    definitions disagree, or a name resolves to nothing; ``problems`` says which.
 
     The instance's type is resolved against every component known, and only then compared:
     ``Foo`` written in module ``A`` is ``A.Foo`` when that exists, never another module's ``Foo``.
     """
     problems: List[str] = []
 
-    def matches(instance: str) -> bool:
-        definitions = model.instances[instance]
-        found = [c for c in (_resolve(w, scope, model.components) for w, scope in definitions) if c in components]
-        if not found:
-            return False  # no definition of the instance, however many there are, is of the component
-        component = found[0]
-        if len(definitions) != 1:
-            problems.append(f"instance {instance} is defined {len(definitions)} times")
-            return False
+    def together(name: str, verdicts: List[str]) -> str:
+        """One verdict for a name from the verdict of each of its definitions."""
+        if all(v == YES for v in verdicts):
+            return YES
+        if all(v == NO for v in verdicts):
+            return NO
+        if UNDECIDED not in verdicts:
+            problems.append(f"{name} is defined {len(verdicts)} times and only some definitions use the component")
+        return UNDECIDED
+
+    def is_component(written: str, scope: Tuple[str, ...]) -> str:
+        component = _resolve(written, scope, model.components)
+        if component not in components:
+            return NO
         if model.components[component] != components[component]:
             problems.append(f"component {component} is defined in more than one place")
-            return False
-        return True
+            return UNDECIDED
+        return YES
 
-    def walk(node: Topology, seen: Tuple[str, ...]) -> Optional[List[str]]:
+    def walk(node: Topology, seen: Tuple[str, ...]) -> Tuple[str, List[str]]:
         # ``import T`` names a topology; ``instance X`` names a component instance or a topology.
         subtopologies = []
+        undecided = False
         for kind, ref in node.refs:
             instance = _resolve(ref, node.scope, model.instances) if kind == "instance" else None
             if instance is None:
                 subtopologies.append(ref)
-            elif matches(instance):
-                return [node.name, instance]
+                continue
+            verdict = together(f"instance {instance}", [is_component(*d) for d in model.instances[instance]])
+            if verdict == YES:
+                return YES, [node.name, instance]
+            undecided |= verdict == UNDECIDED
         for ref in subtopologies:
             sub = _resolve(ref, node.scope, model.topologies)
             if sub is None:
                 problems.append(f"{ref}, named by {node.name}, is not defined in a file read")
-            elif len(model.topologies[sub]) != 1:
-                problems.append(f"topology {sub} is defined {len(model.topologies[sub])} times")
+                undecided = True
             elif sub not in seen:
-                chain = walk(model.topologies[sub][0], seen + (sub,))
-                if chain is not None:
-                    return [node.name] + chain
-        return None
+                results = [walk(definition, seen + (sub,)) for definition in model.topologies[sub]]
+                verdict = together(f"topology {sub}", [r[0] for r in results])
+                if verdict == YES:
+                    return YES, [node.name] + results[0][1]
+                undecided |= verdict == UNDECIDED
+        return (UNDECIDED if undecided else NO), []
 
-    return walk(top, (top.name,)), problems
+    verdict, chain = walk(top, (top.name,))
+    return verdict, chain, problems
 
 
 def ci_evidence(
@@ -342,11 +375,13 @@ def ci_evidence(
                 else f"{deployment.name}: topology {deployment.topology} not found in {', '.join(deployment.topologies)}"
             )
             continue
-        chain, problems = instance_of(model, definitions[0], components)
-        if chain is None:
-            if problems:
-                more = f" (+{len(problems) - 1} more)" if len(problems) > 1 else ""
-                evidence.unavailable.append(f"{deployment.name}: {problems[0]}{more}")
+        verdict, chain, problems = instance_of(model, definitions[0], components)
+        if verdict == UNDECIDED:
+            more = f" (+{len(problems) - 1} more)" if len(problems) > 1 else ""
+            absent = missing_submodules(root) if any("is not defined in a file read" in p for p in problems) else []
+            where = f"; submodules of {root} not checked out: {', '.join(absent)}" if absent else ""
+            evidence.unavailable.append(f"{deployment.name}: {problems[0]}{more}{where}")
+        if verdict != YES:
             continue
         via = f" through {' -> '.join(chain[1:-1])}" if len(chain) > 2 else ""
         line = f"instance {chain[-1]}{via} in {deployment.label()}"
