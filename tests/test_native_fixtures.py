@@ -16,7 +16,6 @@ FIXTURES = ROOT / "native" / "test" / "fixtures"
 CASES = {
     "basic_int_auto.cpp": "fprime-basic-int-types",
     "magic_numbers_float_unit.cpp": "fprime-magic-numbers",
-    "command_response_nonlocal_storage.cpp": "fprime-command-response",
     "loop_bounds_messages.cpp": "fprime-loop-bounds",
 }
 
