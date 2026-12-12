@@ -298,6 +298,7 @@ def test_c2_passes_only_for_a_hardware_deployment(tree, monkeypatch, tmp_path):
 def test_c2_without_the_external_checkout_is_as_before(tree, monkeypatch, tmp_path):
     code, record = _run(check_hardware_run, tree, "Drv/Flash", monkeypatch, tmp_path, projects=False)
     assert code == 1 and record["failures"][0].startswith("no docs/hardware-run.md")
+    assert "CI deployments not read: Board: no checkout of acme/board" in record["failures"][0]
 
 
 def test_c2_record_decides_when_present(tree, monkeypatch, tmp_path):

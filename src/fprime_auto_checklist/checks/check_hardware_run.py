@@ -78,14 +78,20 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     failures = []
     record = find_record(args.module)
-    hardware = []
+    hardware, unread = [], ""
     if record is None:
         # No record: a listed deployment that CI runs on hardware and that instantiates the component attests it.
-        hardware = _topology.ci_evidence(_repo_root(args.module), args.module, args.ci_projects).hardware
+        evidence = _topology.ci_evidence(_repo_root(args.module), args.module, args.ci_projects)
+        hardware = evidence.hardware
+        if evidence.unavailable:
+            unread = f"; CI deployments not read: {'; '.join(evidence.unavailable)}"
     if hardware:
         pass
     elif record is None:
-        failures.append("no docs/hardware-run.md: record the hardware run (Platform, Deployment, Commit, Date, Result, Tester)")
+        failures.append(
+            "no docs/hardware-run.md: record the hardware run (Platform, Deployment, Commit, Date, Result, Tester)"
+            + unread
+        )
     else:
         fields = parse_record(record.read_text(encoding="utf-8", errors="replace"))
         for key in FIELDS:
