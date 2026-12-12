@@ -138,12 +138,15 @@ def test_decisions_survive_rerun_and_go_stale_when_their_section_changes(tmp_pat
     assert all(any(n.startswith("STALE:") for n in rows[i].notes) for i in REQ_ITEMS)  # section 1/2 inputs changed
     assert set(_queue(out3)) == REQ_ITEMS and set(_queue(out3).values()) == {"re-review (inputs changed)"}
     assert rows["2.12"].kind == results.BY_TOOL and rows["2.12"].status == "NO"  # override dropped: inputs changed
+    assert [n for n in rows["2.12"].notes if n.startswith("Override dropped:")]  # and the row says so
     # Fed back unchanged, the flagged run must not come out clean: its header already has the new fingerprints.
     out4 = tmp_path / "cl4.md"
     _run(project, out4, "--stage", "design", "--previous", str(out3))
     rows = _rows(out4)
     assert all(any(n.startswith("STALE:") for n in rows[i].notes) for i in REQ_ITEMS)
     assert set(_queue(out4)) == REQ_ITEMS
+    assert rows["2.12"].kind == results.BY_TOOL and rows["2.12"].status == "NO"
+    assert len([n for n in rows["2.12"].notes if n.startswith("Override dropped:")]) == 1  # kept, not doubled
     # Only a new decision clears it.
     again = sorted(REQ_ITEMS)[0]
     assert cli.main(["decide", "--checklist", str(out4), "--item", again, "--status", "YES"]) == 0
@@ -152,6 +155,10 @@ def test_decisions_survive_rerun_and_go_stale_when_their_section_changes(tmp_pat
     rows = _rows(out5)
     assert rows[again].status == "YES" and not any(n.startswith("STALE") for n in rows[again].notes)
     assert all(any(n.startswith("STALE:") for n in rows[i].notes) for i in REQ_ITEMS - {again})
+    assert [n for n in rows["2.12"].notes if n.startswith("Override dropped:")]
+    cli.main(["decide", "--checklist", str(out5), "--item", "2.12", "--status", "YES", "--note", "Still false."])
+    row = _rows(out5)["2.12"]
+    assert row.kind == results.OVERRIDE and not any(n.startswith("Override dropped:") for n in row.notes)
 
 
 def test_closeout_queues_no_and_unchecked_tool_rows_to_read(tmp_path):

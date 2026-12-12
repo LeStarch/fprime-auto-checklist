@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 from . import __version__
 from . import clang_tidy as ct
 from . import codeql as cq
-from .carry import apply_previous, parse_previous, sources_changed
+from .carry import DROPPED, apply_previous, parse_previous, sources_changed
 from .checklist import ITEMS, codeql_rule_ids
 from .fingerprint import section_fingerprints
 from .render import render_json, render_markdown
@@ -482,7 +482,7 @@ def cmd_decide(args: argparse.Namespace) -> int:
             )
             return EXIT_USAGE
         if override:
-            kept = [n for n in row.notes if not n.startswith("STALE")] if row.kind == BY_TOOL else []
+            kept = [n for n in row.notes if not n.startswith(("STALE", DROPPED))] if row.kind == BY_TOOL else []
             row.notes = kept + notes
             row.kind = OVERRIDE
         else:

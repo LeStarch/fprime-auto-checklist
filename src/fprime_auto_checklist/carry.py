@@ -147,6 +147,10 @@ def section_changed(
     return None
 
 
+#: Starts the note left on a tool row whose reviewer override was not carried.
+DROPPED = "Override dropped:"
+
+
 def apply_previous(
     verdicts: List[Verdict],
     previous: PreviousChecklist,
@@ -161,7 +165,8 @@ def apply_previous(
     """Overwrite REVIEW verdicts with the reviewer's decision from ``previous``; returns carried item ids.
 
     Stamped ``overridden by reviewer`` rows carry over a tool verdict too (while the section's inputs are unchanged
-    since the row's commit and the tool still disagrees).
+    since the row's commit and the tool still disagrees).  An override that is not carried because the inputs
+    changed leaves an ``Override dropped:`` note on the tool's row, kept until ``decide`` overrides the row again.
 
     A carried row is flagged STALE when the inputs its own section judges changed
     (per-section ``fingerprints``), and also when the previous checklist recorded no
@@ -174,10 +179,15 @@ def apply_previous(
         if verdict.item.id in previous.decisions:
             continue
         row = previous.rows.get(verdict.item.id)
-        if row is None or row[0] not in _DECIDED:
+        if row is None:
             continue
         status, notes = row
         row_commit, kind = previous.stamps.get(verdict.item.id, (None, BY_TOOL))
+        if kind == BY_TOOL and verdict.status != REVIEW:
+            # An override dropped by an earlier run: the row says so until the reviewer decides again.
+            verdict.notes = verdict.notes + [n for n in notes if n.startswith(DROPPED) and n not in verdict.notes]
+        if status not in _DECIDED:
+            continue
         row_commit = row_commit or previous.commit
         reviewed_at = row_commit[:12] if row_commit else "an unknown commit"
         section = verdict.item.section
@@ -186,7 +196,18 @@ def apply_previous(
                 continue  # the tool now agrees: the override is moot, the tool row stands
             section_state = section_changed(previous, fingerprints, section, changed)
             if section_state is not False:
-                continue  # inputs changed (or unknown): the tool's verdict stands, the reviewer may override again
+                # inputs changed (or unknown): the tool's verdict stands, the reviewer may override again
+                inputs = SECTION_INPUTS.get(section, "the component")
+                why = (
+                    f"{inputs} changed since then"
+                    if section_state
+                    else f"there is no fingerprint of {inputs} to compare"
+                )
+                verdict.notes = verdict.notes + [
+                    f"{DROPPED} a reviewer had overridden this row to {status} at {reviewed_at}; {why}, so the "
+                    "tool's verdict stands. Override again if it still applies."
+                ]
+                continue
             verdict.status, verdict.kind, verdict.commit = status, OVERRIDE, row_commit
             verdict.notes = verdict.notes + [n for n in notes if n not in verdict.notes and not n.startswith("STALE")]
             carried.append(verdict.item.id)

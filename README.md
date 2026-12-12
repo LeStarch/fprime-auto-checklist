@@ -381,7 +381,9 @@ commit comparison does not see uncommitted work. A row the previous checklist
 already shows `STALE:` keeps that note on every later run, whatever the
 fingerprints say, until `decide` records a new decision for it. A stale review row is flagged `STALE:` and
 re-queued; a stale override is dropped (the tool's verdict stands until the
-reviewer overrides again).
+reviewer overrides again), and the row keeps an `Override dropped:` note
+naming the dropped decision on every later run until `decide` overrides it
+again.
 
 ## External References table (item 1.8)
 
