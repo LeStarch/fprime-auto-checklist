@@ -190,9 +190,18 @@ literal in a `case` label or a `static_assert` is still reported.
 `U4` (leak check, `--build`) builds the module's unit tests with
 `fprime-util build --ut` and takes the tests from
 `ctest --show-only=json-v1` in the unit-test build cache.  One selection
-rule: the module's tests are those added by the `CMakeLists.txt` of the
-module directory itself.  A test added by a `CMakeLists.txt` in a directory
-below belongs to that directory (run the tool on it), and a module with no
+rule: the module's tests are those registered in the module directory or in
+a directory below it, stopping at a directory below that registers a module
+of its own (`register_fprime_module`, `register_fprime_library` or
+`register_fprime_implementation`, directly or through any macro, include or
+wrapper that ends in one of them).  The tests there and further down belong
+to that module (run the tool on it); a directory that only registers unit
+tests belongs to the module above it, at any depth.  Which directory
+registers a module is read from the build, not from the text of a
+`CMakeLists.txt`: the check runs `cmake <cache>` with a CMake file API query
+and reads, for every target, the directory and the commands that created
+it.  If that record cannot be read, or a directory on the way down to a test
+has a target with no such record, the row is UNCHECKED.  A module with no
 test of its own is UNCHECKED.  Before a test is run its executable is
 brought up to date in this run: `cmake --build <cache> --target <executable
 path>` (a test not built yet has no command; the target of its name is built
@@ -209,7 +218,10 @@ and `UBSAN_OPTIONS`; `ASAN_OPTIONS` and `LSAN_OPTIONS` are then set to
 switch LeakSanitizer on.  A leak or memory error the sanitizer reports is a
 failure; a test that exits non-zero without one is a failure reported as a
 test failure, not a leak.  UNCHECKED, never YES: the listing cannot be
-obtained or read, there is not exactly one unit-test build cache, the
+obtained or read, there is not exactly one unit-test build cache, the cache
+is not this checkout's own (its `CMakeCache.txt` names other sources or
+another build directory, or the cache is a link to elsewhere), CMake cannot
+configure it, a test does not say which directory registered it, the
 module has no test of its own, or a test is `DISABLED`, has no command, is
 registered with arguments (they can select what runs), has no working
 directory, could not be rebuilt, or its executable is missing or not an

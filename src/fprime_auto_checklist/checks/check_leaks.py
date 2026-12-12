@@ -3,8 +3,14 @@
 
 Builds the component's unit tests with ``fprime-util build --ut`` and asks CTest which tests
 CMake registered (``ctest --show-only=json-v1`` in the unit-test build cache).  The module's
-tests are those added by the ``CMakeLists.txt`` of the module directory itself; a test added
-by a ``CMakeLists.txt`` in a directory below belongs to that directory.  Each of them is
+tests are those registered in the module directory or in a directory below it, stopping at a
+directory below that registers a module of its own (``register_fprime_module``,
+``register_fprime_library`` or ``register_fprime_implementation``, directly or through
+anything that calls them): the tests there and further down belong to that module, while a
+directory that only registers unit tests belongs to the module above it.  Which directory
+registers a module is read from the build itself (the CMake file API's record of the command
+that created each target), not from the text of a ``CMakeLists.txt``; when the build does not
+say, nothing is checked.  Each selected test is
 brought up to date by building its executable as a target in the cache
 (``cmake --build <cache> --target <executable>``) and only then run, directly, in the working
 directory CMake gave it, with an environment the check controls.  CTest only lists the tests;
@@ -15,8 +21,10 @@ no executable left by an earlier build is run as it is.
 F Prime native unit-test builds are AddressSanitizer builds; LeakSanitizer is switched on
 through the environment and a leaking test exits with a code of its own.  The result
 separates three outcomes: a leak or memory error (fail), a unit test that fails without one
-(fail, reported as a test failure), and a run that could not have detected a leak -- no
-test of the module's own, a test that is disabled or has no command, a command with
+(fail, reported as a test failure), and a run that could not have detected a leak -- a
+build cache that is not this checkout's or that CMake cannot configure, no test of the
+module's own, a directory below that cannot be told to be a module or not, a test that is
+disabled or has no command, a command with
 arguments (they can select tests), no working directory, an executable that could not be
 rebuilt in this run, or one that is not a sanitizer build -- which is skipped (not checked),
 never passed.
@@ -74,6 +82,78 @@ def leak_environment(base=None) -> dict:
     return env
 
 
+#: A target created through one of these is an F Prime module; its directory owns its tests.
+_MODULE_COMMANDS = {"register_fprime_module", "register_fprime_library", "register_fprime_implementation"}
+_CACHE_ENTRY_RE = re.compile(r"(?m)^(CMAKE_HOME_DIRECTORY|CMAKE_CACHEFILE_DIR):[A-Z]+=(.*)$")
+
+
+def cache_mismatch(cache: Path, root: Path, module: Path) -> Optional[str]:
+    """Why the build cache is not the unit-test build of this checkout for this module, or None."""
+    try:
+        entries = dict(_CACHE_ENTRY_RE.findall((cache / "CMakeCache.txt").read_text(errors="replace")))
+        home, built_in = Path(entries["CMAKE_HOME_DIRECTORY"]).resolve(), Path(entries["CMAKE_CACHEFILE_DIR"]).resolve()
+    except (OSError, KeyError):
+        return f"{cache.name} does not say which sources it was configured for"
+    if cache.resolve() != root.resolve() / cache.name or built_in != cache.resolve():
+        return f"{cache.name} is the build cache of another location ({built_in})"
+    if home != module.resolve() and home not in module.resolve().parents:
+        return f"{cache.name} was configured for {home}, which does not hold the module"
+    return None
+
+
+def configure(cache: Path) -> Optional[str]:
+    """Run CMake on the cache, asking for its record of every target; None when done, else why not."""
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        return "cmake not found on PATH"
+    api = cache / ".cmake" / "api" / "v1"
+    try:
+        shutil.rmtree(api / "reply", ignore_errors=True)
+        (api / "query").mkdir(parents=True, exist_ok=True)
+        (api / "query" / "codemodel-v2").touch()
+        done = subprocess.run(
+            [cmake, str(cache)], capture_output=True, text=True, errors="replace", timeout=_TEST_TIMEOUT
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"CMake could not configure {cache.name}: {error}"
+    if done.returncode != 0:
+        return f"CMake could not configure {cache.name}: {((done.stdout or '') + (done.stderr or ''))[-600:].strip()}"
+    return None
+
+
+def module_directories(cache: Path) -> Tuple[Optional[set], set, str]:
+    """(directories that register a module, directories where that is not known, "") or (None, set(), why).
+
+    Read from the CMake file API reply written by ``configure``: a directory registers a module when
+    a target defined there was created through a module registration, whatever called it."""
+    reply = cache / ".cmake" / "api" / "v1" / "reply"
+    modules, unknown = set(), set()
+    try:
+        index = json.loads(sorted(reply.glob("index-*.json"))[-1].read_text())
+        name = next(o["jsonFile"] for o in index["objects"] if o["kind"] == "codemodel")
+        model = json.loads((reply / name).read_text())
+        source = Path(model["paths"]["source"])
+        for configuration in model["configurations"]:
+            directories = [(source / d["source"]).resolve() for d in configuration["directories"]]
+            for entry in configuration["targets"]:
+                where = directories[entry["directoryIndex"]]
+                target = json.loads((reply / entry["jsonFile"]).read_text())
+                graph, index_ = target.get("backtraceGraph"), target.get("backtrace")
+                if not isinstance(index_, int):
+                    unknown.add(where)
+                    continue
+                seen = set()
+                while isinstance(index_, int) and index_ not in seen:
+                    seen.add(index_)
+                    node = graph["nodes"][index_]
+                    if "command" in node and graph["commands"][node["command"]] in _MODULE_COMMANDS:
+                        modules.add(where)
+                    index_ = node.get("parent")
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, StopIteration) as error:
+        return None, set(), f"CMake's record of the targets in {cache.name} could not be read ({error!r})"
+    return modules, unknown - modules, ""
+
+
 def _registering_directory(test: dict, graph: dict) -> Optional[Path]:
     """The directory whose CMakeLists.txt added the test: the file at the root of its call stack."""
     nodes, files = graph.get("nodes") or [], graph.get("files") or []
@@ -95,7 +175,13 @@ def _property(test: dict, name: str):
 
 
 def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
-    """(the module's tests as CTest lists them in the build cache, "") or (None, why not)."""
+    """(the module's tests as CTest lists them in the build cache, "") or (None, why not).
+
+    A test is the module's when it is registered in the module directory, or in a directory below
+    with no directory that registers a module on the way down to it."""
+    modules, unknown, why = module_directories(cache)
+    if modules is None:
+        return None, why
     ctest = shutil.which("ctest")
     if ctest is None:
         return None, "ctest not found on PATH (needed to list the module's unit tests)"
@@ -112,8 +198,24 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
     tests = [test for test in listing["tests"] if isinstance(test, dict)]
     if len(tests) != len(listing["tests"]):
         return None, f"'ctest --show-only=json-v1' in {cache.name} gave a test list that is not understood"
-    here = module.resolve()
-    return [test for test in tests if _registering_directory(test, graph) == here], ""
+    here, selected = module.resolve(), []
+    for test in tests:
+        where = _registering_directory(test, graph)
+        if where is None:
+            return None, f"test {test.get('name')} in {cache.name} does not say which directory registered it"
+        if where != here and here not in where.parents:
+            continue
+        below = [d for d in [where, *where.parents] if here in d.parents]
+        if any(d in modules for d in below):
+            continue
+        undecided = sorted(str(d) for d in below if d in unknown)
+        if undecided:
+            return None, (
+                f"test {test.get('name')} is registered below the module, and the build does not say whether "
+                f"{', '.join(undecided)} is a module of its own"
+            )
+        selected.append(test)
+    return selected, ""
 
 
 def _build(cache: Path, target: str) -> Optional[str]:
@@ -201,21 +303,26 @@ def run_test(test: dict) -> List[str]:
     return [f"{name}: {leak}" for leak in leaks]
 
 
-def judge(module: Path):
-    """(failures, skipped_reason, detail) for the module's unit tests, already built."""
+def build_cache(module: Path) -> Tuple[Optional[Path], str]:
+    """(the unit-test build cache of the module's checkout, configured by CMake just now, "") or (None, why not)."""
     root = project_root(module)
     caches = sorted(c for c in root.glob("build-fprime-*-ut") if (c / "CMakeCache.txt").is_file()) if root else []
     if len(caches) != 1:
         found = ", ".join(c.name for c in caches) or "none"
-        return [], f"one unit-test build cache is needed to list the module's tests; found: {found}", ""
-    cache = caches[0]
+        return None, f"one unit-test build cache is needed to list the module's tests; found: {found}"
+    why = cache_mismatch(caches[0], root, module) or configure(caches[0])
+    return (caches[0], "") if why is None else (None, why)
+
+
+def judge(module: Path, cache: Path):
+    """(failures, skipped_reason, detail) for the module's unit tests, already built."""
     tests, why = module_tests(cache, module)
     if tests is None:
         return [], why, ""
     if not tests:
         return [], (
-            f"no unit test is registered by the CMakeLists.txt of the module directory itself in "
-            f"{cache.name}, so no leak check was made (tests of nested directories belong to those)"
+            f"no unit test is registered in the module directory, or in a directory below it that is not a "
+            f"module of its own, in {cache.name}, so no leak check was made"
         ), ""
     # A test not built yet has no command: build the target of its name, then list again.
     pending = sorted(str(test.get("name")) for test in tests if not test.get("command") and not _property(test, "DISABLED"))
@@ -252,13 +359,16 @@ def main(argv=None) -> int:
     if shutil.which("fprime-util") is None:
         skipped_reason = "fprime-util not found on PATH (needed to build the unit tests)"
     else:
+        cache, why = build_cache(args.module)
+        skipped_reason = why or None
+    if skipped_reason is None:
         cmd = ["fprime-util", "build", "--ut"] + (["-j", str(args.jobs)] if args.jobs else [])
         proc = subprocess.run(cmd, cwd=args.module, capture_output=True, text=True, errors="replace")
         if proc.returncode != 0:
             output = (proc.stdout or "") + (proc.stderr or "")
             failures.append(f"'fprime-util build --ut' failed, so no unit test ran:\n{output[-4000:]}")
         else:
-            failures, skipped_reason, detail = judge(args.module)
+            failures, skipped_reason, detail = judge(args.module, cache)
     return finish(
         check_id="U4",
         name="Memory leak check passes",

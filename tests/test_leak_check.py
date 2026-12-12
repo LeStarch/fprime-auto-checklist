@@ -3,6 +3,7 @@ executable itself, in its CMake working directory, with an environment of its ow
 
 import json
 import os
+import shutil
 import stat
 
 import pytest
@@ -57,7 +58,9 @@ class Project:
         (self.module / "CMakeLists.txt").write_text("")
         self.cache = root / "build-fprime-automatic-native-ut"
         self.cache.mkdir()
-        (self.cache / "CMakeCache.txt").write_text("")
+        self.write_cache(self.cache, root)
+        #: directory -> the command stacks of the targets CMake created there
+        self.targets = {self.module: [["add_library", "register_fprime_library", "register_fprime_module"]]}
         self.tests = []
         self.files = [
             str(self.module / "CMakeLists.txt"),
@@ -65,6 +68,7 @@ class Project:
             str(self.module / "Nested" / "CMakeLists.txt"),
             str(root / "cmake" / "ut.cmake"),
         ]
+        self.nodes = [{"file": 0}, {"file": 1}, {"file": 2}, {"file": 3, "parent": 0}, {"file": 3, "parent": 2}]
         self.listing = None
         bindir = root / "fakebin"
         _script(
@@ -87,6 +91,13 @@ class Project:
             bindir / "cmake",
             "import json, os, shutil, sys\n"
             f"here, cache = {str(root)!r}, {str(self.cache)!r}\n"
+            "if sys.argv[1:] == [cache]:\n"
+            "    assert os.path.exists(os.path.join(cache, '.cmake/api/v1/query/codemodel-v2'))\n"
+            "    assert not os.path.exists(os.path.join(cache, '.cmake/api/v1/reply'))\n"
+            "    if os.path.exists(os.path.join(here, 'reply')):\n"
+            "        shutil.copytree(os.path.join(here, 'reply'), os.path.join(cache, '.cmake/api/v1/reply'))\n"
+            "    code = os.path.join(here, 'configure-exit.txt')\n"
+            "    sys.exit(int(open(code).read()) if os.path.exists(code) else 0)\n"
             "assert sys.argv[1:4] == ['--build', cache, '--target'], sys.argv\n"
             "target = sys.argv[4]\n"
             "open(os.path.join(here, 'targets.txt'), 'a').write(target + '\\n')\n"
@@ -101,10 +112,60 @@ class Project:
         )
         monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
 
+    @staticmethod
+    def write_cache(cache, home):
+        (cache / "CMakeCache.txt").write_text(
+            f"CMAKE_CACHEFILE_DIR:INTERNAL={cache}\nCMAKE_HOME_DIRECTORY:INTERNAL={home}\n"
+        )
+
+    def write_reply(self):
+        """The CMake file API reply: every target with the directory and the commands that created it."""
+        reply = self.root / "reply"
+        if reply.exists():
+            return
+        reply.mkdir()
+        directories, targets = [], []
+        for number, (directory, stacks) in enumerate(self.targets.items()):
+            directories.append({"source": os.path.relpath(directory, self.root)})
+            for index, stack in enumerate(stacks):
+                nodes = [
+                    {"file": 0, **({"parent": at + 1} if at + 1 < len(stack) else {}), "command": at}
+                    for at in range(len(stack))
+                ]
+                target = {
+                    "name": f"t{number}_{index}",
+                    "backtraceGraph": {"commands": stack, "files": ["f"], "nodes": nodes},
+                }
+                if stack:
+                    target["backtrace"] = 0
+                (reply / f"target-{number}-{index}.json").write_text(json.dumps(target))
+                targets.append({"directoryIndex": number, "jsonFile": f"target-{number}-{index}.json"})
+        model = {
+            "paths": {"source": str(self.root)},
+            "configurations": [{"directories": directories, "targets": targets}],
+        }
+        (reply / "codemodel-v2-1.json").write_text(json.dumps(model))
+        (reply / "index-1.json").write_text(
+            json.dumps({"objects": [{"kind": "codemodel", "jsonFile": "codemodel-v2-1.json"}]})
+        )
+
     def add(self, name, body=CLEAN, *, instrumented=True, here=True, cwd=None, properties=(), **entry):
-        """Register a test; ``here`` is whether the module's CMakeLists.txt added it (or "nested": one below)."""
+        """Register a test; ``here`` is whether the module's CMakeLists.txt added it, or the directory that did."""
         exe = _script(self.cache / "bin" / "Linux" / name, body + ("# __asan_init\n" if instrumented else ""))
-        test = {"name": name, "command": [str(exe)], "backtrace": 4 if here == "nested" else 3 if here else 1}
+        if here == "nested":
+            here = self.module / "Nested"
+            self.targets.setdefault(here, [["add_library", "register_fprime_module"]])
+        if here not in (True, False):
+            self.files.append(str(here / "CMakeLists.txt"))
+            self.nodes.append({"file": len(self.files) - 1})
+            self.nodes.append({"file": 3, "parent": len(self.nodes) - 1})
+            self.targets.setdefault(here, [])
+            self.targets[here].append(["add_executable", "register_fprime_ut"])
+        test = {
+            "name": name,
+            "command": [str(exe)],
+            "backtrace": 3 if here is True else 1 if here is False else len(self.nodes) - 1,
+        }
         test["properties"] = [{"name": "WORKING_DIRECTORY", "value": str(cwd or self.module)}, *properties]
         test.update(entry)
         self.tests.append({key: value for key, value in test.items() if value is not None})
@@ -113,10 +174,10 @@ class Project:
     def run(self):
         listing = self.listing
         if listing is None:
-            nodes = [{"file": 0}, {"file": 1}, {"file": 2}, {"file": 3, "parent": 0}, {"file": 3, "parent": 2}]
-            graph = {"files": self.files, "nodes": nodes}
+            graph = {"files": self.files, "nodes": self.nodes}
             listing = json.dumps({"kind": "ctestInfo", "backtraceGraph": graph, "tests": self.tests})
         (self.root / "listing.json").write_text(listing)
+        self.write_reply()
         records = self.root / "records.jsonl"
         records.unlink(missing_ok=True)
         code = check_leaks.main(["--module", str(self.module), "--jobs", "4", "--json-output", str(records)])
@@ -349,6 +410,7 @@ def test_a_test_of_a_nested_directory_belongs_to_that_directory(project):
     assert record["status"] == "skip" and "no unit test is registered" in record["detail"]
     assert not (project.root / "targets.txt").exists()
     project.add("Lib_Comp_ut_exe")
+    shutil.rmtree(project.root / "reply")
     code, record = project.run()
     assert record["status"] == "pass" and "1 unit test executable(s)" in record["detail"]
     assert "Nested" not in record["detail"]
@@ -386,7 +448,7 @@ def test_none_or_several_unit_test_build_caches_are_unchecked(project):
     project.add("Lib_Comp_ut_exe")
     other = project.root / "build-fprime-automatic-other-ut"
     other.mkdir()
-    (other / "CMakeCache.txt").write_text("")
+    project.write_cache(other, project.root)
     code, record = project.run()
     assert record["status"] == "skip" and "build-fprime-automatic-other-ut" in record["detail"]
     (other / "CMakeCache.txt").unlink()
@@ -416,3 +478,110 @@ def test_sanitizer_lines_and_instrumentation_probe(tmp_path):
 
 def test_the_cmake_word_scan_is_gone():
     assert not hasattr(check_leaks, "leak_switches")
+
+
+# --- Round 15: the module's tests are those in or below it, down to the next module --------------
+
+
+def test_a_leak_in_a_directory_that_only_registers_tests_is_the_modules(project):
+    """The reproducer: a clean test beside the module, the leaking one registered from test/extra."""
+    project.add("Lib_Comp_clean")
+    project.add("Lib_Comp_ut_exe", LEAK, here=project.module / "test" / "extra")
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail"
+    assert any(f.startswith("Lib_Comp_ut_exe: ") and "LeakSanitizer" in f for f in record["failures"])
+
+
+def test_a_leak_in_a_test_directory_is_found_at_any_depth(project):
+    project.add("Deep_ut_exe", LEAK, here=project.module / "test" / "a" / "b" / "c")
+    code, record = project.run()
+    assert code == 1 and any("Deep_ut_exe" in f for f in record["failures"])
+
+
+def test_clean_tests_beside_and_below_the_module_pass_together(project):
+    project.add("Lib_Comp_clean")
+    project.add("Lib_Comp_extra", here=project.module / "test" / "extra")
+    code, record = project.run()
+    assert record["status"] == "pass" and "2 unit test executable(s)" in record["detail"]
+    assert "Lib_Comp_extra" in record["detail"]
+
+
+@pytest.mark.parametrize(
+    "command", ["register_fprime_module", "register_fprime_library", "register_fprime_implementation"]
+)
+def test_a_module_below_keeps_its_own_leaking_test(project, command):
+    """Negative: the module below is judged on its own; the one above is unaffected by its leak."""
+    below = project.module / "Sub"
+    project.targets[below] = [["add_library", "some_wrapper", command, "project_macro"]]
+    project.add("Lib_Comp_ut_exe")
+    project.add("Lib_Comp_Sub_ut_exe", LEAK, here=below)
+    code, record = project.run()
+    assert record["status"] == "pass" and "1 unit test executable(s)" in record["detail"]
+    assert "Sub" not in record["detail"]
+
+
+def test_a_test_directory_below_a_nested_module_belongs_to_the_nested_module(project):
+    below = project.module / "Sub"
+    project.targets[below] = [["add_library", "register_fprime_module"]]
+    project.add("Lib_Comp_ut_exe")
+    project.add("Lib_Comp_Sub_extra", LEAK, here=below / "test" / "extra")
+    assert project.run()[1]["status"] == "pass"
+
+
+def test_a_library_of_its_own_does_not_make_a_test_directory_a_module(project):
+    """A helper library built beside the tests is not a module registration; the leak still counts."""
+    extra = project.module / "test" / "extra"
+    project.targets[extra] = [["add_library"], ["add_custom_target"]]
+    project.add("Lib_Comp_ut_exe", LEAK, here=extra)
+    assert project.run()[1]["status"] == "fail"
+
+
+def test_a_directory_the_build_cannot_place_is_unchecked(project):
+    """A target with no record of what created it: module or not is not known, so nothing is passed."""
+    extra = project.module / "test" / "extra"
+    project.targets[extra] = [[]]
+    project.add("Lib_Comp_clean")
+    project.add("Lib_Comp_ut_exe", here=extra)
+    code, record = project.run()
+    assert record["status"] == "skip" and "does not say whether" in record["detail"]
+
+
+def test_no_record_of_the_targets_is_unchecked(project):
+    project.add("Lib_Comp_ut_exe")
+    (project.root / "reply").mkdir()
+    code, record = project.run()
+    assert record["status"] == "skip" and "could not be read" in record["detail"]
+
+
+def test_a_test_with_no_registering_directory_is_unchecked(project):
+    project.add("Lib_Comp_ut_exe")
+    project.add("Lost_ut_exe", backtrace=None)
+    code, record = project.run()
+    assert record["status"] == "skip" and "does not say which directory" in record["detail"]
+
+
+def test_a_configure_error_is_unchecked_and_nothing_is_built(project):
+    project.add("Lib_Comp_ut_exe", LEAK)
+    (project.root / "configure-exit.txt").write_text("1")
+    code, record = project.run()
+    assert record["status"] == "skip" and "could not configure" in record["detail"]
+    assert not (project.root / "call.json").exists()
+
+
+def test_a_cache_of_another_checkout_is_unchecked(project, tmp_path_factory):
+    project.add("Lib_Comp_ut_exe")
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    project.write_cache(project.cache, elsewhere)
+    code, record = project.run()
+    assert record["status"] == "skip" and "does not hold the module" in record["detail"]
+    (project.cache / "CMakeCache.txt").write_text("")
+    assert "does not say which sources" in project.run()[1]["detail"]
+
+
+def test_a_linked_cache_is_unchecked(project, tmp_path_factory):
+    project.add("Lib_Comp_ut_exe")
+    elsewhere = tmp_path_factory.mktemp("elsewhere") / project.cache.name
+    project.cache.rename(elsewhere)
+    project.cache.symlink_to(elsewhere)
+    code, record = project.run()
+    assert record["status"] == "skip" and "another location" in record["detail"]
