@@ -425,8 +425,8 @@ def test_deployment_registered_in_a_turned_off_branch_is_not_a_deployment(tmp_pa
 )
 def test_a_constant_false_condition_disables_the_build(tmp_path, condition):
     job = "jobs:\n  b:\n    steps:\n"
-    step = job + f"      - if: \"{condition}\"\n        run: fprime-util build\n"
-    whole = f"jobs:\n  b:\n    if: \"{condition}\"\n    steps:\n      - run: fprime-util build\n"
+    step = job + f'      - if: "{condition}"\n        run: fprime-util build\n'
+    whole = f'jobs:\n  b:\n    if: "{condition}"\n    steps:\n      - run: fprime-util build\n'
     for name, workflow in (("step", step), ("job", whole)):
         repo = _repo(tmp_path / name, workflow)
         assert _topology.ci_projects(repo) == {}, name
@@ -466,7 +466,7 @@ def test_a_constant_false_condition_disables_the_build(tmp_path, condition):
 )
 def test_a_condition_that_can_hold_keeps_the_build(tmp_path, condition):
     job = "jobs:\n  b:\n    steps:\n"
-    repo = _repo(tmp_path, job + f"      - if: \"{condition}\"\n        run: fprime-util build\n")
+    repo = _repo(tmp_path, job + f'      - if: "{condition}"\n        run: fprime-util build\n')
     assert list(_topology.ci_projects(repo)) == [repo.resolve()]
 
 
@@ -503,7 +503,7 @@ def test_a_build_with_an_option_that_is_not_understood_is_not_a_build(tmp_path, 
         "fprime-util build --all",
         "fprime-util build -j4 2>&1 | cat",
         "fprime-util build -j 4",
-        'fprime-util build --all --jobs "$(nproc || printf \'%s\\n\' 1)" 2>&1 | cat',
+        "fprime-util build --all --jobs \"$(nproc || printf '%s\\n' 1)\" 2>&1 | cat",
         "fprime-util build --jobs=8 -v",
         "fprime-util build aarch64-linux > build.log",
         "fprime-util build -j8 ${VERBOSE_FLAG} ${TARGET_PLATFORM} 2>&1 | cat",
@@ -524,7 +524,8 @@ _BUILD_JOB = "    steps:\n      - run: fprime-util build\n"
     [
         "jobs:\n  a:\n    if: false\n    steps: []\n  b:\n    needs: a\n" + _BUILD_JOB,
         "jobs:\n  a:\n    if: ${{ 1 > 2 }}\n    steps: []\n  b:\n    needs: [a]\n" + _BUILD_JOB,
-        "jobs:\n  a:\n    if: false\n    steps: []\n  m:\n    needs: a\n    steps: []\n  b:\n    needs: [m]\n" + _BUILD_JOB,
+        "jobs:\n  a:\n    if: false\n    steps: []\n  m:\n    needs: a\n    steps: []\n  b:\n    needs: [m]\n"
+        + _BUILD_JOB,
         "jobs:\n  b:\n    needs: nowhere\n" + _BUILD_JOB,
         "jobs:\n  b:\n    needs: b\n" + _BUILD_JOB,
         "jobs:\n  a:\n    needs: b\n    steps: []\n  b:\n    needs: a\n" + _BUILD_JOB,

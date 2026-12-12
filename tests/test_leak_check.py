@@ -236,7 +236,9 @@ def test_other_inherited_options_are_kept(project, monkeypatch):
     _, run = project
     monkeypatch.setenv("ASAN_OPTIONS", "verbosity=1:malloc_context_size=5,strict_string_checks=1 color=never")
     _, _, call = run(PASSED, 0)
-    assert call["asan"].startswith("verbosity=1:malloc_context_size=5:strict_string_checks=1:color=never:detect_leaks=1")
+    assert call["asan"].startswith(
+        "verbosity=1:malloc_context_size=5:strict_string_checks=1:color=never:detect_leaks=1"
+    )
 
 
 @pytest.mark.parametrize("variable", ["ASAN_OPTIONS", "LSAN_OPTIONS"])
