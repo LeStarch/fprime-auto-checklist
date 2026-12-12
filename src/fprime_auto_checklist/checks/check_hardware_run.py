@@ -21,6 +21,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import _topology
+from ._fpp import _repo_root
 from ._report import finish, make_parser
 
 FIELDS = ("platform", "deployment", "commit", "date", "result", "tester")
@@ -69,10 +71,20 @@ def commit_is_ancestor(sha: str, cwd: Path) -> bool:
 def main(argv=None) -> int:
     parser = make_parser(__doc__)
     parser.add_argument("--max-age-days", type=int, default=None, help="Fail if the run is older than this")
+    parser.add_argument(
+        "--ci-projects", type=Path, default=None,
+        help="Directory holding checkouts of the external projects in the list of CI-built deployments",
+    )
     args = parser.parse_args(argv)
     failures = []
     record = find_record(args.module)
+    hardware = []
     if record is None:
+        # No record: a listed deployment that CI runs on hardware and that instantiates the component attests it.
+        hardware = _topology.ci_evidence(_repo_root(args.module), args.module, args.ci_projects).hardware
+    if hardware:
+        pass
+    elif record is None:
         failures.append("no docs/hardware-run.md: record the hardware run (Platform, Deployment, Commit, Date, Result, Tester)")
     else:
         fields = parse_record(record.read_text(encoding="utf-8", errors="replace"))
@@ -102,7 +114,7 @@ def main(argv=None) -> int:
         category="close-out",
         module=args.module,
         failures=failures,
-        detail=f"record {record.name}" if record else "",
+        detail=f"record {record.name}" if record else (hardware[0] if hardware else ""),
         json_output=args.json_output,
     )
 

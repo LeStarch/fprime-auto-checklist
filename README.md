@@ -185,36 +185,6 @@ Floating 0, 1 and -1 (`0.0`, `1.0f`, `-1.0f`) are trivial values in
 both engines, as integer 0 and 1 are; no other value was added, and a
 literal in a `case` label or a `static_assert` is still reported.
 
-`loop-bounds` (clang-tidy) accepts two more shapes.  An iterator walk
-`for (it = c.begin(); it != c.end(); ++it)` (also `cbegin`/`cend`, `it++`) over
-an F Prime fixed-capacity container is bounded by its container only when
-every statement of the body is one of a short list the check understands;
-anything else is reported.  The body may dereference the iterator (`*it`,
-`it->`), call the container library's const functions on the container, and
-write a local object named directly or a scalar member of `this`.  A call is
-accepted when it is given nothing to write through, is not virtual, and is one
-of: a const function of the container, its iterator or its entry; a function
-whose body is visible and is itself accepted (free, static, non-virtual const
-member, non-virtual member of the walk's own object, non-virtual member of a
-local object whose class holds no pointer or reference).  An object built in
-the body must be trivially constructed and destroyed, or have its constructor
-and destructor written out in the same file and accepted.  Reported: a
-container whose address or reference is taken anywhere in the function and
-then written through; a call through a pointer or reference; a non-const call
-on another member object; a virtual call; a builtin; `new`; a lambda; a
-pointer to member; and any function, constructor or destructor with no visible
-body, const or not.  The last includes the autocoded `log_*`, `tlmWrite_*` and
-`*_out` functions: an iterator walk that logs an event is reported
-(`Svc/TimeConverter/TimeConverter.cpp`).  A
-bound that is a run-time value held under a compile-time constant is a bound:
-`FW_MIN(n, MAX)`, `(n < MAX) ? n : MAX`, `std::min(n, MAX)`, `n % MAX`,
-`n & MASK`, with `n` not written in the loop and the cap (like any constant
-bound) a value the counter's type can hold: `U8 i; i < p % 1000` is reported.  Still reported: a run-time
-bound expression alone (`first + entry.count`, `(i + CHUNK) <= dataSize`,
-`i < list.getSize()`), a walk whose body changes the container or the
-iterator, and `it != other.end()`.  CodeQL reports all of these; the
-differences are listed in the fixture's `divergence.txt`.
-
 `U4` (leak check, `--build`) runs `fprime-util check` in the module
 directory with LeakSanitizer switched on (`detect_leaks=1` placed last in
 `ASAN_OPTIONS` and `LSAN_OPTIONS`, so an inherited `detect_leaks=0` loses), so
@@ -232,23 +202,6 @@ one (gcov or gcovr failed), or a summary counts no lines, the row is
 UNCHECKED "coverage not measured" with what the coverage tools reported; it
 is never 0%.  A summary left by an earlier run is removed before the run.
 
-`unchecked-array-index` (clang-tidy) accepts three more proofs that an index
-is inside the array.  (a) `arr[x.e]` where `x` is an FPP enum object (field
-`e` of the nested enum `T` of a class that declares `NUM_CONSTANTS` and is
-declared in a file named `*Ac.hpp`; a hand-written class of that shape is
-reported), an
-`FW_ASSERT(x.isValid())` comes before the access on every path, nothing in
-the function can change `x`, and every constant of the enum is a position of
-the array (an array sized by the enum's `NUM_CONSTANTS`).  (b) `arr[v]` where
-the local `v` is initialized by a cast or copy of a value that a relational
-check reads before the copy, and neither `v` nor the checked value is changed
-anywhere in the function.  (c) `arr[n]` after a loop whose `&&` condition
-requires `n < B` for a constant `B`, when `n` starts at a constant, is changed
-only by increments of one in that loop, and the largest value it can leave
-the loop with is a position of the array.  The value a function returns is
-never taken to be in range; an enum that is only tested with `if`, a copy of
-a copy, and arithmetic on the checked value are still reported.
-
 `basic-int-types` (clang-tidy) judges an `auto` variable by the declared type
 of its initializer: `const auto fuel = (fuelParam == 0) ? 1 : fuelParam` with
 a `U64 fuelParam` is a `U64`, although the arithmetic conversions leave only
@@ -260,21 +213,13 @@ promotion (`auto x = u8 + 1` is an `int`), `sizeof`, and a basic type spelled
 out.
 
 `command-response` accepts a handler that responds on every path, stores the
-opcode and sequence number in two places of non-local storage, or passes a
-record holding both to a call (such as a state machine `sendSignal` or a queue
-`send`), by value or by address (`&entry`), or stores it in non-local storage.
-Non-local storage is a member of the component, an element of or a field
-reached from one (`m_slots[i].m_op`, `m_cur.m_op`, `m_next->m_op`), a variable
-with static storage, or any of these through a local reference bound to it.
-The record may be built from both, or be a local filled in with both by setters
-or field assignments before it is passed on.  Still reported: a pair kept only
-in a local (or a local array or a reference to a local), only one of the two
-kept, both stored to the same place, a path that neither keeps nor answers,
-and a record passed only to an event or telemetry call.  It shows that the
-pair leaves the handler, not that a response is later sent: a callee that
-drops the record, or storage that is never read back, are not detected.  The
-CodeQL query has not been widened: with `--analyzer codeql` an array slot or a
-record passed by address is still reported.
+opcode and sequence number in two members, or passes a record holding both
+to a call (such as a state machine `sendSignal`) or stores it in a member.  The
+record may be built from both, or be a local filled in with both by setters or
+field assignments before it is passed on.  It shows that the pair leaves the handler,
+not that a response is later sent: a callee that drops the record, or members
+that are never read back, are not detected.  A pair stored in an array slot
+(`m_slots[i].m_op = opCode`) or passed by pointer is reported although it is kept.
 
 ## CodeQL licensing
 
@@ -404,65 +349,41 @@ explicit waiver.  D9 copies the rows into the 1.8 note.  An SDD that only cites
 a document inline (`datasheet 002-26764 Rev. *D`) still passes, with the note
 "no External References table; cited inline"; an SDD with neither fails.
 
-## Added to a topology (item 5.2)
+## Added to a topology and run on hardware (items 5.2 and 5.3)
 
-C1 answers 5.2 from the repository: the component counts as added to a
-topology when a deployment (`deployment topology`) that the repository's CI
-builds instantiates it,
-directly or through the subtopologies it names (`instance Sub.Subtopology`,
-`import Sub.Topology`).  CI builds a deployment when a workflow step under
-`.github/workflows/` builds in the directory of its topology file or one above
-it, inside the same F Prime project (the directory holding `settings.ini`).  A
-step builds when it uses the fprime-actions `build` action or runs the plain
-command `fprime-util build` (text that only mentions it, `check`, `--ut`, a
-build limited to a `--target`, `--help`, `--dry-run` or any option other than
-`--all`, `-v`, `-j`/`--jobs`, `--build-root` and `--build-cache` does not
-count), in its `working-directory:`
-after the `cd` commands before it; a directory given by an expression other
-than `${{ github.workspace }}` is not counted.  The workflow must be started
-by push, pull_request, pull_request_target, merge_group or schedule.  A step
-or job whose `if:` is false whatever the run is does not count: constant
-expressions are evaluated (`false`, `${{ false && true }}`, `x && false`,
-`!true`, `1 == 2`, `1 > 2`, `failure()`, `!always()`, `contains('a', 'b')`,
-`startsWith`, `endsWith`, `fromJSON('false')`), with GitHub's loose comparison
-(`0 == ''` and `null == false` are true; strings compare without regard to
-case); a condition that depends on the run is taken as one that can hold.  A job does not count either when a job it `needs:`
-cannot run (whatever its own `if:` says), when its matrix has an empty axis
-and no `include`, or when the event is filtered by `branches-ignore: ['**']`
-with no `tags`, or by an empty `branches`, `paths` or `types` list.  A step
-gives evidence only in a shape the reader knows in full; any other step gives
-none.  The shape: neither the step nor its job has `continue-on-error`; the
-`shell:` is absent or exactly `bash` or `sh`; the script is plain simple
-commands, one per line (`cd <literal directory of the repository>`,
-`fprime-util generate ...`, `fprime-util build ...`, other commands).  Anything
-else anywhere in the script refuses the whole step: `;`, `&&`, `||`, `&`, a
-pipe, a redirection or heredoc, a subshell or group, a substitution, a
-continued line, a trailing comment, `if`/`for`/`while`/`case`, a function,
-an assignment, `pushd`/`popd`, `source`, `eval`, `exec`, `exit`, `return`,
-`trap`, `alias`, `export`, and `set` with anything but `-e`, `-u`, `-x`,
-`-o pipefail`.  One pipe is read: `command 2>&1 | filter` (a filter with no
-arguments) under an explicit `shell: bash`, which GitHub runs with
-`pipefail`.  An event filtered by `paths-ignore: ['**']` does not count.
-Not weighed: whether an earlier step fails, and `branches` filters that match
-no branch.  The evidence line says what is counted.  The topology's FPP file must
-be an argument of a `register_fprime_*` command of the `CMakeLists.txt` beside
-it, or of a `set(SOURCE_FILES ...)` that such a command follows.  CMake
-commands count only at the top level of their file: one inside `if`,
-`foreach`, `while`, `function`, `macro` or `block`, or after `return()`, is
-not read, whatever the condition is.  In a repository
-that never writes `deployment topology`, a topology is a deployment when the
-`CMakeLists.txt` in its directory or the one above calls
-`register_fprime_deployment`.  The note names the deployment, the
-path through subtopologies and the workflow:
+C1 (5.2) and C2 (5.3) take their CI evidence from a list checked in with the
+tool, `src/fprime_auto_checklist/data/ci_deployments.json`.  The tool reads no
+workflow, shell script or CMake file.  Each entry names a deployment that
+nasa/fprime CI builds: its repository, the nasa/fprime workflow files that
+build it, the FPP files holding its topology, the branch the workflow checks
+out, and `hardware: true` when a job of that workflow runs the deployment on a
+hardware runner (`runs_on` records what the workflow says).  The list is
+maintained by hand when the workflows change.
 
-```
-C1 pass (deployment Ref.Ref (TestDeploymentsProject/Ref/Top/topology.fpp) instantiates FileHandling.fileDownlink through FileHandling.Subtopology; built by CI workflow build-test-rhel8.yml (counted: a step with no `continue-on-error`, whose script is only plain commands, one per line; CMake commands at the top level of their file) (+1 more); not built by this run)
-```
+For each entry the tool reads the listed topology files, follows `instance`
+and `import` statements into the subtopologies they name (read from the F Prime
+checkout that holds the module, e.g. `Svc/Subtopologies`), and looks for an
+instance whose type is the module's component.  Types are compared by
+fully-qualified name, resolved through the enclosing modules as FPP does, so
+`A.Foo` is never taken for `B.Foo`; a name defined in more than one file is not
+resolved.  A subtopology that no listed deployment names gives nothing.
 
-With `--build --deployment D` the deployment is built as before when it
-instantiates the component.  A component in no CI-built deployment is NO, also when
-CI builds a subtopology that instantiates it but no deployment includes that
-subtopology; the failure then names the subtopology.  Not
-checked: `include`d `.fppi` files are not spliced into the topology that
-includes them, and a CMake condition around `add_fprime_subdirectory` is not
-evaluated.
+A deployment of nasa/fprime is read from the checkout that holds the module.
+A deployment of an external project is read from a local checkout,
+`<dir>/<repository name>`, where `<dir>` is `--ci-projects`, else
+`$FPRIME_AUTO_CHECKLIST_PROJECTS`, else `~/.cache/fprime-auto-checklist/projects`.
+The tool does not clone.  A project with no checkout gives no evidence, and
+the note names it.
+
+- **5.2** is YES when any listed deployment instantiates the component; the
+  evidence names the instance, the deployment and the workflow.  It is NO when
+  every listed deployment was read and none does, and UNCHECKED when none does
+  but some could not be read.
+- **5.3** is decided by the hardware-run record `docs/hardware-run.md` when the
+  module has one, exactly as before.  With no record, it is YES when a listed
+  `hardware: true` deployment instantiates the component (the note names the
+  deployment, workflow and platform), and NO otherwise, as before.
+
+Not checked: `include`d `.fppi` files are not spliced into the topology that
+includes them; the tool does not verify that the workflow still exists or
+passed (item 5.4 reads the CI status).

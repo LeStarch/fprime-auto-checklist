@@ -1,0 +1,95 @@
+{
+  "_comment": [
+    "Deployments that nasa/fprime CI builds, read from .github/workflows on devel.",
+    "This list is the only source of CI evidence for checklist items 5.2 and 5.3: the tool does not read workflows.",
+    "repository: where the topology lives.  topologies: FPP files, relative to that repository, holding the deployment topology.",
+    "workflows: the nasa/fprime workflow files that build it.  ref: the branch the workflow checks out (optional).",
+    "hardware: true only when a job of the workflow runs the deployment on a hardware runner (runs_on records what was read)."
+  ],
+  "deployments": [
+    {
+      "name": "Ref",
+      "repository": "nasa/fprime",
+      "workflows": ["ref.yml"],
+      "topologies": ["TestDeploymentsProject/Ref/Top/topology.fpp"],
+      "hardware": false,
+      "runs_on": "ubuntu-22.04 and macos-latest (hosted)"
+    },
+    {
+      "name": "LedBlinker",
+      "repository": "fprime-community/fprime-workshop-led-blinker",
+      "workflows": ["ext-aarch64-linux-led-blinker.yml", "ext-raspberry-led-blinker.yml"],
+      "topologies": ["LedBlinker/LedBlinkerDeployment/Top/topology.fpp"],
+      "ref": "devel",
+      "hardware": true,
+      "platform": "aarch64 Linux and Raspberry Pi",
+      "runs_on": "integration tests on [self-hosted, aarch64-linux] and [self-hosted, raspberrypi]"
+    },
+    {
+      "name": "FprimeSoakTestReference",
+      "repository": "fprime-community/fprime-soak-test-reference",
+      "workflows": ["ext-aarch64-linux-reference-soak-setup.yml", "ext-aarch64-linux-reference-soak-test.yml"],
+      "topologies": ["FprimeSoakTestReference/FprimeSoakTestReferenceDeployment/Top/topology.fpp"],
+      "ref": "main",
+      "hardware": true,
+      "platform": "aarch64 Linux soak-test machine",
+      "runs_on": "[self-hosted, ARM64, soak-test]; started by release, schedule or by hand, not by pull requests"
+    },
+    {
+      "name": "CuriosityReference",
+      "repository": "fprime-community/fprime-samd-reference",
+      "workflows": ["ext-fprime-samd-reference.yml"],
+      "topologies": ["CuriosityReference/Top/topology.fpp"],
+      "ref": "main",
+      "hardware": true,
+      "platform": "SAMD21 Curiosity Nano",
+      "runs_on": "integration tests on apple-ci (self-hosted, board attached)"
+    },
+    {
+      "name": "ZephyrReference",
+      "repository": "fprime-community/fprime-zephyr-reference",
+      "workflows": ["ext-fprime-zephyr-reference.yml", "ext-pico2-zephyr-reference-soak-setup.yml"],
+      "topologies": ["FprimeZephyrReference/ReferenceDeployment/Top/topology.fpp"],
+      "ref": "devel",
+      "hardware": true,
+      "platform": "Raspberry Pi Pico 2 and Teensy 4.1 (Zephyr)",
+      "runs_on": "integration tests on apple-ci (self-hosted, boards attached)"
+    },
+    {
+      "name": "BreadboardGds",
+      "repository": "fprime-community/fprime-vorago-reference",
+      "workflows": ["ext-fprime-vorago-reference.yml"],
+      "topologies": ["Deployments/BreadboardGds/BreadboardGds.fpp"],
+      "ref": "devel",
+      "hardware": false,
+      "runs_on": "ubuntu-22.04 container; build only"
+    },
+    {
+      "name": "MlpackExampleDeployment",
+      "repository": "fprime-community/fprime-mlpack-reference",
+      "workflows": ["ext-mlpack-reference.yml"],
+      "topologies": ["ExampleDeployment/Top/topology.fpp"],
+      "ref": "master",
+      "hardware": false,
+      "runs_on": "ubuntu-22.04 (reusable-project-builder default); build only"
+    },
+    {
+      "name": "ExamplesDeployment",
+      "repository": "nasa/fprime-examples",
+      "workflows": ["ext-build-examples-repo.yml"],
+      "topologies": ["FlightExamples/ExamplesDeployment/Top/topology.fpp"],
+      "ref": "devel",
+      "hardware": false,
+      "runs_on": "ubuntu-22.04 (hosted); native build and integration tests"
+    },
+    {
+      "name": "fprime_cfs_reference",
+      "repository": "fprime-community/fprime_cfs_reference",
+      "workflows": ["ext-fprime-cfs-reference.yml"],
+      "topologies": [],
+      "ref": "devel",
+      "hardware": false,
+      "runs_on": "ubuntu-22.04 (hosted); the repository holds no FPP topology, so it gives no evidence"
+    }
+  ]
+}

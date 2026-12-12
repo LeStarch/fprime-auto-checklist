@@ -14,7 +14,6 @@ from typing import Dict, List, Optional
 
 from .checks import (
     _config,
-    _topology,
     check_build_warnings,
     check_ci_status,
     check_command_handlers,
@@ -46,7 +45,7 @@ from .checks import (
     check_ut_artifacts,
     check_ut_include_dependencies,
 )
-from .checks._fpp import _repo_root, load_module_model
+from .checks._fpp import load_module_model
 
 
 class ModuleOutsideProject(ValueError):
@@ -91,6 +90,8 @@ class RunOptions:
     #: warnings by I2 when the full ``--build`` is not requested.
     build_log: Optional[Path] = None
     deployments: List[Path] = field(default_factory=list)
+    #: Directory holding checkouts of the external projects in the list of CI-built deployments.
+    ci_projects: Optional[Path] = None
     target_platforms: List[str] = field(default_factory=list)
     artifacts_dir: Optional[Path] = None
     coverage_threshold: Optional[float] = None
@@ -222,10 +223,13 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
     module = str(opts.module)
     base = ["--module", module]
     jobs = ["--jobs", str(opts.jobs)] if opts.jobs else []
+    projects = ["--ci-projects", str(opts.ci_projects)] if opts.ci_projects is not None else []
 
     cache = _build_cache(opts.project)
     for check_id, mod in STATIC_CHECKS:
         extra = ["--build-cache", str(cache)] if check_id in ("I1", "U3") and cache is not None else []
+        if check_id == "C2":
+            extra = projects
         _invoke(mod, list(base) + extra, records_file, log)
 
     includes = fpp_dependencies(opts.project, opts.module, log)
@@ -269,7 +273,7 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
         _invoke(check_coverage_threshold, base + threshold, records_file, log)
         if opts.deployments:
             deployments = [a for d in opts.deployments for a in ("--deployment", str(d))]
-            _invoke(check_topology_build, base + deployments + platforms + jobs, records_file, log)
+            _invoke(check_topology_build, base + projects + deployments + platforms + jobs, records_file, log)
     else:
         # Evidence-only: answer from what the development process already produced, never run it.
         if opts.build_log is not None and opts.build_log.is_file():
@@ -303,18 +307,7 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
             "unit-test",
             "the leak check ('fprime-util check' with LeakSanitizer on) has not been run",
         )
-        if _topology.ci_projects(_repo_root(opts.module) or opts.project):
-            _invoke(check_topology_build, base, records_file, log)
-        else:
-            _not_done(
-                records_file,
-                module,
-                "C1",
-                "Component builds in the topology",
-                "close-out",
-                "no topology build performed by this run (pass --deployment with --build, "
-                "or the process builds the deployment)",
-            )
+        _invoke(check_topology_build, base + projects, records_file, log)
     if opts.artifacts_dir is None:
         _not_done(
             records_file,

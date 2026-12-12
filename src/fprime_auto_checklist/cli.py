@@ -55,6 +55,14 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         help="Deployment dir for the topology build (C1); repeatable",
     )
     build.add_argument(
+        "--ci-projects",
+        type=Path,
+        default=None,
+        help="Directory holding checkouts of the external projects in the tool's list of CI-built deployments "
+        "(<dir>/<repository name>), read for 5.2 and 5.3; default: $FPRIME_AUTO_CHECKLIST_PROJECTS, else "
+        "~/.cache/fprime-auto-checklist/projects. A project with no checkout gives no evidence",
+    )
+    build.add_argument(
         "--target-platform", action="append", default=[], help="Extra toolchain/platform for I2/C1; repeatable"
     )
     build.add_argument("--jobs", "-j", type=int, default=None, help="Parallel build jobs")
@@ -265,6 +273,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         build=args.build,
         build_log=build_log,
         deployments=args.deployment,
+        ci_projects=args.ci_projects,
         target_platforms=args.target_platform,
         artifacts_dir=args.artifacts_dir,
         coverage_threshold=args.coverage_threshold,

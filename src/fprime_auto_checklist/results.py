@@ -155,7 +155,7 @@ def judge_item(item: Item, records: Dict[str, dict], codeql: CodeqlEvidence) -> 
         if tool_status == YES:
             status = YES
             notes = [n for n in notes if not n.startswith("Human:")]
-            notes.append("Attested by the hardware-run record checked by C2.")
+            notes.append("Attested by the hardware run checked by C2 (a record, or a CI deployment run on hardware).")
         else:
             status = REVIEW if tool_status in (UNCHECKED, NA) else NO
     return Verdict(item, status, _trim(notes))

@@ -9,7 +9,7 @@ description = "Pre-fill the F Prime Component Development Checklist from CodeQL 
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
-dependencies = ["PyYAML>=5"]
+dependencies = []
 classifiers = [
   "Programming Language :: Python :: 3",
   "License :: OSI Approved :: Apache Software License",
@@ -31,6 +31,7 @@ where = ["src"]
   "queries/fprime-queries/*.qll",
   "queries/fprime-queries/qlpack.yml",
   "queries/fprime-queries/codeql-pack.lock.yml",
+  "data/*.json",
 ]
 
 [tool.ruff]

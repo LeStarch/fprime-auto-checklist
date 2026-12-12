@@ -6,10 +6,12 @@ the topology by building the given deployment(s) with ``fprime-util build``
 for all requested target platforms.  Also confirms the component is
 actually instantiated in the deployment's topology FPP.  A component that a
 given deployment does not instantiate, or a run with no ``--deployment``,
-passes when a deployment the repository's CI builds instantiates it (directly
-or through subtopologies); the evidence names that deployment.  A topology
-that is not a deployment does not count.  Exits non-zero
-on any failure.
+passes when a deployment in the tool's list of CI-built deployments
+(``data/ci_deployments.json``) instantiates it, directly or through
+subtopologies; the evidence names that deployment and its workflow.  A
+listed deployment of an external project is read from a local checkout
+(``--ci-projects``); without one it gives no evidence.  Exits non-zero on
+any failure.
 """
 
 import re
@@ -50,8 +52,13 @@ def main(argv=None) -> int:
     parser.add_argument("--jobs", type=int, default=None, help="Parallel build jobs")
     parser.add_argument(
         "--repository", type=Path, default=None,
-        help="Repository root whose CI workflows and topologies are searched "
+        help="F Prime checkout holding the in-repository deployments and the subtopologies "
         "(default: the git checkout holding the module)",
+    )
+    parser.add_argument(
+        "--ci-projects", type=Path, default=None,
+        help="Directory holding checkouts of the external projects in the deployment list, one per "
+        f"repository name (default: ${_topology.PROJECTS_ENV}, else the user cache directory)",
     )
     args = parser.parse_args(argv)
 
@@ -60,20 +67,18 @@ def main(argv=None) -> int:
     failures = []
     built = 0
     repository = args.repository or _repo_root(args.module)
-    ci_uses = _topology.ci_built_uses(repository, args.module) if repository is not None else []
-    library = _topology.ci_built_only_as_library(repository, args.module) if repository is not None else []
-    only_library = (
-        f"; {library[0]}, but that topology is not a deployment and no CI-built deployment includes it"
-        if library and not ci_uses
-        else ""
+    evidence = _topology.ci_evidence(repository, args.module, args.ci_projects)
+    ci_uses = evidence.built
+    unread = (
+        f"; not read: {'; '.join(evidence.unavailable)}" if evidence.unavailable else ""
     )
+    nowhere = f"component '{component}' is not instantiated in any deployment in the list of CI-built deployments"
 
     if not args.deployment:
-        if not ci_uses:
-            failures.append(
-                f"component '{component}' is not instantiated in any deployment that the repository's CI builds"
-                f"{only_library}"
-            )
+        if not ci_uses and evidence.unavailable:
+            skipped_reason = f"not done yet: {nowhere} that could be read{unread}"
+        elif not ci_uses:
+            failures.append(nowhere)
     elif shutil.which("fprime-util") is None:
         skipped_reason = "fprime-util not found on PATH"
     else:
@@ -86,7 +91,7 @@ def main(argv=None) -> int:
                     continue
                 failures.append(
                     f"component '{component}' is not instantiated in any topology FPP "
-                    f"under {deployment}, nor in any deployment that the repository's CI builds{only_library}"
+                    f"under {deployment}, nor in any deployment in the list of CI-built deployments{unread}"
                 )
                 continue
             built += 1
