@@ -5,9 +5,14 @@ section is about, so each section gets its own content hash:
 
 * ``1`` Requirements -- the SDD;
 * ``2`` Design -- the SDD and the FPP model;
-* ``3`` Implementation -- the non-test C/C++ sources;
-* ``4`` Unit testing -- the ``test/ut`` sources;
+* ``3`` Implementation -- the FPP model and the non-test C/C++ sources;
+* ``4`` Unit testing -- the FPP model and the ``test/ut`` sources;
 * ``5`` Close-out -- everything above.
+
+The model is an input of sections 3 and 4 because their review rows read it: 3.12 (CL-9)
+the containers and their suppressions, 3.33 (CL-3) the names it declares, 3.38 (CL-4) the
+design, 4.3 (CL-5) the argument ranges and queue depths.  A decision carried past a model
+change would cover something the reviewer never saw.
 
 Hashes are over file contents (not git), so they work in any checkout.
 """
@@ -24,8 +29,8 @@ from .checks._sources import impl_sources, is_test_path, test_sources
 SECTION_INPUTS = {
     "1": "the SDD",
     "2": "the SDD or FPP model",
-    "3": "the implementation sources",
-    "4": "the unit-test sources",
+    "3": "the FPP model or implementation sources",
+    "4": "the FPP model or unit-test sources",
     "5": "the component",
 }
 _DIGEST_CHARS = 12
@@ -61,8 +66,8 @@ def section_inputs(module_dir: Path) -> Dict[str, List[Path]]:
     return {
         "1": sdd_files,
         "2": sdd_files + model,
-        "3": impl,
-        "4": tests,
+        "3": model + impl,
+        "4": model + tests,
         "5": sdd_files + model + impl + tests,
     }
 

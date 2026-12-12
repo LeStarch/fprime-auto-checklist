@@ -135,7 +135,10 @@ def test_clean_run_passes_after_building_through_fprime_util(project):
     project.add("Lib_Comp_ut_exe")
     code, record = project.run()
     assert code == 0 and record["status"] == "pass"
-    assert "1 unit test executable(s) rebuilt and run directly" in record["detail"] and "Lib_Comp_ut_exe" in record["detail"]
+    assert (
+        "1 unit test executable(s) rebuilt and run directly" in record["detail"]
+        and "Lib_Comp_ut_exe" in record["detail"]
+    )
     call = json.loads((project.root / "call.json").read_text())
     assert call == {"argv": ["build", "--ut", "-j", "4"], "cwd": str(project.module)}
 

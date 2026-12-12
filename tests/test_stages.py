@@ -186,3 +186,50 @@ def test_apply_decisions_unit():
     assert by_id["1.4"].status == "YES" and by_id["1.4"].kind == results.BY_REVIEW and by_id["1.5"].status == "NO"
     assert by_id["3.3"].status == "N/A" and by_id["3.3"].kind == results.OVERRIDE
     assert any(n.startswith("STALE: the SDD changed since abc123abc123 (design stage)") for n in by_id["1.5"].notes)
+
+
+_DP = """module Svc {{
+  passive component Proc {{
+    product record Rec: U8 array
+    # NOLINTNEXTLINE(fprime-dp-priority-configurable): never produced; needed because a record is declared
+    product container Dummy default priority 0
+{more}
+    product get port dpGet
+    product send port dpSend
+  }}
+}}
+"""
+_SECOND = (
+    "    # NOLINTNEXTLINE(fprime-dp-priority-configurable): also never produced, says the author\n"
+    "    product container Science default priority 0"
+)
+
+
+def _dp_run(project, out, *extra):
+    return cli.main(["run", "--project", str(project), "--module", "Svc/Proc", "--skip-codeql", "-o", str(out), *extra])
+
+
+def test_a_3_12_decision_does_not_cover_a_container_added_afterwards(tmp_path):
+    """The reviewer said YES to one suppressed container; a second one in the FPP was never reviewed."""
+    project = _project(tmp_path)
+    module = project / "Svc" / "Proc"
+    module.mkdir()
+    (module / "Proc.cpp").write_text("void f() {}\n")
+    (module / "Proc.fpp").write_text(_DP.format(more=""))
+    first = tmp_path / "first.md"
+    _dp_run(project, first)
+    assert _rows(first)["3.12"].status == "REVIEW"
+    assert cli.main(["decide", "--checklist", str(first), "--item", "3.12", "--status", "YES"]) == 0
+    assert _rows(first)["3.12"].status == "YES"
+
+    same = tmp_path / "same.md"
+    _dp_run(project, same, "--previous", str(first))
+    row = _rows(same)["3.12"]
+    assert row.status == "YES" and row.kind == results.BY_REVIEW and not any(n.startswith("STALE") for n in row.notes)
+
+    (module / "Proc.fpp").write_text(_DP.format(more=_SECOND))
+    second = tmp_path / "second.md"
+    _dp_run(project, second, "--previous", str(first), "--stage", "implementation")
+    row = _rows(second)["3.12"]
+    assert any(n.startswith("STALE: the FPP model") for n in row.notes)
+    assert _queue(second).get("3.12") == "re-review (inputs changed)"

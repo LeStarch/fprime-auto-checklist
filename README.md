@@ -344,8 +344,9 @@ checklist. Rows stamped `by review` keep the reviewer's status and notes; rows
 stamped `overridden by reviewer` keep the override while the tool still
 disagrees; tool rows are always recomputed. Staleness is judged per section —
 section 1 (requirements) the SDD, section 2 (design) the SDD and FPP model,
-section 3 (implementation) the non-test sources, section 4 (unit testing) the
-`test/ut` sources — from the per-section fingerprints in the rendered header
+section 3 (implementation) the FPP model and the non-test sources, section 4
+(unit testing) the FPP model and the `test/ut` sources (the review rows of
+both read the model: 3.12, 3.33, 3.38, 4.3) — from the per-section fingerprints in the rendered header
 when both sides have them, else from a `git diff` of that section's files
 between the stamped commit and HEAD. A stale review row is flagged `STALE:` and
 re-queued; a stale override is dropped (the tool's verdict stands until the
