@@ -6,15 +6,22 @@ follows ``instance`` and ``import`` statements into the subtopologies they name,
 matches instances by the fully-qualified type of the component, resolving names through
 the enclosing modules as FPP does.
 
-Only the topology an entry names is walked, with the subtopologies it imports.  Evidence
-is given only for a module inside an F Prime checkout (see ``framework_root``).  ``.fppi``
-files are not read.  An external project is read with its library submodules; a copy of
-F Prime inside it is not read (the framework comes from the module's checkout).
+Only the topology an entry names is walked, with the subtopologies it names.  Evidence
+is given only for a module inside an F Prime checkout (see ``framework_root``).  An
+external project is read with its library submodules; a copy of F Prime inside it is not
+read (the framework comes from the module's checkout).
+
+Names are resolved as FPP resolves them.  Topologies and component instances share one
+name group: ``instance X`` and ``import X`` both look ``X`` up among the two kinds, in the
+innermost enclosing module first and then outward, and the first module that defines the
+first part of the name decides, whichever kind it is.  ``include "file"`` is replaced by
+the text of the file where it stands, so what the file defines takes the scope of the
+include; a file is never read on its own when it is ``.fppi`` or is included by another.
 
 A name defined more than once is evaluated once per definition: the deployment credits
 the component when every definition does, does not when none does, and is undecided when
-they disagree.  A name that resolves to nothing also leaves the deployment undecided,
-unless something else it names credits the component for certain.
+they disagree.  A name that cannot be resolved, an include that cannot be read, or a
+construct this reader does not know leaves the deployment undecided.
 """
 
 from __future__ import annotations
@@ -26,7 +33,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from ._fpp import strip_comments_and_strings
+from ._fpp import _LEX_RE, strip_comments_and_strings
+
+_INCLUDE_RE = re.compile(_LEX_RE.pattern + r'''|\binclude\s*"(?P<include>[^"\n]*)"''')
+#: Directories ``fprime-util`` generates; what is in them is produced from the sources read.
+_BUILD_DIR_RE = re.compile(r"build-fprime-|build-artifacts$")
 
 _TOKEN_RE = re.compile(
     r"\bstate\s+machine\s+instance\b"  # a component's state machine instance: not a component instance
@@ -51,16 +62,29 @@ class Topology:
     scope: Tuple[str, ...]
     #: ("instance" | "import", name as written)
     refs: List[Tuple[str, str]] = field(default_factory=list)
+    #: constructs in the body this reader does not know; any makes the topology undecided
+    unknown: List[str] = field(default_factory=list)
+
+
+@dataclass
+class Instance:
+    type: str  # component type as written
+    scope: Tuple[str, ...]  # modules it was written in
 
 
 @dataclass
 class Model:
-    #: qualified name -> every definition read; a name with more than one is ambiguous
-    topologies: Dict[str, List[Topology]] = field(default_factory=dict)
-    #: qualified instance name -> (component type as written, module scope it was written in)
-    instances: Dict[str, List[Tuple[str, Tuple[str, ...]]]] = field(default_factory=dict)
+    #: qualified name -> every topology and component instance defined under it (one name group)
+    names: Dict[str, List[object]] = field(default_factory=dict)
     #: qualified component name -> files defining it
     components: Dict[str, Set[Path]] = field(default_factory=dict)
+    #: qualified names of the modules
+    modules: Set[str] = field(default_factory=set)
+    #: includes that could not be read; any leaves every deployment of the model undecided
+    unreadable: List[str] = field(default_factory=list)
+
+    def topologies(self, name: str) -> List[Topology]:
+        return [d for d in self.names.get(name, []) if isinstance(d, Topology)]
 
 
 @dataclass
@@ -161,13 +185,16 @@ def _has_framework_files(root: Path) -> bool:
 
 
 def _fpp_files(root: Path) -> List[Path]:
-    """FPP files of one checkout, its library submodules included.  Build caches and hidden
-    directories are skipped, and so is a copy of F Prime below the root (a directory holding
-    ``cmake/FPrime.cmake`` and ``Fw/Types``): the framework is read from the module's checkout."""
+    """``.fpp`` files of one checkout, its library submodules and hidden directories included.
+    Skipped: ``.git``, the build directories ``fprime-util`` generates, and a copy of F Prime
+    below the root (a directory holding ``cmake/FPrime.cmake`` and ``Fw/Types``): the framework
+    is read from the module's checkout."""
     found: List[Path] = []
     for directory, names, files in os.walk(root):
         here = Path(directory)
-        names[:] = sorted(n for n in names if not n.startswith(("build-", ".")) and not _has_framework_files(here / n))
+        names[:] = sorted(
+            n for n in names if n != ".git" and not _BUILD_DIR_RE.match(n) and not _has_framework_files(here / n)
+        )
         found.extend(here / f for f in sorted(files) if f.endswith(".fpp"))
     return found
 
@@ -182,6 +209,28 @@ def missing_submodules(root: Path) -> List[str]:
     return [p for p in paths if not (root / p / ".git").exists()]
 
 
+def spliced(path: Path, model: Model, included: Set[Path], above: Tuple[Path, ...] = ()) -> str:
+    """The text of ``path`` with each ``include "file"`` replaced by that file's text, nested
+    includes too; a path is relative to the including file.  Files spliced are added to
+    ``included``; one that cannot be read (or includes itself) is noted in ``model.unreadable``."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+
+    def splice(match) -> str:
+        if match.group("include") is None:
+            return match.group(0)
+        target = (path.parent / match.group("include")).resolve()
+        included.add(target)
+        try:
+            if target in above or target == path:
+                raise OSError("includes itself")
+            return "\n" + spliced(target, model, included, above + (path,)) + "\n"
+        except OSError:
+            model.unreadable.append(f"include {match.group('include')!r} in {path} cannot be read")
+            return "\n"
+
+    return _INCLUDE_RE.sub(splice, text)
+
+
 def parse(text: str, path: Path, model: Model) -> None:
     text = strip_comments_and_strings(text)
     scopes: List[Tuple[str, str]] = []  # (kind, name); kind "" for any other brace
@@ -189,62 +238,89 @@ def parse(text: str, path: Path, model: Model) -> None:
     for match in _TOKEN_RE.finditer(text):
         token = match.group(0)
         modules = tuple(n for k, n in scopes if k == "module")
+        inside = current is not None and scopes and scopes[-1][0] == "topology"
         if token == "{":
             scopes.append(("", ""))
         elif token == "}":
             if scopes and scopes.pop()[0] == "topology":
                 current = None
         elif match.group("scope"):
+            if current is not None:
+                current.unknown.append(f"{match.group('scope')} {match.group('scoped')}")
             scopes.append((match.group("scope"), match.group("scoped")))
             if match.group("scope") == "component":
                 model.components.setdefault(".".join(modules + (match.group("scoped"),)), set()).add(path)
+            elif match.group("scope") == "module":
+                model.modules.add(".".join(modules + (match.group("scoped"),)))
         elif match.group("topology"):
+            if current is not None:
+                current.unknown.append(f"topology {match.group('topology')}")
             scopes.append(("topology", match.group("topology")))
-            current = Topology(".".join(modules + (match.group("topology"),)), path, modules)
-            model.topologies.setdefault(current.name, []).append(current)
+            if len(modules) + 1 == len(scopes):  # a topology is defined in a module, nowhere else
+                current = Topology(".".join(modules + (match.group("topology"),)), path, modules)
+                model.names.setdefault(current.name, []).append(current)
         elif match.group("defined"):
             # A component instance is defined in a module (or at the top of a file), nowhere else.
             if len(modules) == len(scopes):
-                model.instances.setdefault(".".join(modules + (match.group("defined"),)), []).append(
-                    (match.group("type").replace("$", ""), modules)
+                model.names.setdefault(".".join(modules + (match.group("defined"),)), []).append(
+                    Instance(match.group("type").replace("$", ""), modules)
                 )
-        elif match.group("ref") and current is not None and scopes and scopes[-1][0] == "topology":
+            elif current is not None:
+                current.unknown.append(f"instance {match.group('defined')}: defined in a topology")
+        elif match.group("ref") and inside:
             current.refs.append((match.group("ref"), match.group("name").replace("$", "")))
+        elif current is not None:
+            current.unknown.append(" ".join(token.split()))
+
+
+def _read(paths: List[Path], model: Model) -> None:
+    """Parse each of ``paths`` with its includes spliced in.  A ``.fpp`` that another one
+    includes is not read on its own as well: its definitions belong where it is included."""
+    included: Set[Path] = set()
+    texts: Dict[Path, str] = {}
+    for path in paths:
+        try:
+            texts[path] = spliced(path, model, included)
+        except OSError:
+            continue
+    for path, text in texts.items():
+        if path not in included:
+            parse(text, path, model)
 
 
 def load(*roots: Path) -> Model:
     model = Model()
-    seen: Set[Path] = set()
+    paths: List[Path] = []
     for root in roots:
         for path in _fpp_files(root):
-            real = path.resolve()
-            if real in seen:
-                continue
-            seen.add(real)
-            try:
-                parse(path.read_text(encoding="utf-8", errors="replace"), real, model)
-            except OSError:
-                continue
+            if path.resolve() not in paths:
+                paths.append(path.resolve())
+    _read(paths, model)
     return model
 
 
-def _resolve(name: str, scope: Tuple[str, ...], known) -> Optional[str]:
-    """The qualified name ``name`` denotes when written inside ``scope``: innermost module first."""
+def _resolve(name: str, scope: Tuple[str, ...], known, modules: Set[str]) -> Optional[str]:
+    """The qualified name ``name`` denotes when written in the modules ``scope``, by FPP's rule:
+    the innermost enclosing module that defines the first part of the name (as a module, or as
+    a member of the name group ``known``) decides, and the rest is looked up inside it with no
+    way back out.  ``None`` when it denotes nothing in ``known`` or is not a plain ``a.b.c``."""
+    if not _QUALIFIED_RE.fullmatch(name):
+        return None
+    parts = tuple(name.split("."))
     for depth in range(len(scope), -1, -1):
-        candidate = ".".join(scope[:depth] + (name,))
-        if candidate in known:
-            return candidate
+        head = ".".join(scope[:depth] + parts[:1])
+        if len(parts) == 1 and head in known:
+            return head
+        if head in modules or head in known:
+            full = ".".join(scope[:depth] + parts)
+            return full if len(parts) > 1 and head in modules and full in known else None
     return None
 
 
 def component_names(module: Path) -> Dict[str, Set[Path]]:
     """Qualified names of the components the module directory defines, with their files."""
     model = Model()
-    for path in sorted(module.glob("*.fpp")):
-        try:
-            parse(path.read_text(encoding="utf-8", errors="replace"), path.resolve(), model)
-        except OSError:
-            continue
+    _read([p.resolve() for p in sorted(module.glob("*.fpp"))], model)
     return model.components
 
 
@@ -276,8 +352,11 @@ def instance_of(
             problems.append(f"{name} is defined {len(verdicts)} times and only some definitions use the component")
         return UNDECIDED
 
-    def is_component(written: str, scope: Tuple[str, ...]) -> str:
-        component = _resolve(written, scope, model.components)
+    def is_component(definition: Instance) -> str:
+        component = _resolve(definition.type, definition.scope, model.components, model.modules)
+        if component is None:
+            problems.append(f"component {definition.type} is not defined in a file read")
+            return UNDECIDED
         if component not in components:
             return NO
         if model.components[component] != components[component]:
@@ -286,31 +365,37 @@ def instance_of(
         return YES
 
     def walk(node: Topology, seen: Tuple[str, ...]) -> Tuple[str, List[str]]:
-        # ``import T`` names a topology; ``instance X`` names a component instance or a topology.
-        subtopologies = []
+        # ``instance X`` and ``import X`` name a component instance or a topology: one name group.
         undecided = False
-        for kind, ref in node.refs:
-            instance = _resolve(ref, node.scope, model.instances) if kind == "instance" else None
-            if instance is None:
-                subtopologies.append(ref)
-                continue
-            verdict = together(f"instance {instance}", [is_component(*d) for d in model.instances[instance]])
-            if verdict == YES:
-                return YES, [node.name, instance]
-            undecided |= verdict == UNDECIDED
-        for ref in subtopologies:
-            sub = _resolve(ref, node.scope, model.topologies)
-            if sub is None:
+        if node.unknown:
+            problems.append(f"topology {node.name} holds something not understood: {node.unknown[0]}")
+            undecided = True
+        found: Optional[List[str]] = None
+        for _, ref in node.refs:
+            name = _resolve(ref, node.scope, model.names, model.modules)
+            if name is None:
                 problems.append(f"{ref}, named by {node.name}, is not defined in a file read")
                 undecided = True
-            elif sub not in seen:
-                results = [walk(definition, seen + (sub,)) for definition in model.topologies[sub]]
-                verdict = together(f"topology {sub}", [r[0] for r in results])
-                if verdict == YES:
-                    return YES, [node.name] + results[0][1]
-                undecided |= verdict == UNDECIDED
+                continue
+            if name in seen:
+                continue
+            results = [
+                (is_component(d), [name]) if isinstance(d, Instance) else walk(d, seen + (name,))
+                for d in model.names[name]
+            ]
+            kinds = "instance" if all(isinstance(d, Instance) for d in model.names[name]) else "topology"
+            verdict = together(f"{kinds} {name}", [r[0] for r in results])
+            if verdict == YES and found is None:
+                found = [node.name] + results[0][1]
+            undecided |= verdict == UNDECIDED
+        # Something not understood in this topology outweighs a credit; a doubt about another
+        # name does not take away an instance that is the component whichever way it resolves.
+        if found is not None and not node.unknown:
+            return YES, found
         return (UNDECIDED if undecided else NO), []
 
+    if model.unreadable:
+        return UNDECIDED, [], list(model.unreadable)
     verdict, chain = walk(top, (top.name,))
     return verdict, chain, problems
 
@@ -367,7 +452,7 @@ def ci_evidence(
         if root not in models:
             models[root] = load(root, framework)
         model = models[root]
-        definitions = model.topologies.get(deployment.topology, [])
+        definitions = model.topologies(deployment.topology)
         if len(definitions) != 1 or definitions[0].path not in {f.resolve() for f in files}:
             evidence.unavailable.append(
                 f"{deployment.name}: topology {deployment.topology} is defined {len(definitions)} times"

@@ -376,16 +376,219 @@ def test_s5_ambiguous_import_is_not_a_no(tree, monkeypatch, tmp_path):
     assert code == 0 and record["status"] == "skip" and "defined 2 times" in record["detail"]
 
 
-def test_fppi_files_are_not_read(tree):
-    """An instance defined in an include file is unknown, so the deployment naming it is unreadable."""
+def test_fppi_file_nothing_includes_is_not_read(tree):
+    """An instance defined in a file no source includes is unknown: the deployment is undecided."""
     fprime, _ = tree
     (fprime / "Ref" / "Top" / "topology.fpp").write_text(
-        'module Ref {\n  include "instances.fppi"\n  deployment topology Ref {\n    instance ghost\n  }\n}\n'
+        "module Ref {\n  deployment topology Ref {\n    instance ghost\n  }\n}\n"
     )
     (fprime / "Ref" / "Top" / "instances.fppi").write_text("instance ghost: Svc.Ghost base id 0x100\n")
     evidence = _evidence(tree, "Svc/Ghost", catalog=[REF])
     assert evidence.built == []
     assert evidence.unavailable == ["Ref: ghost, named by Ref.Ref, is not defined in a file read"]
+
+
+# --- round 10: one name group, includes spliced in place ----------------------------------------
+
+
+def _ref_top(tree, text, **more):
+    fprime, _ = tree
+    (fprime / "Ref" / "Top" / "topology.fpp").write_text(text)
+    for name, content in more.items():
+        (fprime / "Ref" / "Top" / name.replace("_", ".")).write_text(content)
+    return lambda module: _evidence(tree, module, catalog=[REF])
+
+
+def test_n1_topology_shadows_an_outer_instance_of_the_same_name(tree):
+    """The reviewer's reproducer: `instance foo` is the empty inner topology, not the outer instance."""
+    run = _ref_top(
+        tree,
+        "module Ref {\n  topology foo {\n  }\n  deployment topology Ref {\n    instance foo\n  }\n}\n"
+        "instance foo: Svc.Other base id 0x100\n",
+    )
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and evidence.unavailable == []  # decided: not instantiated
+
+
+def test_n1_instance_shadows_an_outer_topology_of_the_same_name(tree):
+    run = _ref_top(
+        tree,
+        "module Ref {\n  instance foo: Svc.Ghost base id 1\n  deployment topology Ref {\n    import foo\n  }\n}\n"
+        "instance other: Svc.Other base id 2\ntopology foo {\n  instance other\n}\n",
+    )
+    assert run("Svc/Other").built == []
+    assert len(run("Svc/Ghost").built) == 1
+
+
+def test_n1_same_name_as_topology_and_instance_in_one_module_is_judged_per_definition(tree):
+    run = _ref_top(
+        tree,
+        "module Ref {\n  instance foo: Svc.Other base id 1\n  topology foo {\n  }\n"
+        "  deployment topology Ref {\n    instance foo\n  }\n}\n",
+    )
+    evidence = run("Svc/Other")
+    assert evidence.built == []
+    assert evidence.unavailable == [
+        "Ref: topology Ref.foo is defined 2 times and only some definitions use the component"
+    ]
+
+
+def test_inner_module_decides_a_qualified_name_with_no_way_back_out(tree):
+    """`Sub.thing` written in Ref, where Ref.Sub exists: it is Ref.Sub.thing, never the outer Sub.thing."""
+    run = _ref_top(
+        tree,
+        "module Ref {\n  module Sub {\n  }\n  deployment topology Ref {\n    instance Sub.thing\n  }\n}\n",
+    )
+    evidence = run("Svc/Thing")
+    assert evidence.built == []
+    assert evidence.unavailable == ["Ref: Sub.thing, named by Ref.Ref, is not defined in a file read"]
+
+
+def test_inner_module_decides_a_component_type_too(tree):
+    """`Svc.Other` written in Ref, where Ref.Svc exists and has no Other: not the framework's Svc.Other."""
+    run = _ref_top(
+        tree,
+        "module Ref {\n  module Svc {\n  }\n  instance other: Svc.Other base id 1\n"
+        "  deployment topology Ref {\n    instance other\n  }\n}\n",
+    )
+    evidence = run("Svc/Other")
+    assert evidence.built == []
+    assert evidence.unavailable == ["Ref: component Svc.Other is not defined in a file read"]
+
+
+def test_module_reopened_in_another_file_shadows(tree):
+    fprime, _ = tree
+    run = _ref_top(
+        tree, "module Ref {\n  deployment topology Ref {\n    instance foo\n  }\n}\ninstance foo: Svc.Other base id 1\n"
+    )
+    assert len(run("Svc/Other").built) == 1
+    (fprime / "Ref" / "elsewhere.fpp").write_text("module Ref {\n  instance foo: Svc.Ghost base id 2\n}\n")
+    assert run("Svc/Other").built == []
+    assert len(run("Svc/Ghost").built) == 1
+
+
+@pytest.mark.parametrize("ref", [".Sub.thing", "Sub..thing", "Sub.thing."])
+def test_reference_that_is_not_a_plain_qualified_name_is_undecided(tree, ref):
+    run = _ref_top(tree, f"module Ref {{\n  deployment topology Ref {{\n    instance {ref}\n  }}\n}}\n")
+    evidence = run("Svc/Thing")
+    assert evidence.built == [] and len(evidence.unavailable) == 1
+
+
+_N2 = 'module Ref {\n  passive component Mine {\n  }\n  include "inst.fppi"\n  deployment topology Ref {\n    instance f\n  }\n}\ninstance f: Svc.Other base id 9\n'
+
+
+def test_n2_include_is_spliced_where_it_stands(tree):
+    """The reviewer's reproducer: the included instance is Ref.f and shadows the outer f."""
+    run = _ref_top(tree, _N2, inst_fppi="instance f: Ref.Mine base id 1\n")
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and evidence.unavailable == []
+
+
+def test_n2_included_instance_is_credited_in_its_real_scope(tree):
+    run = _ref_top(tree, _N2, inst_fppi="instance f: Svc.Ghost base id 1\n")
+    assert len(run("Svc/Ghost").built) == 1
+
+
+def test_n2_include_that_cannot_be_read_leaves_the_deployment_undecided(tree):
+    fprime, _ = tree
+    run = _ref_top(tree, _N2)
+    evidence = run("Svc/Other")
+    assert evidence.built == []
+    assert evidence.unavailable == [
+        f"Ref: include 'inst.fppi' in {fprime / 'Ref' / 'Top' / 'topology.fpp'} cannot be read"
+    ]
+
+
+def test_n2_nested_include_is_relative_to_the_including_file_and_may_define_modules(tree):
+    fprime, _ = tree
+    (fprime / "Ref" / "Top" / "inc").mkdir()
+    (fprime / "Ref" / "Top" / "inc" / "inner.fppi").write_text("module Deep {\n  instance g: Svc.Ghost base id 1\n}\n")
+    run = _ref_top(
+        tree,
+        'module Ref {\n  include "inc/outer.fppi"\n  deployment topology Ref {\n    instance Deep.g\n    import Extra\n  }\n}\n',
+    )
+    (fprime / "Ref" / "Top" / "inc" / "outer.fppi").write_text(
+        'include "inner.fppi"\ninstance o: Svc.Other base id 2\ntopology Extra {\n  instance o\n}\n'
+    )
+    assert len(run("Svc/Ghost").built) == 1
+    assert len(run("Svc/Other").built) == 1
+
+
+def test_n2_include_inside_a_topology_and_in_a_comment_or_string(tree):
+    run = _ref_top(
+        tree,
+        'module Ref {\n  instance o: Svc.Other base id 2\n  # include "nothing.fppi"\n'
+        '  deployment topology Ref {\n    @ include "nothing.fppi"\n    include "members.fppi"\n  }\n}\n',
+        members_fppi="instance o\n",
+    )
+    evidence = run("Svc/Other")
+    assert len(evidence.built) == 1 and evidence.unavailable == []
+
+
+def test_n2_include_of_itself_is_undecided(tree):
+    run = _ref_top(tree, 'module Ref {\n  include "topology.fpp"\n  deployment topology Ref {\n  }\n}\n')
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and len(evidence.unavailable) == 1
+
+
+def test_n2_fpp_file_another_includes_is_not_read_on_its_own(tree):
+    """Read on its own, parts.fpp would define a top-level `f`; it only defines Ref.f."""
+    fprime, _ = tree
+    _ref_top(
+        tree,
+        'module Ref {\n  include "parts.fpp"\n}\nmodule Else {\n  deployment topology Ref {\n    instance f\n  }\n}\n',
+        parts_fpp="instance f: Svc.Other base id 1\n",
+    )
+    assert _topology.load(fprime).names.keys() >= {"Ref.f"} and "f" not in _topology.load(fprime).names
+
+
+def test_component_defined_in_an_include_of_the_module(tree):
+    fprime, _ = tree
+    (fprime / "Svc" / "Other" / "Other.fpp").write_text('module Svc {\n  include "Other.fppi"\n}\n')
+    (fprime / "Svc" / "Other" / "Other.fppi").write_text("passive component Other {\n}\n")
+    assert len(_evidence(tree, "Svc/Other", catalog=[REF]).built) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "instance other\n    instance late: Svc.Ghost base id 1",  # a definition inside a topology
+        "instance other\n    connections C {\n      instance x\n    }",  # a reference in a nested block
+        "instance other\n    module M {\n    }",
+    ],
+)
+def test_topology_holding_something_not_understood_is_undecided(tree, body):
+    run = _ref_top(
+        tree,
+        f"module Ref {{\n  instance other: Svc.Other base id 3\n  deployment topology Ref {{\n    {body}\n  }}\n}}\n",
+    )
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and "not understood" in evidence.unavailable[0]
+
+
+def test_locate_specifiers_define_nothing(tree):
+    fprime, _ = tree
+    run = _ref_top(
+        tree,
+        'locate instance other at "x.fpp"\nlocate topology T at "y.fpp"\nlocate component Svc.Other at "z.fpp"\n'
+        "module Ref {\n  instance other: Svc.Other base id 3\n  deployment topology Ref {\n    instance other\n  }\n}\n",
+    )
+    assert len(run("Svc/Other").built) == 1
+    assert set(_topology.load(fprime).names) >= {"Ref.other"} and "other" not in _topology.load(fprime).names
+
+
+def test_hidden_directory_is_read_and_build_directories_are_not(tree):
+    fprime, _ = tree
+    run = _ref_top(
+        tree, "module Ref {\n  deployment topology Ref {\n    instance foo\n  }\n}\ninstance foo: Svc.Other base id 1\n"
+    )
+    for name in ("build-fprime-automatic-native", "build-artifacts", ".git"):
+        (fprime / name / "x").mkdir(parents=True, exist_ok=True)
+        (fprime / name / "x" / "shadow.fpp").write_text("module Ref {\n  instance foo: Svc.Ghost base id 2\n}\n")
+    assert len(run("Svc/Other").built) == 1
+    (fprime / ".hidden").mkdir()
+    (fprime / ".hidden" / "shadow.fpp").write_text("module Ref {\n  instance foo: Svc.Ghost base id 2\n}\n")
+    assert run("Svc/Other").built == []  # the hidden file's Ref.foo shadows the outer foo
 
 
 def test_instance_statement_naming_a_topology_is_followed(tree):

@@ -371,19 +371,40 @@ one: its `instance` statements, and the subtopologies it names with `import`
 or `instance`, transitively (read from the F Prime checkout that holds the
 module, e.g. `Svc/Subtopologies`).  Another topology in the same file is not
 read.  It looks for an instance whose type is the module's component.  Types
-are compared by fully-qualified name, resolved through the enclosing modules as
-FPP does, so `A.Foo` is never taken for `B.Foo`.  A component's
-`state machine instance` is not a component instance.  A subtopology that no
+are compared by fully-qualified name, so `A.Foo` is never taken for `B.Foo`.
+A component's `state machine instance` is not a component instance.
+
+Names are resolved by FPP's rule.  Topologies and component instances are one
+group of names: `instance X` and `import X` both look `X` up among the two, in
+the innermost enclosing module first, then outward.  The first module that
+defines the first part of the name decides, whichever kind it is, and the rest
+of a qualified name is looked up inside it with no way back out; a component
+type is resolved the same way among components.  A module reopened in another
+file is the same module.  `include "file"` is replaced by the file's text
+where it stands (path relative to the including file, nested includes too), so
+what it defines takes the scope of the include.  A `.fppi` file, or a `.fpp`
+another file includes, is never read on its own.  `locate` specifiers define
+nothing and are ignored.  A subtopology that no
 listed deployment names gives nothing.
 
 A deployment is decided when everything it names can be read.  It is
 undecided, and so can only leave the item UNCHECKED, when the named topology
 is not in the listed file or is defined twice; when a subtopology or instance
-it names is not defined in any `.fpp` file read; or when a name is defined
-more than once and the definitions disagree.  A name defined more than once is
+it names, or the component type of an instance, cannot be resolved (not
+defined in a file read, or not written as a plain `a.b.c`); when an include
+anywhere in the files read cannot be read; when a topology walked holds
+something the reader does not know (a definition, or an `instance`/`import`
+inside a nested block); or when a name is defined more than once and the
+definitions disagree.  A name defined more than once is
 evaluated once per definition: every definition uses the component, credit;
-none does, no credit, decided; some do, undecided, never a credit.  `.fppi`
-files are not read, so an instance defined in one is "not defined".
+none does, no credit, decided; some do, undecided, never a credit.
+
+Every `.fpp` file below a checkout is read, hidden directories included,
+whether or not the build uses it; a file the build takes from outside the
+checkouts is not.  Only `.git` and the directories `fprime-util` generates
+(`build-fprime-*`, `build-artifacts`) are skipped: what is in them is produced
+from the sources already read, and reading the copies would define every name
+twice.
 
 A deployment of nasa/fprime is read from the checkout that holds the module.
 A deployment of an external project is read from a local checkout,
