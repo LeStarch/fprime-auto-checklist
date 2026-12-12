@@ -187,19 +187,24 @@ Floating 0, 1 and -1 (`0.0`, `1.0f`, `-1.0f`) are trivial values in
 both engines, as integer 0 and 1 are; no other value was added, and a
 literal in a `case` label or a `static_assert` is still reported.
 
-`U4` (leak check, `--build`) runs `fprime-util check` in the module
-directory with LeakSanitizer switched on (`detect_leaks=1` placed last in
-`ASAN_OPTIONS` and `LSAN_OPTIONS`, so an inherited `detect_leaks=0` loses), so
-the tests, their names and their working directories are the ones CMake
-registered with CTest.  A leak or memory error the sanitizer reports is a
-failure; a unit test that fails without one is a failure reported as a test
-failure, not a leak; a run that could not have found a leak (no test ran, or
-a test executable is not an AddressSanitizer build in every unit-test build
-cache that holds it) is UNCHECKED.  So is a clean run when a `CMakeLists.txt`
-or `*.cmake` file below the module mentions `detect_leaks`, `ASAN_OPTIONS` or
-`LSAN_OPTIONS` (the note gives file and line): CMake can give a test its own
-environment, which replaces the forced one, and CMake is not parsed to tell.  valgrind
-is no longer used.
+`U4` (leak check, `--build`) builds the module's unit tests with
+`fprime-util build --ut`, takes the module's tests from
+`ctest --show-only=json-v1` in the unit-test build cache (the tests a CMake
+file of the module directory registered, or whose working directory is in
+it), and runs each test executable itself, in the working directory CMake
+registered.  CTest only lists the tests and never runs them, so no CTest
+property (`ENVIRONMENT`, `DISABLED`, `WILL_FAIL`, pass/fail regular
+expressions, `CTestCustom.cmake`) reaches the result.  The environment is
+the current one without any `GTEST_*` or `CTEST_*` variable and without
+`ASAN_OPTIONS`, `LSAN_OPTIONS` and `UBSAN_OPTIONS`; `ASAN_OPTIONS` and
+`LSAN_OPTIONS` are then set to switch LeakSanitizer on.  A leak or memory
+error the sanitizer reports is a failure; a test that exits non-zero without
+one is a failure reported as a test failure, not a leak.  UNCHECKED, never
+YES: the listing cannot be obtained or read, there is not exactly one
+unit-test build cache, no test is listed for the module, or a listed test is
+`DISABLED`, has no command, is registered with arguments (they can select
+what runs), has no working directory, or its executable is missing or not an
+AddressSanitizer build.  valgrind is no longer used.
 
 `U5` (coverage) reads the `coverage/summary.txt` that
 `fprime-util check --coverage` writes.  When the run exits 0 without writing

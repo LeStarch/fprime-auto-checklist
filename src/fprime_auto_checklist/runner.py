@@ -305,7 +305,7 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
             "U4",
             "Unit tests pass a memory leak check",
             "unit-test",
-            "the leak check ('fprime-util check' with LeakSanitizer on) has not been run",
+            "the leak check (the unit tests run under LeakSanitizer, with --build) has not been run",
         )
         _invoke(check_topology_build, base + projects, records_file, log)
     if opts.artifacts_dir is None:
