@@ -394,6 +394,31 @@ def test_deployment_registered_in_a_turned_off_branch_is_not_a_deployment(tmp_pa
         "${{ failure() }}",
         "${{ cancelled() && true }}",
         "FALSE",
+        # Review round 5, row 6: relational operators, status functions, pure functions
+        "${{ 1 > 2 }}",
+        "${{ 2 < 1 }}",
+        "${{ 1 >= 2 }}",
+        "${{ 2 <= 1 }}",
+        "${{ 'b' < 'a' }}",
+        "${{ !always() }}",
+        "${{ !success() }}",
+        "${{ always() == false }}",
+        "${{ !success() && !failure() && !cancelled() }}",
+        "${{ success() && failure() }}",
+        "${{ contains('a', 'b') }}",
+        "${{ contains('abc', 'B') && false }}",
+        "${{ startsWith('a', 'b') }}",
+        "${{ endsWith('ab', 'a') }}",
+        "${{ fromJSON('false') }}",
+        "${{ fromJSON('0') }}",
+        "${{ 0x0 }}",
+        "${{ -0 }}",
+        "${{ 0 != '' }}",
+        "${{ null != false }}",
+        "${{ 'A' != 'a' }}",
+        "${{ 1 == '2' }}",
+        "${{ true == 'true' }}",
+        "${{ (1 > 2) || (github.ref == 'x' && false) }}",
     ],
 )
 def test_a_constant_false_condition_disables_the_build(tmp_path, condition):
@@ -419,6 +444,22 @@ def test_a_constant_false_condition_disables_the_build(tmp_path, condition):
         "${{ github.event_name == 'false' }}",
         "${{ 1 == 1 }}",
         "success() && !cancelled()",
+        # Review round 5, row 6: true, or decided by the run
+        "${{ 2 > 1 }}",
+        "${{ 1 <= 1 }}",
+        "${{ 0 == '' }}",  # GitHub coerces both sides to a number: true
+        "${{ null == false }}",  # likewise
+        "${{ 'A' == 'a' }}",  # strings compare without regard to case
+        "${{ contains('abc', 'B') }}",
+        "${{ startsWith('abc', 'AB') }}",
+        "${{ fromJSON('true') }}",
+        "${{ fromJSON(needs.a.outputs.flag) }}",
+        "${{ github.run_number > 2 }}",
+        "${{ contains(github.ref, 'a') || false }}",
+        "${{ startsWith(github.ref, 'refs/') && !cancelled() }}",
+        "${{ format('{0}', 'false') }}",
+        "${{ hashFiles('x') == '' }}",
+        "${{ false }} trailing text makes a non-empty string",
     ],
 )
 def test_a_condition_that_can_hold_keeps_the_build(tmp_path, condition):

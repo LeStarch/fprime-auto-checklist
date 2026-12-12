@@ -7,6 +7,8 @@ as FPP does.  ``include`` files are read as files of their own, not spliced in.
 
 from __future__ import annotations
 
+import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -153,31 +155,127 @@ def _within(directory: Path, root: Path) -> bool:
     return root in [directory, *directory.parents]
 
 
-_IF_TOKEN_RE = re.compile(r"\s*(&&|\|\||==|!=|!|\(|\)|'(?:[^']|'')*'|[^\s()!&|=']+|.)")
-_IF_NEVER = ("failure", "cancelled")  # status functions that hold only when the run did not go well
+_IF_TOKEN_RE = re.compile(r"\s*(&&|\|\||==|!=|<=|>=|<|>|!|\(|\)|,|'(?:[^']|'')*'|[^\s()!&|=<>,']+|.)")
+_IF_OPERATORS = (")", "&&", "||", "==", "!=", "<", ">", "<=", ">=", ",")
+# Status functions, for the run in which the build is to be counted: one that went well.
+_IF_STATUS = {"always": True, "success": True, "failure": False, "cancelled": False}
+
+
+class _Unknown:
+    """A value the run decides.  ``truth`` is set when constants still fix its truth
+    (``x && false`` is falsy whatever ``x`` is)."""
+
+    def __init__(self, truth: Optional[bool] = None):
+        self.truth = truth
+
+
+def _truth(value) -> Optional[bool]:
+    """GitHub truthiness: ``false``, ``0``, ``-0``, ``''``, ``null`` and NaN are falsy."""
+    if isinstance(value, _Unknown):
+        return value.truth
+    if isinstance(value, float):
+        return not (value == 0 or math.isnan(value))
+    return bool(value)
+
+
+def _number(value) -> float:
+    """GitHub's coercion to a number, used when the two sides of a comparison differ in type."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, float):
+        return value
+    text = value.strip()
+    if text == "":
+        return 0.0
+    try:
+        return float(int(text, 16)) if text.lower().startswith("0x") else float(text)
+    except ValueError:
+        return math.nan
+
+
+def _text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return str(int(value)) if value == int(value) else str(value)
+    return value
+
+
+def _compare(operator: str, left, right):
+    """A GitHub comparison of two known values: loose, strings without regard to case."""
+    if type(left) is not type(right):
+        left, right = _number(left), _number(right)
+    if isinstance(left, str):
+        left, right = left.lower(), right.lower()
+    if left is None:
+        left = right = 0.0
+    if isinstance(left, float) and (math.isnan(left) or math.isnan(right)):
+        return operator == "!="
+    return {
+        "==": left == right,
+        "!=": left != right,
+        "<": left < right,
+        ">": left > right,
+        "<=": left <= right,
+        ">=": left >= right,
+    }[operator]
+
+
+def _from_json(text: str):
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return _Unknown()
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    return _Unknown()  # an object or an array: not folded
+
+
+def _call(name: str, arguments: list):
+    """A function over literals; anything else is decided by the run."""
+    name = name.lower()
+    if name in _IF_STATUS:
+        return _IF_STATUS[name]
+    if any(isinstance(argument, _Unknown) for argument in arguments):
+        return _Unknown()
+    if name in ("contains", "startswith", "endswith") and len(arguments) == 2:
+        whole, part = (_text(argument).lower() for argument in arguments)
+        return {"contains": part in whole, "startswith": whole.startswith(part), "endswith": whole.endswith(part)}[name]
+    if name == "fromjson" and len(arguments) == 1 and isinstance(arguments[0], str):
+        return _from_json(arguments[0])
+    return _Unknown()
 
 
 def _literal(token: str):
-    """``(known, value)`` of one GitHub expression literal."""
+    """The value of one GitHub expression literal; ``_Unknown`` for a context value."""
     lowered = token.lower()
     if lowered in ("true", "false"):
-        return True, lowered == "true"
+        return lowered == "true"
     if lowered == "null":
-        return True, None
+        return None
     if token.startswith("'") and token.endswith("'") and len(token) >= 2:
-        return True, token[1:-1].replace("''", "'")
-    try:
-        return True, float(token)
-    except ValueError:
-        return False, None
+        return token[1:-1].replace("''", "'")
+    if re.fullmatch(r"0x[0-9a-f]+|[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?", lowered):
+        return _number(lowered)
+    return _Unknown()
 
 
 def _fold(tokens: List[str]):
     """Truth of a GitHub ``if:`` expression where constants alone decide it, else ``None``.
 
-    Three-valued: ``false && x`` is false and ``true || x`` is true whatever ``x`` is; anything
-    that is not a literal (a context value, a function call) is unknown.  ``failure()`` and
-    ``cancelled()`` are false: a step that runs only then is not the CI build.
+    Literals, ``!``, ``&&``, ``||``, ``==``, ``!=``, ``<``, ``>``, ``<=``, ``>=`` (with
+    GitHub's loose comparison: ``0 == ''``, ``null == false``), and ``contains``,
+    ``startsWith``, ``endsWith`` and ``fromJSON`` over literals are evaluated.  ``false && x``
+    is false and ``true || x`` is true whatever ``x`` is; a context value or any other
+    function is unknown.  The status functions take the value they have in a run that went
+    well: ``always()`` and ``success()`` are true, ``failure()`` and ``cancelled()`` false,
+    since a step that runs only after a failure is not the CI build.
     """
     position = 0
 
@@ -190,9 +288,8 @@ def _fold(tokens: List[str]):
         return tokens[position - 1]
 
     def operand():
-        """``(known, value)``: a literal, a status function, a parenthesised expression."""
         token = peek()
-        if token is None or token in (")", "&&", "||", "==", "!="):
+        if token is None or token in _IF_OPERATORS:
             raise ValueError(token)
         take()
         if token == "(":
@@ -200,60 +297,76 @@ def _fold(tokens: List[str]):
             if peek() != ")":
                 raise ValueError("(")
             take()
-            return value is not None, value
-        if peek() == "(":  # a function call: skip its arguments
-            depth = 0
-            while True:
-                inner = take() if peek() is not None else None
-                if inner is None:
+            return value
+        if peek() == "(":  # a function call
+            take()
+            arguments = []
+            while peek() != ")":
+                arguments.append(either())
+                if peek() == ",":
+                    take()
+                elif peek() != ")":
                     raise ValueError("(")
-                depth += 1 if inner == "(" else -1 if inner == ")" else 0
-                if depth == 0:
-                    break
-            return (True, False) if token.lower() in _IF_NEVER else (False, None)
+            take()
+            return _call(token, arguments)
         return _literal(token)
 
     def unary():
         if peek() == "!":
             take()
-            value = unary()
-            return None if value is None else not value
-        known, value = operand()
-        if peek() in ("==", "!="):
-            equal = take() == "=="
-            other_known, other = operand()
-            if not (known and other_known) or type(value) is not type(other):
-                return None
-            return (value == other) == equal
-        return bool(value) if known else None
+            truth = _truth(unary())
+            return _Unknown() if truth is None else not truth
+        return operand()
 
-    def both():
+    def comparison():
         value = unary()
-        while peek() == "&&":
-            take()
+        while peek() in ("==", "!=", "<", ">", "<=", ">="):
+            operator = take()
             other = unary()
-            value = False if value is False or other is False else (True if value and other else None)
+            unknown = isinstance(value, _Unknown) or isinstance(other, _Unknown)
+            value = _Unknown() if unknown else _compare(operator, value, other)
         return value
 
-    def either():
+    def both():  # `a && b` is a when a is falsy, else b
+        value = comparison()
+        while peek() == "&&":
+            take()
+            other = comparison()
+            first, second = _truth(value), _truth(other)
+            if first is False:
+                continue
+            if first is True:
+                value = other
+            else:
+                value = _Unknown(False if second is False else None)
+        return value
+
+    def either():  # `a || b` is a when a is truthy, else b
         value = both()
         while peek() == "||":
             take()
             other = both()
-            value = True if value or other else (False if value is False and other is False else None)
+            first, second = _truth(value), _truth(other)
+            if first is True:
+                continue
+            if first is False:
+                value = other
+            else:
+                value = _Unknown(True if second is True else None)
         return value
 
     result = either()
     if position != len(tokens):
         raise ValueError(peek())
-    return result
+    return _truth(result)
 
 
 def _disabled(node: dict) -> bool:
     """The ``if:`` of a step or job is false whatever the run's context is.
 
     Constant expressions are evaluated (``false``, ``${{ false && true }}``, ``x && false``,
-    ``!true``, ``1 == 2``); a condition that depends on the run is taken as one that can hold.
+    ``!true``, ``1 > 2``, ``contains('a', 'b')``, ``!always()``; see ``_fold``); a condition
+    that depends on the run is taken as one that can hold.
     """
     if node.get("if") is None:
         return False

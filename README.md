@@ -421,8 +421,10 @@ than `${{ github.workspace }}` is not counted.  The workflow must be started
 by push, pull_request, pull_request_target, merge_group or schedule.  A step
 or job whose `if:` is false whatever the run is does not count: constant
 expressions are evaluated (`false`, `${{ false && true }}`, `x && false`,
-`!true`, `1 == 2`, `failure()`); a condition that depends on the run is taken
-as one that can hold.  Shell control flow inside a step (`if`, `for`,
+`!true`, `1 == 2`, `1 > 2`, `failure()`, `!always()`, `contains('a', 'b')`,
+`startsWith`, `endsWith`, `fromJSON('false')`), with GitHub's loose comparison
+(`0 == ''` and `null == false` are true; strings compare without regard to
+case); a condition that depends on the run is taken as one that can hold.  Shell control flow inside a step (`if`, `for`,
 functions, subshells) is not followed: a build written there does not count,
 and a build after an `exit` still does.  The evidence line says so.  The topology's FPP file must
 be named, outside a comment, by the `CMakeLists.txt` beside it.  In a repository
