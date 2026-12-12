@@ -128,12 +128,17 @@ class Project:
         for number, (directory, stacks) in enumerate(self.targets.items()):
             directories.append({"source": os.path.relpath(directory, self.root)})
             for index, stack in enumerate(stacks):
+                extra = dict(stack) if isinstance(stack, dict) else {}
+                stack = extra.pop("stack") if extra else stack
                 nodes = [
                     {"file": 0, **({"parent": at + 1} if at + 1 < len(stack) else {}), "command": at}
                     for at in range(len(stack))
                 ]
+                kind = "EXECUTABLE" if "add_executable" in stack else "STATIC_LIBRARY"
                 target = {
                     "name": f"t{number}_{index}",
+                    "type": "UTILITY" if "add_custom_target" in stack else kind,
+                    **extra,
                     "backtraceGraph": {"commands": stack, "files": ["f"], "nodes": nodes},
                 }
                 if stack:
@@ -149,6 +154,11 @@ class Project:
             json.dumps({"objects": [{"kind": "codemodel", "jsonFile": "codemodel-v2-1.json"}]})
         )
 
+    @staticmethod
+    def executable(name, command="register_fprime_ut"):
+        """A target that builds ``bin/Linux/<name>``, as the file API records it."""
+        return {"name": name, "artifacts": [{"path": f"bin/Linux/{name}"}], "stack": ["add_executable", command]}
+
     def add(self, name, body=CLEAN, *, instrumented=True, here=True, cwd=None, properties=(), **entry):
         """Register a test; ``here`` is whether the module's CMakeLists.txt added it, or the directory that did."""
         exe = _script(self.cache / "bin" / "Linux" / name, body + ("# __asan_init\n" if instrumented else ""))
@@ -160,7 +170,7 @@ class Project:
             self.nodes.append({"file": len(self.files) - 1})
             self.nodes.append({"file": 3, "parent": len(self.nodes) - 1})
             self.targets.setdefault(here, [])
-            self.targets[here].append(["add_executable", "register_fprime_ut"])
+            self.targets[here].append(self.executable(name))
         test = {
             "name": name,
             "command": [str(exe)],
@@ -408,7 +418,7 @@ def test_a_test_of_a_nested_module_is_run_but_is_not_the_modules_own(project):
     project.add("Lib_Comp_Nested_ut_exe", here="nested")
     code, record = project.run()
     assert record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
-    assert "1 other test(s) ran clean" in record["detail"]
+    assert "1 test(s) ran clean" in record["detail"]
     assert "Lib_Comp_Nested_ut_exe" in (project.root / "targets.txt").read_text()
     project.add("Lib_Comp_ut_exe")
     shutil.rmtree(project.root / "reply")
@@ -561,12 +571,41 @@ def test_a_test_below_that_cannot_be_rebuilt_is_unchecked(project):
     assert project.run()[1]["status"] == "skip"
 
 
-def test_a_library_of_its_own_does_not_make_a_test_directory_a_module(project):
-    """A helper library built beside the tests is not a module registration; the leak still counts."""
+def test_a_library_built_beside_the_tests_makes_the_directory_keep_its_tests(project):
+    """Anything built there that is not a unit test stops ownership; the leak still counts for the module above."""
     extra = project.module / "test" / "extra"
     project.targets[extra] = [["add_library"], ["add_custom_target"]]
-    project.add("Lib_Comp_ut_exe", LEAK, here=extra)
+    project.add("Lib_Comp_extra", here=extra)
+    code, record = project.run()
+    assert record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
+    shutil.rmtree(project.root / "reply")
+    project.add("Lib_Comp_leaky", LEAK, here=extra)
     assert project.run()[1]["status"] == "fail"
+
+
+def test_a_custom_target_does_not_make_a_test_directory_keep_its_tests(project):
+    extra = project.module / "test" / "extra"
+    project.targets[extra] = [["add_custom_target"]]
+    project.add("Lib_Comp_extra", here=extra)
+    assert project.run()[1]["status"] == "pass"
+
+
+@pytest.mark.parametrize(
+    "stack",
+    [
+        ["add_library", "fprime_add_library_build_target"],
+        ["add_executable", "register_fprime_executable"],
+        ["add_executable", "register_fprime_deployment"],
+        ["add_library", "fprime_add_config_build_target", "register_fprime_config"],
+    ],
+)
+def test_a_directory_below_that_builds_anything_but_unit_tests_keeps_its_tests(project, stack):
+    """The reviewer's M2/Child and M3/Tool: the module has no test, the directory below is not a test directory."""
+    below = project.module / "Child"
+    project.targets[below] = [stack]
+    project.add("Lib_Comp_Child_test", here=below)
+    code, record = project.run()
+    assert record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
 
 
 def test_a_directory_the_build_cannot_place_gives_the_module_no_test_of_its_own(project):
@@ -680,3 +719,91 @@ def test_the_test_of_a_sibling_with_a_longer_name_is_never_this_modules(project)
     code, record = project.run()
     assert record["status"] == "pass" and "1 unit test executable(s)" in record["detail"]
     assert (project.root / "targets.txt").read_text().split() == ["bin/Linux/Lib_Comp_ut_exe"]
+
+
+def hide(project, name, body=CLEAN, *, here=None, command="register_fprime_ut", recorded=True):
+    """An executable the build made that CTest does not list."""
+    exe = _script(project.cache / "bin" / "Linux" / name, body + "# __asan_init\n")
+    if recorded:
+        (here or project.module).mkdir(parents=True, exist_ok=True)
+        project.targets.setdefault(here or project.module, []).append(project.executable(name, command))
+    return exe
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_leaking_test_ctest_was_told_to_ignore_fails_the_module(project, recorded):
+    """The reviewer's case: CTestCustom.cmake hides Lib_Comp_ut_exe from the listing; it is in bin/ all the same."""
+    (project.cache / "CTestCustom.cmake").write_text("set(CTEST_CUSTOM_TESTS_IGNORE Lib_Comp_ut_exe)\n")
+    project.add("Lib_Comp_second_test")
+    hide(project, "Lib_Comp_ut_exe", LEAK, recorded=recorded)
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail" and record["failures"][0].startswith("Lib_Comp_ut_exe: ")
+    assert "bin/Linux/Lib_Comp_ut_exe" in (project.root / "targets.txt").read_text().split()
+
+
+@pytest.mark.parametrize("body, status", [(CLEAN, "skip"), (LEAK, "fail")])
+def test_a_hidden_test_that_is_the_only_test_never_passes(project, body, status):
+    (project.cache / "CTestCustom.cmake").write_text("set(CTEST_CUSTOM_TESTS_IGNORE Lib_Comp_ut_exe)\n")
+    hide(project, "Lib_Comp_ut_exe", body)
+    assert project.run()[1]["status"] == status
+
+
+@pytest.mark.parametrize("name", ["CTestCustom.cmake", "CTestCustom.ctest"])
+@pytest.mark.parametrize("beside", ["cache", "sources"])
+def test_a_file_that_can_filter_the_listing_leaves_a_clean_run_unchecked(project, name, beside):
+    (project.cache / name if beside == "cache" else project.root / name).write_text("")
+    project.add("Lib_Comp_ut_exe")
+    code, record = project.run()
+    assert record["status"] == "skip" and name in record["detail"] and "1 test(s) ran clean" in record["detail"]
+
+
+def test_an_executable_named_after_the_module_that_is_not_a_registered_test_is_run(project):
+    """The reviewer's M4: register_fprime_executable(Lib_Comp_ut_exe) leaks; the name lookup ran it."""
+    project.add("Lib_Comp_unit")
+    hide(project, "Lib_Comp_ut_exe", LEAK, command="register_fprime_executable")
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail" and record["failures"][0].startswith("Lib_Comp_ut_exe: ")
+
+
+def test_a_clean_executable_named_after_the_module_passes_as_before(project):
+    hide(project, "Lib_Comp_ut_exe", command="register_fprime_executable")
+    code, record = project.run()
+    assert record["status"] == "pass" and "1 unit test executable(s)" in record["detail"]
+
+
+def test_an_executable_named_after_the_module_runs_where_main_ran_it(project, tmp_path, monkeypatch):
+    monkeypatch.setenv("LEAK_TEST_OUT", str(tmp_path / "seen.json"))
+    exe = hide(project, "Lib_Comp_ut_exe", RECORD_ENV, recorded=False)
+    assert project.run()[1]["status"] == "pass"
+    assert json.loads((tmp_path / "seen.json").read_text())["cwd"] == str(exe.parent)
+
+
+@pytest.mark.parametrize("body, status", [(CLEAN, "skip"), (LEAK, "fail")])
+def test_a_registered_unit_test_missing_from_the_listing_is_run_and_never_passes(project, body, status):
+    """No CTestCustom file: the build's own record shows the listing is not whole."""
+    project.add("Lib_Comp_ut_exe")
+    hide(project, "Lib_Comp_other_test", body, here=project.module / "test" / "ut")
+    code, record = project.run()
+    assert record["status"] == status
+    if status == "skip":
+        assert "does not list Lib_Comp_other_test" in record["detail"] and "2 test(s) ran clean" in record["detail"]
+
+
+def test_a_registered_unit_test_missing_from_the_listing_elsewhere_is_not_run_but_is_unchecked(project):
+    project.add("Lib_Comp_ut_exe")
+    hide(project, "Other_test", LEAK, here=project.root / "Other")
+    code, record = project.run()
+    assert record["status"] == "skip" and "does not list Other_test" in record["detail"]
+    assert (project.root / "targets.txt").read_text().split() == ["bin/Linux/Lib_Comp_ut_exe"]
+
+
+def test_ctest_lists_without_inherited_ctest_variables(project, monkeypatch):
+    monkeypatch.setenv("CTEST_PARALLEL_LEVEL", "3")
+    ctest = project.root / "fakebin" / "ctest"
+    ctest.write_text(
+        ctest.read_text().replace(
+            "import os, sys\n", "import os, sys\nassert not [n for n in os.environ if n.startswith('CTEST_')]\n", 1
+        )
+    )
+    project.add("Lib_Comp_ut_exe")
+    assert project.run()[1]["status"] == "pass"

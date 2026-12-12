@@ -2,34 +2,45 @@
 """U4 -- Memory leak check passes.
 
 Builds the component's unit tests with ``fprime-util build --ut`` and asks CTest which tests
-CMake registered (``ctest --show-only=json-v1`` in the unit-test build cache).  The module's
-tests are those registered in the module directory or in a directory below it, stopping at a
-directory below that registers a module of its own (``register_fprime_module``,
-``register_fprime_library`` or ``register_fprime_implementation``, directly or through
-anything that calls them): the tests there and further down belong to that module, while a
-directory that only registers unit tests belongs to the module above it.  Which directory
-registers a module is read from the build itself (the CMake file API's record of the command
-that created each target), not from the text of a ``CMakeLists.txt``; when the build does not
-say, nothing is checked.  Tests of modules below are run as well, and so is a test registered
-anywhere else that is the executable named after the module (``<module path>_ut_exe``): a
-test left out can never give a pass.  Each selected test is
-brought up to date by building its executable as a target in the cache
+CMake registered (``ctest --show-only=json-v1`` in the unit-test build cache).
+
+What is run: every test registered in the module directory or anywhere below it, those of
+modules nested below included; every test registered anywhere else that is the executable
+named after the module (``<module path with underscores>_ut_exe``); every executable of that
+name in the cache's ``bin/*/`` or built by a target of the build, whether CTest lists it or
+not (the lookup this check did before it used CTest, so nothing that lookup ran is left out);
+and every ``register_fprime_ut`` executable of the module directory or below that CTest does
+not list.  A test left out can never give a pass.
+
+When a clean run counts: the listing must be whole and the module must have a test of its
+own.  The listing is not known to be whole when a ``CTestCustom.cmake`` or
+``CTestCustom.ctest`` lies in the cache or beside it, or when the build's own record (the
+CMake file API) holds a ``register_fprime_ut`` executable that CTest does not list.  A test is
+the module's own when it is registered in the module directory, or in a directory below with
+no directory on the way down in which anything but unit tests is built (a module, library,
+implementation, executable, deployment or any other target not created by
+``register_fprime_ut``; a custom target that builds nothing does not count), or when it is
+named after the module.  What each directory builds is read from the file API's record of the
+command that created each target, not from the text of a ``CMakeLists.txt``; when the build
+does not say, nothing is checked.
+
+Each selected executable is brought up to date by building it as a target in the cache
 (``cmake --build <cache> --target <executable>``) and only then run, directly, in the working
-directory CMake gave it, with an environment the check controls.  CTest only lists the tests;
-it does not run them, so nothing CMake can attach to a test (``ENVIRONMENT``, ``DISABLED``,
-``WILL_FAIL``, pass/fail regular expressions, ``CTestCustom.cmake``) reaches the result, and
-no executable left by an earlier build is run as it is.
+directory CMake gave it (an executable CTest does not list: the directory of its target, or
+its own), with an environment the check controls.  CTest only lists the tests; it does not
+run them, so nothing CMake can attach to a test (``ENVIRONMENT``, ``DISABLED``, ``WILL_FAIL``,
+pass/fail regular expressions) reaches the result, and no executable left by an earlier build
+is run as it is.
 
 F Prime native unit-test builds are AddressSanitizer builds; LeakSanitizer is switched on
 through the environment and a leaking test exits with a code of its own.  The result
 separates three outcomes: a leak or memory error (fail), a unit test that fails without one
 (fail, reported as a test failure), and a run that could not have detected a leak -- a
-build cache that is not this checkout's or that CMake cannot configure, no test of the
-module's own, a directory below that cannot be told to be a module or not, a test that is
-disabled or has no command, a command with
-arguments (they can select tests), no working directory, an executable that could not be
-rebuilt in this run, or one that is not a sanitizer build -- which is skipped (not checked),
-never passed.
+build cache that is not this checkout's or that CMake cannot configure, a listing that is not
+known to be whole, no test of the module's own, a directory below of which the build does not
+say what it builds, a test that is disabled or has no command, a command with arguments (they
+can select tests), no working directory, an executable that could not be rebuilt in this run,
+or one that is not a sanitizer build -- which is skipped (not checked), never passed.
 """
 
 import json
@@ -86,6 +97,9 @@ def leak_environment(base=None) -> dict:
 
 #: A target created through one of these is an F Prime module; its directory owns its tests.
 _MODULE_COMMANDS = {"register_fprime_module", "register_fprime_library", "register_fprime_implementation"}
+_UT_COMMAND = "register_fprime_ut"
+#: Files CTest reads to leave registered tests out of its listing.
+_LIST_FILTERS = ("CTestCustom.cmake", "CTestCustom.ctest")
 _CACHE_ENTRY_RE = re.compile(r"(?m)^(CMAKE_HOME_DIRECTORY|CMAKE_CACHEFILE_DIR):[A-Z]+=(.*)$")
 
 
@@ -123,13 +137,17 @@ def configure(cache: Path) -> Optional[str]:
     return None
 
 
-def module_directories(cache: Path) -> Tuple[Optional[set], set, str]:
-    """(directories that register a module, directories where that is not known, "") or (None, set(), why).
+def module_directories(cache: Path) -> Tuple[Optional[set], set, dict, str]:
+    """(directories that own their tests, directories where that is not known, the executables, "") or
+    (None, ..., why not).
 
-    Read from the CMake file API reply written by ``configure``: a directory registers a module when
-    a target defined there was created through a module registration, whatever called it."""
+    Read from the CMake file API reply written by ``configure``.  A directory owns the tests in and below it
+    when a target defined there, other than a custom target that builds nothing itself, was not created
+    by ``register_fprime_ut`` -- a module, a library, an implementation, an executable, a deployment,
+    whatever called the command -- or was created through a module registration.  The executables are
+    ``{file in the cache: (target name, directory, created by register_fprime_ut)}``."""
     reply = cache / ".cmake" / "api" / "v1" / "reply"
-    modules, unknown = set(), set()
+    modules, unknown, executables = set(), set(), {}
     try:
         index = json.loads(sorted(reply.glob("index-*.json"))[-1].read_text())
         name = next(o["jsonFile"] for o in index["objects"] if o["kind"] == "codemodel")
@@ -144,16 +162,22 @@ def module_directories(cache: Path) -> Tuple[Optional[set], set, str]:
                 if not isinstance(index_, int):
                     unknown.add(where)
                     continue
-                seen = set()
+                seen, commands = set(), set()
                 while isinstance(index_, int) and index_ not in seen:
                     seen.add(index_)
                     node = graph["nodes"][index_]
-                    if "command" in node and graph["commands"][node["command"]] in _MODULE_COMMANDS:
-                        modules.add(where)
+                    if "command" in node:
+                        commands.add(graph["commands"][node["command"]])
                     index_ = node.get("parent")
+                unit_test = _UT_COMMAND in commands
+                if commands & _MODULE_COMMANDS or (target.get("type") != "UTILITY" and not unit_test):
+                    modules.add(where)
+                if target.get("type") == "EXECUTABLE":
+                    for artifact in target.get("artifacts") or []:
+                        executables[(cache / artifact["path"]).resolve()] = (str(target.get("name")), where, unit_test)
     except (OSError, ValueError, LookupError, TypeError, AttributeError, StopIteration) as error:
-        return None, set(), f"CMake's record of the targets in {cache.name} could not be read ({error!r})"
-    return modules, unknown - modules, ""
+        return None, set(), {}, f"CMake's record of the targets in {cache.name} could not be read ({error!r})"
+    return modules, unknown - modules, executables, ""
 
 
 def _registering_directory(test: dict, graph: dict) -> Optional[Path]:
@@ -183,16 +207,33 @@ def _named_after(test: dict, named: str) -> bool:
     return named in (test.get("name"), runs)
 
 
-def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
-    """(the tests to run as CTest lists them in the build cache, why none is the module's own) or (None, why not).
+def _executable(test: dict) -> Optional[Path]:
+    command = test.get("command")
+    if isinstance(command, list) and command and isinstance(command[0], str):
+        return Path(command[0]).resolve()
+    return None
 
-    Every test registered in the module directory or anywhere below it is run, those of nested
-    modules included, and so is every test registered anywhere else that is the executable named
-    after the module (``<module path with underscores>_ut_exe``), so leaving a test out can never
-    give YES.  A test in the tree is the module's *own* when no directory on the way down to it
-    registers a module; a test from outside the tree is, being named after the module.  The second
-    value is "" when at least one test is the module's own, and the module is only judged then."""
-    modules, unknown, why = module_directories(cache)
+
+def _found(exe: Path, name: str, where: Path) -> dict:
+    """An executable CTest does not list, as a test: run in the given directory."""
+    return {"name": name, "command": [str(exe)], "properties": [{"name": "WORKING_DIRECTORY", "value": str(where)}]}
+
+
+def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
+    """(the tests to run, why a clean run of them does not count) or (None, why not).
+
+    What is run: every test CTest lists as registered in the module directory or anywhere below it, those
+    of nested modules included; every listed test registered anywhere else that is the executable named
+    after the module (``<module path with underscores>_ut_exe``); every executable of that name in the
+    cache's ``bin/*/`` or built by a target of the build, listed or not (the lookup the check used to do);
+    and every ``register_fprime_ut`` executable of the module directory or below that CTest does not
+    list.  So leaving a test out can never give YES.
+
+    A clean run counts (the second value is "") only when the listing is whole -- no ``CTestCustom``
+    file, every ``register_fprime_ut`` executable of the build listed -- and at least one test is the
+    module's *own*: one in the tree with no directory on the way down to it that owns its tests (see
+    ``module_directories``), or one named after the module."""
+    modules, unknown, executables, why = module_directories(cache)
     if modules is None:
         return None, why
     ctest = shutil.which("ctest")
@@ -200,7 +241,12 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
         return None, "ctest not found on PATH (needed to list the module's unit tests)"
     try:
         done = subprocess.run(
-            [ctest, "--show-only=json-v1"], cwd=cache, capture_output=True, text=True, timeout=600
+            [ctest, "--show-only=json-v1"],
+            cwd=cache,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            env={name: value for name, value in os.environ.items() if not name.startswith(_REMOVED_PREFIXES)},
         )
         listing = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError) as error:
@@ -234,6 +280,39 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
             undecided.update(str(d) for d in below if d in unknown)
         else:
             own = True
+    # What CTest does not list.  Its listing can be filtered, so it is checked against the build's own record.
+    listed = {_executable(test) for test in tests} | {
+        exe for exe, (name, _, _) in executables.items() if any(name == test.get("name") for test in tests)
+    }
+    running = {_executable(test) for test in selected}
+    hidden = sorted(name for exe, (name, _, unit_test) in executables.items() if unit_test and exe not in listed)
+    for exe, (name, where, unit_test) in sorted(executables.items()):
+        if exe in running or any(name == test.get("name") for test in selected):
+            continue
+        if named in (exe.name, name):
+            own = True
+        elif not unit_test or exe in listed or (where != here and here not in where.parents):
+            continue
+        selected.append(_found(exe, name, where))
+        running.add(exe)
+    for exe in sorted(cache.glob(f"bin/*/{named}")):
+        if exe.resolve() not in running and not any(named == test.get("name") for test in selected):
+            selected.append(_found(exe.resolve(), named, exe.parent))
+            running.add(exe.resolve())
+            own = True
+    filters = sorted(
+        str(file)
+        for directory in dict.fromkeys((cache, cache.resolve().parent))
+        for file in (directory / name for name in _LIST_FILTERS)
+        if file.exists()
+    )
+    if filters:
+        return selected, f"{', '.join(filters)} can leave registered tests out of CTest's list, so the list is not known to be whole"
+    if hidden:
+        return selected, (
+            f"CTest in {cache.name} does not list {', '.join(hidden)}, which register_fprime_ut created, so its "
+            "list is not known to be whole"
+        )
     if own:
         return selected, ""
     if undecided:
@@ -243,7 +322,7 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
         )
     return selected, (
         f"no unit test of this module's own is registered in {cache.name} (in the module directory, or in a "
-        f"directory below it with no module, library or implementation registered on the way down, or as {named})"
+        f"directory below it in which nothing but unit tests is built on the way down, or as {named})"
     )
 
 
@@ -369,7 +448,7 @@ def judge(module: Path, cache: Path):
     if unproven:
         return [], "; ".join(sorted(unproven)), ""
     if no_own:
-        return [], f"{no_own}, so no leak check counts for it ({len(tests)} other test(s) ran clean)", ""
+        return [], f"{no_own}, so no leak check counts for it ({len(tests)} test(s) ran clean)", ""
     names = ", ".join(sorted(str(test["name"]) for test in tests))
     return [], None, f"{len(tests)} unit test executable(s) rebuilt and run directly, clean under LeakSanitizer: {names}"
 
