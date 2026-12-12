@@ -27,30 +27,47 @@ _TOTAL_RE = re.compile(r"^TOTAL\b[^\n]*$", re.MULTILINE)
 _TOTAL_FULL_RE = re.compile(r"TOTAL\s+(\d+)\s+(\d+)\s+(\d+)%\s*")
 
 
-def line_percent_txt(text: str):
-    """Line percentage from gcovr text output: the ``--txt`` table's ``TOTAL lines exec cover%``
-    row (exact ratio) or a ``--print-summary`` ``lines: 98.7% (...)`` line.  None when nothing
-    was measured: no such row, more than one, a row that is not exactly of that form, no lines
-    counted, more lines run than there are, or a percentage that is not the one its counts give."""
-    rows = _TOTAL_RE.findall(text) or _LINES_RE.findall(text)
-    if len(rows) != 1:
+def _total_row(row: str):
+    """``(run, lines)`` of a ``TOTAL lines exec cover%`` row; None when it is not usable."""
+    total = _TOTAL_FULL_RE.fullmatch(row)
+    if not total:
         return None
-    total = _TOTAL_FULL_RE.fullmatch(rows[0])
-    if total:
-        lines, run, shown = (int(group) for group in total.groups())
-        if not 0 < lines >= run or abs(100.0 * run / lines - shown) > 1.0:
-            return None
-        return round(100.0 * run / lines, 2)
-    match = _LINES_FULL_RE.fullmatch(rows[0])
-    if not match:
+    lines, run, shown = (int(group) for group in total.groups())
+    if not 0 < lines >= run or abs(100.0 * run / lines - shown) > 1.0:
+        return None
+    return run, lines
+
+
+def _lines_row(row: str):
+    """``(run, lines)`` of a ``lines: 98.7% (run out of lines)`` row; None when it is not
+    usable.  A row giving a percentage with no counts is not usable: nothing shows that a
+    line was measured."""
+    match = _LINES_FULL_RE.fullmatch(row)
+    if not match or match.group(2) is None:
         return None
     shown = _percent(float(match.group(1)))
-    if match.group(2) is None:
-        return shown
     run, lines = int(match.group(2)), int(match.group(3))
     if shown is None or not 0 < lines >= run or abs(100.0 * run / lines - shown) > 0.1:
         return None  # "lines: 0.0% (0 out of 0)", "lines: 95.0% (0 out of 10)": nothing usable was measured
-    return shown
+    return run, lines
+
+
+def line_percent_txt(text: str):
+    """Line percentage from gcovr text output: the ``--txt`` table's ``TOTAL lines exec cover%``
+    row (exact ratio) or a ``--print-summary`` ``lines: 98.7% (run out of lines)`` line.  None when nothing was measured: no such row, more than one of a kind, a row
+    that is not exactly of that form, a percentage with no counts, no lines counted, more lines
+    run than there are, a percentage that is not the one its counts give, or a ``TOTAL`` row
+    and a ``lines:`` row whose counts differ."""
+    totals, lines = _TOTAL_RE.findall(text), _LINES_RE.findall(text)
+    if len(totals) > 1 or len(lines) > 1 or not (totals or lines):
+        return None
+    counts = [_total_row(row) for row in totals] + [_lines_row(row) for row in lines]
+    if None in counts or len(set(counts)) != 1:
+        return None
+    if not totals:  # the percentage as gcovr printed it; `_lines_row` checked it against the counts
+        return float(_LINES_FULL_RE.fullmatch(lines[0]).group(1))
+    run, measured = counts[0]
+    return round(100.0 * run / measured, 2)
 
 
 def _count(value):
@@ -66,21 +83,21 @@ def _percent(value):
 
 
 def line_percent(doc):
-    """Line percentage of a gcovr ``--json-summary`` document; None when it measured nothing:
-    not an object, no lines counted, or counts that cannot be (text, negative, more lines
-    covered than there are)."""
+    """Line percentage of a gcovr ``--json-summary`` document, from its counts; None when it
+    measured nothing: not an object, no ``line_total`` and ``line_covered`` counts (a bare
+    ``line_percent`` shows no measured line), no lines counted, counts that cannot be (text,
+    negative, more lines covered than there are), or a ``line_percent`` that is not the one
+    the counts give."""
     if not isinstance(doc, dict):
         return None
-    if "line_total" in doc or "line_covered" in doc:
-        total, covered = _count(doc.get("line_total")), _count(doc.get("line_covered"))
-        if not total or covered is None or covered > total:
+    total, covered = _count(doc.get("line_total")), _count(doc.get("line_covered"))
+    if not total or covered is None or covered > total:
+        return None
+    if "line_percent" in doc:
+        shown = _percent(doc.get("line_percent"))
+        if shown is None or abs(100.0 * covered / total - shown) > 0.1:
             return None
-        if "line_percent" in doc:  # a percentage that is not the one the counts give
-            shown = _percent(doc.get("line_percent"))
-            if shown is None or abs(100.0 * covered / total - shown) > 0.1:
-                return None
-        return round(100.0 * covered / total, 2)
-    return _percent(doc.get("line_percent"))
+    return round(100.0 * covered / total, 2)
 
 
 _TOOL_ERROR_RE = re.compile(

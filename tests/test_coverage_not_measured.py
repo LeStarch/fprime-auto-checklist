@@ -129,7 +129,6 @@ def test_a_print_summary_of_zero_lines_is_not_measured(tmp_path):
     assert cov.line_percent_txt("lines: 100.0% (0 out of 0)\nbranches: 50.0% (1 out of 2)\n") is None
     assert cov.line_percent_txt("lines: 0.0% (0 out of 12)\n") == 0.0  # measured, and nothing ran
     assert cov.line_percent_txt("lines: 98.7% (76 out of 77)\n") == 98.7
-    assert cov.line_percent_txt("lines: 98.7%\n") == 98.7
     records = tmp_path / "records.jsonl"
     summary = tmp_path / "summary.txt"
     for text, code in (("lines: 0.0% (0 out of 0)\n", 0), ("lines: 0.0% (0 out of 12)\n", 1)):
@@ -181,8 +180,8 @@ def test_a_well_formed_json_summary_is_still_judged(tmp_path):
         ('{"line_total":10,"line_covered":10}', 0),
         ('{"line_total":10,"line_covered":1}', 1),
         ('{"line_total":10,"line_covered":0}', 1),
-        ('{"line_percent":12.5}', 1),
-        ('{"line_percent":100}', 0),
+        ('{"line_total":8,"line_covered":1,"line_percent":12.5}', 1),
+        ('{"line_total":8,"line_covered":8,"line_percent":100}', 0),
     ):
         summary.write_text(text)
         assert (
@@ -257,7 +256,56 @@ def test_a_missing_summary_file_is_not_measured(tmp_path):
 
 def test_well_formed_text_summaries_are_still_judged():
     assert cov.line_percent_txt("lines: 95.0% (95 out of 100)\n") == 95.0
-    assert cov.line_percent_txt("lines: 98.7%\n") == 98.7
     assert cov.line_percent_txt("lines: 0.0% (0 out of 12)\n") == 0.0
     assert cov.line_percent_txt("lines: 33.3% (1 out of 3)\nbranches: 1.0% (1 out of 100)\n") == 33.3
     assert cov.line_percent_txt("File  Lines Exec Cover\nTOTAL 3 1 33%\n") == 33.33
+
+
+# Review round 5, row 9: a percentage with no counts, and two rows that disagree.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "lines: 95.0%\n",
+        "lines: 100%\nbranches: 50.0% (1 out of 2)\n",
+        "TOTAL 1 1 100%\nlines: 0.0% (0 out of 5)\n",
+        "TOTAL 5 5 100%\nlines: 0.0% (0 out of 5)\n",
+        "TOTAL 10 9 90%\nlines: 90.0% (90 out of 100)\n",
+        "TOTAL 10 9 90%\nlines: 90.0%\n",
+        "TOTAL 10 9 90%\nlines: 90.0% (9 out of 10)\nlines: 90.0% (9 out of 10)\n",
+        "TOTAL 10 9 90%\nlines: junk\n",
+    ],
+)
+def test_a_text_summary_without_counts_or_with_rows_that_disagree_is_not_measured(tmp_path, text):
+    assert cov.line_percent_txt(text) is None
+    summary = tmp_path / "summary.txt"
+    summary.write_text(text)
+    records = tmp_path / "records.jsonl"
+    cov.main(["--module", str(tmp_path), "--summary-txt", str(summary), "--json-output", str(records)])
+    assert json.loads(records.read_text().splitlines()[-1])["status"] == "skip"
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {"line_percent": 95},
+        {"line_percent": 100.0},
+        {"line_percent": 95, "line_total": 10},
+        {"line_percent": 95, "line_covered": 10},
+        {"line_percent": 95, "branch_total": 4, "branch_covered": 4},
+    ],
+)
+def test_a_json_summary_without_counts_is_not_measured(tmp_path, doc):
+    assert cov.line_percent(doc) is None
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps(doc))
+    records = tmp_path / "records.jsonl"
+    cov.main(["--module", str(tmp_path), "--summary-json", str(summary), "--json-output", str(records)])
+    assert json.loads(records.read_text().splitlines()[-1])["status"] == "skip"
+
+
+def test_summaries_whose_rows_agree_are_still_judged():
+    assert cov.line_percent_txt("TOTAL 10 9 90%\nlines: 90.0% (9 out of 10)\n") == 90.0
+    assert cov.line_percent_txt("TOTAL 226 223 98%\n") == 98.67
+    assert cov.line_percent_txt("lines: 98.7% (223 out of 226)\nbranches: 91.8%\n") == 98.7
+    assert cov.line_percent({"line_total": 10, "line_covered": 9, "line_percent": 90.0}) == 90.0
+    assert cov.line_percent({"line_total": 10, "line_covered": 9}) == 90.0
