@@ -9,18 +9,19 @@ mentions "priority" (a container-specific knob such as
 "priority").  Exits non-zero listing every container when no such knob
 exists.
 
-A container the component never requests or sends is exempt when its FPP
-declaration carries a reasoned suppression on the comment line above it::
+A container whose FPP declaration carries a reasoned suppression on the comment line above it
+is not reported and not passed either: the row is left to a reviewer, with the suppression and
+its reason as the evidence::
 
     # NOLINTNEXTLINE(fprime-dp-priority-configurable): never produced; FPP requires a container with a record
     product container Dummy default priority 0
 
-The reason is required (10 characters or more, holding three different words).  A suppression without one,
-or on a container the C++ requests, gets or receives, is reported.  So is one in a component
-whose C++ holds a token paste (``##``) anywhere: a macro can then build the call without the
-container's name appearing whole.  A suppression covers the
-container of the component it is written in: a container of the same name in another component of the
-module needs its own.
+Whether the component really never produces the container cannot be proved from its text (a
+macro, an included file or a helper elsewhere can make the call), so the tool does not try.
+The reason is required (10 characters or more, holding three different words); a suppression
+without one is reported with the container.  A suppression covers the container of the
+component it is written in: a container of the same name in another component of the module
+needs its own.
 
 Note: F´ ships ``Svc.DpCatalog``/``Svc.DpManager`` style deployments where
 priority is managed centrally; use ``--assume-managed`` to pass modules
@@ -29,24 +30,13 @@ that only rely on the framework-level mechanism.
 
 import re
 import sys
-from typing import Optional
 
 from ._fpp import DP_PRIORITY_SUPPRESSION, load_module_model
 from ._report import finish, make_parser
-from ._sources import impl_sources
 
 MIN_REASON = 10
 MIN_WORDS = 3
-# Comment, raw string, string or character literal: whichever starts first, so a ``//`` inside a
-# string is not a comment and a quote inside a comment opens no string.
-_NOT_CODE_RE = re.compile(
-    r"//(?:[^\\\n]|\\.|\\\n)*"
-    r"|/\*.*?(?:\*/|\Z)"
-    r'|\bR"([^()\\\s]{0,16})\(.*?(?:\)\1"|\Z)'
-    r'|"(?:[^"\\\n]|\\.|\\\n)*"?'
-    r"|(?<![0-9A-Za-z_])'(?:[^'\\\n]|\\.)+'",
-    re.DOTALL,
-)
+REVIEW_RULE = "CL-9"
 _FORM = f"# NOLINTNEXTLINE({DP_PRIORITY_SUPPRESSION}): <reason>"
 
 
@@ -55,52 +45,6 @@ def reasoned(reason: str) -> bool:
     two letters or more."""
     words = {word.lower() for word in re.findall(r"[A-Za-z]{2,}", reason)}
     return len(reason) >= MIN_REASON and len(words) >= MIN_WORDS
-
-
-def _code(text: str) -> str:
-    """The C++ text with comments and string/character literals blanked, lines kept."""
-    kept = []
-    i = 0
-    for match in _NOT_CODE_RE.finditer(text):
-        kept.append(text[i : match.start()])
-        kept.append(re.sub(r"[^\n]", " ", match.group(0)))
-        i = match.end()
-    kept.append(text[i:])
-    return "".join(kept)
-
-
-def container_use(name: str, module) -> Optional[str]:
-    """``file:line`` of the first place the component's C++ requests, gets or receives the
-    container (the generated ``dpRequest_``/``dpGet_``/``dpRecv_`` functions, or its
-    ``ContainerId``/``ContainerPriority`` constant), or None."""
-    used = re.compile(
-        rf"\b(?:dpRequest|dpGet|dpRecv)_{re.escape(name)}\b"
-        rf"|\bContainer(?:Id|Priority)\s*::\s*{re.escape(name)}\b"
-    )
-    for path in impl_sources(module):
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for number, line in enumerate(_code(text).splitlines(), 1):
-            if used.search(line):
-                return f"{path.name}:{number}"
-    return None
-
-
-def token_paste(module) -> Optional[str]:
-    """``file:line`` of the first ``##`` in the component's C++, or None.  A macro that pastes
-    tokens can spell ``dpRequest_<Container>`` without the name appearing whole, so with one
-    present the search for uses of a container proves nothing."""
-    for path in impl_sources(module):
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return f"{path.name} (cannot be read)"
-        for number, line in enumerate(_code(text).splitlines(), 1):
-            if "##" in line:
-                return f"{path.name}:{number}"
-    return None
 
 
 def main(argv=None) -> int:
@@ -129,35 +73,29 @@ def main(argv=None) -> int:
         arg.lower() == "priority" for arg in model.command_args
     )
     failures = []
-    exempt = []
+    suppressed = []
     if skipped_reason is None and not generic_knob:
         several = len({container.component for container in model.containers}) > 1
         for container in model.containers:
             where = f" of component {container.component}" if several else ""
+            reason = container.priority_suppression
+            if reason is not None and reasoned(reason):
+                suppressed.append(
+                    f"container '{container.name}'{where} has no priority command or parameter and is suppressed in "
+                    f"FPP: `# NOLINTNEXTLINE({DP_PRIORITY_SUPPRESSION}): {reason}`"
+                )
+                continue
             problem = (
                 f"container '{container.name}'{where} priority is not configurable: no command, command "
                 f"argument or parameter mentioning 'priority' found"
             )
-            reason = container.priority_suppression
             if reason is not None:
-                use = container_use(container.name, args.module)
-                if not reasoned(reason):
-                    problem += f"; its suppression gives no reason and is not honored (accepted form: {_FORM})"
-                elif use is not None:
-                    problem += f"; its suppression is not honored because the component uses the container at {use}"
-                elif (paste := token_paste(args.module)) is not None:
-                    problem += (
-                        f"; its suppression is not honored because the component pastes tokens (##) at {paste}, "
-                        "so a use of the container cannot be ruled out"
-                    )
-                else:
-                    exempt.append(f"container '{container.name}' exempt, suppressed in FPP ({reason})")
-                    continue
+                problem += f"; its suppression gives no reason and is not honored (accepted form: {_FORM})"
             failures.append(problem)
 
     detail = f"{len(model.containers)} container(s) checked against {len(knobs)} command(s)/parameter(s)"
-    if exempt:
-        detail += "; " + "; ".join(exempt)
+    # With an unsuppressed container the row is a failure whatever a reviewer says of the others.
+    review = "; ".join(suppressed) if suppressed and not failures else None
     return finish(
         check_id="I3",
         name="Data product priorities configurable",
@@ -166,6 +104,8 @@ def main(argv=None) -> int:
         failures=failures,
         skipped_reason=skipped_reason,
         detail=detail,
+        review=review,
+        review_rule=REVIEW_RULE,
         json_output=args.json_output,
     )
 

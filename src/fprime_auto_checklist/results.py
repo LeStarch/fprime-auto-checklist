@@ -90,6 +90,11 @@ def _check_outcome(ev: Evidence, records: Dict[str, dict]) -> tuple:
         if _NOT_APPLICABLE.search(reason):
             return NA, [f"{ev.ref}: {reason}"]
         return UNCHECKED, [f"{ev.ref} not run: {reason}"]
+    if status == "review":
+        rule = str(record.get("review_rule") or "")
+        return REVIEW, [f"{rule}: {REVIEW_RULES[rule]}", f"{ev.ref}: {record.get('detail')}"]
+    if status != "fail":  # a status this function does not know is never a YES or a NO
+        return UNCHECKED, [f"{ev.ref}: status {status!r} not understood"]
     failures = [str(f) for f in record.get("failures") or []]
     if ev.pattern:
         rx = re.compile(ev.pattern, re.IGNORECASE)

@@ -110,6 +110,10 @@ def _rule_of(verdict: Verdict) -> Optional[str]:
     for ev in verdict.item.evidence:
         if ev.kind in ("review", "human"):
             return ev.ref
+    for note in verdict.notes:  # a check that left its item to a reviewer names the rule in its note
+        rule = note.split(":", 1)[0]
+        if rule in REVIEW_RULES:
+            return rule
     return None
 
 

@@ -103,6 +103,13 @@ REVIEW_RULES = {
         "imposed on the requirements table. R1-R6 (traceability of ports, commands, events, "
         "telemetry and parameters to requirements) and R8 (1.7) remain tool-checked."
     ),
+    "CL-9": (
+        "Suppressed data product container (3.12): a container with no priority command or "
+        "parameter carries an FPP suppression. Confirm from the component's C++, its "
+        "macros and every file it includes that the container is never requested, got or "
+        "sent (dpRequest_<Name>, dpGet_<Name>, dpSend with it) and that the stated reason "
+        "holds; YES only then, otherwise NO."
+    ),
     "HW-RUN": (
         "Run the flight deployment that instantiates this component on the target "
         "hardware and record platform, deployment, commit, date, result and tester in "

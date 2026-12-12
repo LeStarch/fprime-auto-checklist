@@ -5,7 +5,8 @@ Every check script:
     * takes ``--module <dir>`` (the module directory to check),
     * prints one line per problem, prefixed with ``FAIL:``,
     * prints a final ``PASS``/``FAIL`` summary line,
-    * exits 0 on pass, 1 on failures, 2 on usage/environment errors,
+    * exits 0 on pass, 1 on failures or when the item is left to a reviewer, 2 on
+      usage/environment errors,
     * optionally appends a machine-readable record to ``--json-output``
       (JSON-Lines) so ``run_checks.py`` can aggregate results.
 """
@@ -50,8 +51,13 @@ def finish(
     skipped_reason: Optional[str] = None,
     detail: str = "",
     json_output: Optional[Path] = None,
+    review: Optional[str] = None,
+    review_rule: Optional[str] = None,
 ) -> int:
-    """Print the report, optionally record JSON, and return the exit code."""
+    """Print the report, optionally record JSON, and return the exit code.
+
+    ``review`` (the evidence, with no failure and no skip) leaves the item to a reviewer under
+    the review rule ``review_rule``: the check neither passes nor fails it."""
     module_label = str(module)
     if skipped_reason is not None:
         status = "skip"
@@ -61,6 +67,9 @@ def finish(
         for failure in failures:
             print(f"FAIL [{check_id}] {module_label}: {failure}")
         print(f"FAIL [{check_id}] {name}: {module_label}: {len(failures)} problem(s) found")
+    elif review is not None:
+        status = "review"
+        print(f"REVIEW [{check_id}] {name}: {module_label}: {review}")
     else:
         status = "pass"
         print(f"PASS [{check_id}] {name}: {module_label}{f' ({detail})' if detail else ''}")
@@ -75,11 +84,14 @@ def finish(
             "failures": failures,
             "detail": skipped_reason if skipped_reason is not None else detail,
         }
+        if status == "review":
+            record["detail"] = review
+            record["review_rule"] = review_rule
         json_output.parent.mkdir(parents=True, exist_ok=True)
         with json_output.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record) + "\n")
 
-    return 1 if status == "fail" else 0
+    return 0 if status in ("pass", "skip") else 1
 
 
 def die(message: str) -> int:

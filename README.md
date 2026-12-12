@@ -139,9 +139,8 @@ hides `NOLINT` from clang-tidy through a VFS overlay and applies the
 suppressions itself; the sources are not modified.
 
 FPP has one suppression, for item 3.12 (I3, data product priority
-configurable).  A container the component never requests or sends is exempt
-when the comment line above its declaration (above its `@` annotation, if it
-has one) reads:
+configurable).  It is written on the comment line above the container's
+declaration (above its `@` annotation, if it has one):
 
 ```
 # NOLINTNEXTLINE(fprime-dp-priority-configurable): never produced; FPP requires a container when a record is declared
@@ -151,13 +150,14 @@ product container Dummy default priority 0
 
 The same rules apply: exact name, reason of 10 characters or more; here the
 reason must also hold three different words of two letters or more.  It covers
-only the container declared directly below, and the row's note quotes the
-reason.  A suppression without a reason is not honored and is reported with
-the container, as is one on a container the component's C++ uses
-(`dpRequest_<Name>`, `dpGet_<Name>`, `dpRecv_<Name>_handler`,
-`ContainerId::<Name>`, `ContainerPriority::<Name>`), or in a component whose
-C++ (tests aside) holds a token paste (`##`) anywhere: a macro can then build
-the call without the container's name appearing whole.
+only the container declared directly below.  A suppression never makes the
+row YES: the tool cannot prove from text that a container is not used (a
+macro, an included file or a helper elsewhere can request it), so a
+suppressed container makes 3.12 a REVIEW row under rule `CL-9`, with the
+suppression line and its reason quoted, for a reviewer to settle with
+`decide`.  A container without a suppression, or with one that gives no
+reason, is reported (NO) as before, and is reported even when another
+container of the component is suppressed.
 
 Convergence with CodeQL is tested three ways: `tests/test_convergence.py` runs
 every vendored CodeQL fixture (`codeql/fprime-queries-tests/*/test.cpp`)
