@@ -345,8 +345,8 @@ public:
     const BuiltinType *Used = nullptr;
     if (!usesBasicInt(T, SM, Used, 0))
       return;
-    // `auto` takes the declared type of its initializer: `auto fuel = cond ? 1 : fuelParam` with
-    // a U64 `fuelParam` is a U64, although the conversions leave only `unsigned long` to deduce.
+    // `auto` takes the declared type of its initializer: `auto fuel = this->fuelGet()` with a
+    // U64 `fuelGet` is a U64, although only `unsigned long` is left to deduce.
     if (const auto *V = dyn_cast<VarDecl>(D); V && V->getInit() && V->getType()->getContainedAutoType())
       if (declaredAs(V->getInit(), plain(V->getType(), *Ctx), SM, 0))
         return;
@@ -421,9 +421,10 @@ private:
   static QualType plain(QualType T, ASTContext &C) {
     return C.getCanonicalType(T.getNonReferenceType()).getUnqualifiedType();
   }
-  // Is E, or an operand its value is taken from (a conditional's arms, an arithmetic operand,
-  // through parentheses and implicit conversions), declared with a type that is not a basic
-  // integer and is the very type `Deduced`?  A promoted operand (`U8 + 1` is an `int`) is not.
+  // Is the initializer E, as written, an expression whose own type is the sized typedef `Deduced`
+  // (a call, member, cast or variable declared with it), or a conditional whose two arms both
+  // are?  Nothing is inferred from the operands of an arithmetic operator: `fuel * sizeof(n)`
+  // is whatever the conversions make it, as `sizeof(n)` alone is.
   bool declaredAs(const Expr *E, QualType Deduced, const SourceManager &SM, unsigned Depth) const {
     if (!E || Depth > 16)
       return false;
@@ -431,18 +432,9 @@ private:
     if (const auto *EWC = dyn_cast<ExprWithCleanups>(E))
       return declaredAs(EWC->getSubExpr(), Deduced, SM, Depth + 1);
     if (const auto *CO = dyn_cast<ConditionalOperator>(E))
-      return declaredAs(CO->getTrueExpr(), Deduced, SM, Depth + 1) || declaredAs(CO->getFalseExpr(), Deduced, SM, Depth + 1);
-    if (const auto *B = dyn_cast<BinaryOperator>(E)) {
-      if (B->isComparisonOp() || B->isLogicalOp() || B->isShiftOp() || B->getOpcode() == BO_Comma)
-        return false;
-      return declaredAs(B->getLHS(), Deduced, SM, Depth + 1) || declaredAs(B->getRHS(), Deduced, SM, Depth + 1);
-    }
-    if (const auto *U = dyn_cast<UnaryOperator>(E)) {
-      if (U->getOpcode() != UO_Plus && U->getOpcode() != UO_Minus && U->getOpcode() != UO_Not)
-        return false;
-      return declaredAs(U->getSubExpr(), Deduced, SM, Depth + 1);
-    }
-    if (isa<IntegerLiteral>(E) || isa<CharacterLiteral>(E))
+      return declaredAs(CO->getTrueExpr(), Deduced, SM, Depth + 1) && declaredAs(CO->getFalseExpr(), Deduced, SM, Depth + 1);
+    if (isa<BinaryOperator>(E) || isa<UnaryOperator>(E) || isa<IntegerLiteral>(E) || isa<CharacterLiteral>(E) ||
+        isa<UnaryExprOrTypeTraitExpr>(E))
       return false;
     const BuiltinType *Used = nullptr;
     return plain(E->getType(), *Ctx) == Deduced && !usesBasicInt(E->getType(), SM, Used, 0);
