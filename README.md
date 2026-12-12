@@ -374,11 +374,29 @@ read.  It looks for an instance whose type is the module's component.  Types
 are compared by fully-qualified name, so `A.Foo` is never taken for `B.Foo`.
 A component's `state machine instance` is not a component instance.
 
+FPP is read with the FPP parser itself, not by pattern: `fpp-syntax -a` (with
+`-e` for a file that has an `include`) is run on every file and its syntax
+tree is walked.  `fpp-syntax` must be on `PATH` or beside the Python
+interpreter, and must be the version the F Prime checkout pins
+(`fprime-fpp==<version>` in its `requirements.txt`; installing that file
+provides it).  When it is missing, is another version, the checkout pins none,
+or a file does not parse, no deployment is decided: the item is UNCHECKED,
+never YES or NO, and the note says why.  The walk knows a fixed set of tree
+nodes.  At module level: modules, components, component instances,
+topologies, and the definitions that cannot name an instance or topology
+(constants, types, ports, interfaces, state machines, `locate`, `system`).  In a
+topology: `instance`, `import`, `implements`, connection graphs, telemetry
+packet sets and topology ports.  Any other node at module level in any file
+read (for example `module template` or `expand`) leaves every deployment read
+from those checkouts undecided; any other node in a topology walked leaves
+that deployment undecided.
+
 Names are resolved by FPP's rule.  Topologies and component instances are one
 group of names: `instance X` and `import X` both look `X` up among the two, in
 the innermost enclosing module first, then outward.  The first module that
 defines the first part of the name decides, whichever kind it is, and the rest
-of a qualified name is looked up inside it with no way back out; a component
+of a qualified name is looked up inside it with no way back out (a name with a leading dot is looked up from the top
+only); a component
 type is resolved the same way among components.  A module reopened in another
 file is the same module.  `include "file"` is replaced by the file's text
 where it stands (path relative to the including file, nested includes too), so
@@ -391,10 +409,9 @@ A deployment is decided when everything it names can be read.  It is
 undecided, and so can only leave the item UNCHECKED, when the named topology
 is not in the listed file or is defined twice; when a subtopology or instance
 it names, or the component type of an instance, cannot be resolved (not
-defined in a file read, or not written as a plain `a.b.c`); when an include
-anywhere in the files read cannot be read; when a topology walked holds
-something the reader does not know (a definition, or an `instance`/`import`
-inside a nested block); or when a name is defined more than once and the
+defined in a file read); when a file
+anywhere in the checkouts read does not parse, includes a file that cannot be
+read, or holds a node the reader does not know; or when a name is defined more than once and the
 definitions disagree.  A name defined more than once is
 evaluated once per definition: every definition uses the component, credit;
 none does, no credit, decided; some do, undecided, never a credit.

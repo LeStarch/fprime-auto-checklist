@@ -1,10 +1,15 @@
 """Which CI-built deployments instantiate a component.
 
 The deployments are those listed in ``data/ci_deployments.json``; no workflow, shell or
-CMake file is read.  For each listed deployment the tool reads its topology FPP files,
-follows ``instance`` and ``import`` statements into the subtopologies they name, and
-matches instances by the fully-qualified type of the component, resolving names through
-the enclosing modules as FPP does.
+CMake file is read.  FPP is read by the FPP compiler's own parser, never by this module:
+each ``.fpp`` file goes through ``fpp-syntax -a`` (``-e`` as well when it has an include,
+so the included text stands where the include does), and this module walks the syntax tree
+it prints.  ``fpp-syntax`` must be the ``fprime-fpp`` version the F Prime checkout pins.
+
+The walk is strict.  Every member of a translation unit, of a module and of a topology
+walked must be a kind listed below; one that is not, a file that does not parse, or a
+missing or mismatched ``fpp-syntax`` leaves every deployment read from those checkouts
+undecided -- never credited, never "not instantiated".
 
 Only the topology an entry names is walked, with the subtopologies it names.  Evidence
 is given only for a module inside an F Prime checkout (see ``framework_root``).  An
@@ -12,16 +17,12 @@ external project is read with its library submodules; a copy of F Prime inside i
 read (the framework comes from the module's checkout).
 
 Names are resolved as FPP resolves them.  Topologies and component instances share one
-name group: ``instance X`` and ``import X`` both look ``X`` up among the two kinds, in the
-innermost enclosing module first and then outward, and the first module that defines the
-first part of the name decides, whichever kind it is.  ``include "file"`` is replaced by
-the text of the file where it stands, so what the file defines takes the scope of the
-include; a file is never read on its own when it is ``.fppi`` or is included by another.
+name group, looked up in the innermost enclosing module first and then outward; the first
+module that defines the first part of the name decides, whichever kind it is.
 
 A name defined more than once is evaluated once per definition: the deployment credits
 the component when every definition does, does not when none does, and is undecided when
-they disagree.  A name that cannot be resolved, an include that cannot be read, or a
-construct this reader does not know leaves the deployment undecided.
+they disagree.  A name that cannot be resolved leaves the deployment undecided.
 """
 
 from __future__ import annotations
@@ -29,25 +30,47 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from ._fpp import _LEX_RE, strip_comments_and_strings
-
-_INCLUDE_RE = re.compile(_LEX_RE.pattern + r'''|\binclude\s*"(?P<include>[^"\n]*)"''')
 #: Directories ``fprime-util`` generates; what is in them is produced from the sources read.
 _BUILD_DIR_RE = re.compile(r"build-fprime-|build-artifacts$")
-
-_TOKEN_RE = re.compile(
-    r"\bstate\s+machine\s+instance\b"  # a component's state machine instance: not a component instance
-    r"|\b(?P<scope>module|component|interface)\s+(?P<scoped>\w+)\s*\{"
-    r"|\b(?:deployment\s+)?topology\s+(?P<topology>\w+)\s*\{"
-    r"|\binstance\s+\$?(?P<defined>\w+)\s*:\s*(?P<type>[\w.$]+)"
-    r"|\b(?P<ref>instance|import)\s+(?P<name>[\w.$]+)"
-    r"|[{}]"
+FPP_SYNTAX = "fpp-syntax"
+#: The requirements.txt line of an F Prime checkout that pins the FPP tools.
+_PIN_RE = re.compile(r"^fprime-fpp==(\S+)\s*$", re.MULTILINE)
+#: Syntax-tree nodes that define nothing a topology can name.  Their bodies are not walked.
+_OTHER_DEFINITIONS = frozenset(
+    {
+        "def abs type",
+        "def alias type",
+        "def array",
+        "def constant",
+        "def enum",
+        "def interface",
+        "def port",
+        "def state machine",
+        "def struct",
+        "def system",
+        "dictionary def alias type",
+        "dictionary def array",
+        "dictionary def constant",
+        "dictionary def enum",
+        "dictionary def struct",
+        "spec loc",
+    }
 )
-_QUALIFIED_RE = re.compile(r"\w+(\.\w+)*")
+#: Topology members that name no instance to instantiate.
+_OTHER_MEMBERS = frozenset(
+    {"spec connection graph direct", "spec connection graph pattern", "spec tlm packet set", "spec top port"}
+)
+_TOPOLOGIES = ("def topology", "def deployment topology")
+_QUALIFIED_RE = re.compile(r"\.?\w+(\.\w+)*")
+_NAME_RE = re.compile(r"\w+(\.\w+)*")
 #: What marks a directory as an F Prime checkout (all three must be there).
 FRAMEWORK_MARKERS = (".git", "cmake/FPrime.cmake", "Fw/Types")
 CATALOG = Path(__file__).resolve().parent.parent / "data" / "ci_deployments.json"
@@ -80,7 +103,7 @@ class Model:
     components: Dict[str, Set[Path]] = field(default_factory=dict)
     #: qualified names of the modules
     modules: Set[str] = field(default_factory=set)
-    #: includes that could not be read; any leaves every deployment of the model undecided
+    #: what could not be read or was not understood; any leaves every deployment undecided
     unreadable: List[str] = field(default_factory=list)
 
     def topologies(self, name: str) -> List[Topology]:
@@ -138,7 +161,7 @@ def load_catalog(path: Path = CATALOG) -> List[Deployment]:
         if any(Path(t).is_absolute() or ".." in Path(t).parts for t in topologies):
             raise ValueError(f"deployment list: {name}: topology paths must stay inside the repository")
         topology, trigger = entry.get("topology", ""), entry["trigger"]
-        if topologies and not (isinstance(topology, str) and _QUALIFIED_RE.fullmatch(topology)):
+        if topologies and not (isinstance(topology, str) and _NAME_RE.fullmatch(topology)):
             raise ValueError(f"deployment list: {name}: topology must be the qualified name of the deployment topology")
         if not (isinstance(trigger, list) and trigger and all(isinstance(t, str) and t for t in trigger)):
             raise ValueError(f"deployment list: {name}: trigger must list the events that start the workflow")
@@ -209,93 +232,177 @@ def missing_submodules(root: Path) -> List[str]:
     return [p for p in paths if not (root / p / ".git").exists()]
 
 
-def spliced(path: Path, model: Model, included: Set[Path], above: Tuple[Path, ...] = ()) -> str:
-    """The text of ``path`` with each ``include "file"`` replaced by that file's text, nested
-    includes too; a path is relative to the including file.  Files spliced are added to
-    ``included``; one that cannot be read (or includes itself) is noted in ``model.unreadable``."""
-    text = path.read_text(encoding="utf-8", errors="replace")
-
-    def splice(match) -> str:
-        if match.group("include") is None:
-            return match.group(0)
-        target = (path.parent / match.group("include")).resolve()
-        included.add(target)
-        try:
-            if target in above or target == path:
-                raise OSError("includes itself")
-            return "\n" + spliced(target, model, included, above + (path,)) + "\n"
-        except OSError:
-            model.unreadable.append(f"include {match.group('include')!r} in {path} cannot be read")
-            return "\n"
-
-    return _INCLUDE_RE.sub(splice, text)
+class Unreadable(Exception):
+    """FPP that could not be read for certain; the message says what and why."""
 
 
-def parse(text: str, path: Path, model: Model) -> None:
-    text = strip_comments_and_strings(text)
-    scopes: List[Tuple[str, str]] = []  # (kind, name); kind "" for any other brace
-    current: Optional[Topology] = None
-    for match in _TOKEN_RE.finditer(text):
-        token = match.group(0)
-        modules = tuple(n for k, n in scopes if k == "module")
-        inside = current is not None and scopes and scopes[-1][0] == "topology"
-        if token == "{":
-            scopes.append(("", ""))
-        elif token == "}":
-            if scopes and scopes.pop()[0] == "topology":
-                current = None
-        elif match.group("scope"):
-            if current is not None:
-                current.unknown.append(f"{match.group('scope')} {match.group('scoped')}")
-            scopes.append((match.group("scope"), match.group("scoped")))
-            if match.group("scope") == "component":
-                model.components.setdefault(".".join(modules + (match.group("scoped"),)), set()).add(path)
-            elif match.group("scope") == "module":
-                model.modules.add(".".join(modules + (match.group("scoped"),)))
-        elif match.group("topology"):
-            if current is not None:
-                current.unknown.append(f"topology {match.group('topology')}")
-            scopes.append(("topology", match.group("topology")))
-            if len(modules) + 1 == len(scopes):  # a topology is defined in a module, nowhere else
-                current = Topology(".".join(modules + (match.group("topology"),)), path, modules)
-                model.names.setdefault(current.name, []).append(current)
-        elif match.group("defined"):
-            # A component instance is defined in a module (or at the top of a file), nowhere else.
-            if len(modules) == len(scopes):
-                model.names.setdefault(".".join(modules + (match.group("defined"),)), []).append(
-                    Instance(match.group("type").replace("$", ""), modules)
-                )
-            elif current is not None:
-                current.unknown.append(f"instance {match.group('defined')}: defined in a topology")
-        elif match.group("ref") and inside:
-            current.refs.append((match.group("ref"), match.group("name").replace("$", "")))
-        elif current is not None:
-            current.unknown.append(" ".join(token.split()))
+Node = Tuple[str, list]  # (label, children)
 
 
-def _read(paths: List[Path], model: Model) -> None:
-    """Parse each of ``paths`` with its includes spliced in.  A ``.fpp`` that another one
-    includes is not read on its own as well: its definitions belong where it is included."""
-    included: Set[Path] = set()
-    texts: Dict[Path, str] = {}
-    for path in paths:
-        try:
-            texts[path] = spliced(path, model, included)
-        except OSError:
+def fpp_syntax(framework: Path) -> str:
+    """The ``fpp-syntax`` to read FPP with: on ``PATH`` or beside this interpreter, and of the
+    ``fprime-fpp`` version ``<framework>/requirements.txt`` pins.  ``Unreadable`` otherwise."""
+    try:
+        pin = _PIN_RE.search((framework / "requirements.txt").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        pin = None
+    if pin is None:
+        raise Unreadable(f"{framework / 'requirements.txt'} does not pin fprime-fpp, so FPP cannot be read")
+    tool = shutil.which(FPP_SYNTAX) or shutil.which(FPP_SYNTAX, path=str(Path(sys.executable).parent))
+    if tool is None:
+        raise Unreadable(f"{FPP_SYNTAX} (fprime-fpp=={pin.group(1)}) is not installed, so FPP cannot be read")
+    try:
+        banner = subprocess.run([tool, "--help"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        banner = ""
+    version = banner.split("\n", 1)[0].strip()
+    if version != f"{FPP_SYNTAX} v{pin.group(1)}":
+        raise Unreadable(
+            f"{tool} is {version or 'of unknown version'}; {framework} pins fprime-fpp=={pin.group(1)}, "
+            "so FPP cannot be read"
+        )
+    return tool
+
+
+def syntax_tree(tool: str, path: Path, expand: bool = False) -> List[Node]:
+    """The syntax tree ``fpp-syntax -a`` prints for ``path``; ``-e`` replaces includes by their text."""
+    command = [tool, "-a"] + (["-e"] if expand else []) + [str(path)]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Unreadable(f"{path} could not be parsed: {error}") from error
+    if done.returncode != 0:
+        lines = (done.stderr or done.stdout).strip().splitlines()
+        raise Unreadable(f"{path} does not parse: {lines[-1].strip() if lines else 'no message'}")
+    return tree(done.stdout)
+
+
+def tree(text: str) -> List[Node]:
+    """The nodes of an ``fpp-syntax -a`` listing: one per line, a child two columns deeper than
+    its parent.  A line more than two columns deeper than the node before it is the next line
+    of a multi-line string, and an ``@`` line is an annotation: neither is a node."""
+    roots: List[Node] = []
+    stack: List[list] = [roots]  # stack[d] receives the nodes at depth d
+    for line in text.splitlines():
+        label = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if not label or indent > 2 * (len(stack) - 1):
             continue
-    for path, text in texts.items():
-        if path not in included:
-            parse(text, path, model)
+        if indent % 2:
+            raise Unreadable(f"syntax tree line not understood: {line!r}")
+        if label.startswith("@"):
+            continue
+        node: Node = (label, [])
+        del stack[indent // 2 + 1 :]
+        stack[-1].append(node)
+        stack.append(node[1])
+    return roots
 
 
-def load(*roots: Path) -> Model:
+def _value(children: list, kind: str, what: str) -> str:
+    """The text after ``kind`` in the one child that starts with it."""
+    found = [label[len(kind) :] for label, _ in children if label.startswith(kind)]
+    if len(found) != 1 or not found[0]:
+        raise Unreadable(f"{what} without exactly one {kind.strip()!r}")
+    return found[0]
+
+
+def _includes(nodes: list) -> List[str]:
+    found = []
+    for label, children in nodes:
+        if label == "spec include":
+            found.append(_value(children, "file ", "include"))
+        found.extend(_includes(children))
+    return found
+
+
+def _define(nodes: list, modules: Tuple[str, ...], path: Path, model: Model) -> None:
+    """Record what the members ``nodes`` of a translation unit or module define.  A member of
+    a kind not listed is not skipped: it makes the model unreadable."""
+    for label, children in nodes:
+        if label == "def module":
+            name = _value(children, "ident ", "module")
+            model.modules.add(".".join(modules + (name,)))
+            _define([c for c in children if not c[0].startswith("ident ")], modules + (name,), path, model)
+        elif label == "def component":
+            name = _value(children, "ident ", "component")
+            model.components.setdefault(".".join(modules + (name,)), set()).add(path)
+        elif label == "def component instance":
+            name = _value(children, "ident ", "component instance")
+            kind = _value(children, "component qual ident ", f"instance {name}")
+            model.names.setdefault(".".join(modules + (name,)), []).append(Instance(kind, modules))
+        elif label in _TOPOLOGIES:
+            topology = Topology(".".join(modules + (_value(children, "ident ", "topology"),)), path, modules)
+            for member, parts in children:
+                if member == "spec interface instance" and len(parts) == 1 and parts[0][0].startswith("qual ident "):
+                    topology.refs.append(("instance", parts[0][0][len("qual ident ") :]))
+                elif not (member.startswith("ident ") or member == "implements" or member in _OTHER_MEMBERS):
+                    topology.unknown.append(member)
+            model.names.setdefault(topology.name, []).append(topology)
+        elif label not in _OTHER_DEFINITIONS:
+            raise Unreadable(f"{path} holds {label!r}, which this reader does not handle")
+
+
+def _nested_includes(target: Path, tool: str, included: Set[Path]) -> None:
+    """Add what ``target``, itself included, includes in turn.  A file without the word has no
+    include; one with it must parse on its own, or what it includes is not known."""
+    try:
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        raise Unreadable(f"included file {target} cannot be read") from error
+    if "include" not in text:
+        return
+    for name in _includes(syntax_tree(tool, target)):
+        inner = (target.parent / name).resolve()
+        if inner not in included:
+            included.add(inner)
+            _nested_includes(inner, tool, included)
+
+
+def _read(paths: List[Path], model: Model, tool: str) -> None:
+    """Add what ``paths`` define to ``model``.  A file another one includes is not read on its
+    own as well: its definitions belong where it is included.  Anything not read for certain
+    is noted in ``model.unreadable``."""
+
+    def one(path: Path):
+        try:
+            nodes = syntax_tree(tool, path)
+            names = _includes(nodes)
+            return (syntax_tree(tool, path, expand=True) if names else nodes), names
+        except Unreadable as error:
+            return error, []
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+        results = list(pool.map(one, paths))
+    included: Set[Path] = set()
+    for path, (nodes, names) in zip(paths, results):
+        try:
+            for name in names:
+                target = (path.parent / name).resolve()
+                if target not in included:
+                    included.add(target)
+                    _nested_includes(target, tool, included)
+        except Unreadable as error:
+            model.unreadable.append(str(error))
+    for path, (nodes, _) in zip(paths, results):
+        if path in included:
+            continue
+        try:
+            if isinstance(nodes, Unreadable):
+                raise nodes
+            _define(nodes, (), path, model)
+        except Unreadable as error:
+            model.unreadable.append(str(error))
+
+
+def load(tool: str, *roots: Path) -> Model:
     model = Model()
     paths: List[Path] = []
     for root in roots:
         for path in _fpp_files(root):
             if path.resolve() not in paths:
                 paths.append(path.resolve())
-    _read(paths, model)
+    _read(paths, model, tool)
     return model
 
 
@@ -306,6 +413,8 @@ def _resolve(name: str, scope: Tuple[str, ...], known, modules: Set[str]) -> Opt
     way back out.  ``None`` when it denotes nothing in ``known`` or is not a plain ``a.b.c``."""
     if not _QUALIFIED_RE.fullmatch(name):
         return None
+    if name.startswith("."):  # absolute: looked up from the top, nowhere else
+        return name[1:] if name[1:] in known else None
     parts = tuple(name.split("."))
     for depth in range(len(scope), -1, -1):
         head = ".".join(scope[:depth] + parts[:1])
@@ -317,10 +426,13 @@ def _resolve(name: str, scope: Tuple[str, ...], known, modules: Set[str]) -> Opt
     return None
 
 
-def component_names(module: Path) -> Dict[str, Set[Path]]:
-    """Qualified names of the components the module directory defines, with their files."""
+def component_names(module: Path, tool: str) -> Dict[str, Set[Path]]:
+    """Qualified names of the components the module directory defines, with their files.
+    ``Unreadable`` when one of its files is not read for certain."""
     model = Model()
-    _read([p.resolve() for p in sorted(module.glob("*.fpp"))], model)
+    _read([p.resolve() for p in sorted(module.glob("*.fpp"))], model, tool)
+    if model.unreadable:
+        raise Unreadable(model.unreadable[0])
     return model.components
 
 
@@ -416,8 +528,7 @@ def ci_evidence(
     qualifies) is an F Prime checkout by ``FRAMEWORK_MARKERS`` and holds the module.
     """
     evidence = Evidence()
-    components = component_names(module)
-    if not components:
+    if not any(module.glob("*.fpp")):
         return evidence
     if framework is None:
         framework = framework_root(module)
@@ -435,6 +546,14 @@ def ci_evidence(
             "so the list of CI-built deployments does not apply"
         )
         return evidence
+    try:
+        tool = fpp_syntax(framework)
+        components = component_names(module, tool)
+    except Unreadable as error:
+        evidence.unavailable.append(str(error))
+        return evidence
+    if not components:
+        return evidence
     directory = projects_dir(projects)
     models: Dict[Path, Model] = {}
     for deployment in load_catalog() if catalog is None else catalog:
@@ -450,8 +569,12 @@ def ci_evidence(
             evidence.unavailable.append(f"{deployment.name}: {missing[0]} not found in {root}")
             continue
         if root not in models:
-            models[root] = load(root, framework)
+            models[root] = load(tool, root, framework)
         model = models[root]
+        if model.unreadable:
+            more = f" (+{len(model.unreadable) - 1} more)" if len(model.unreadable) > 1 else ""
+            evidence.unavailable.append(f"{deployment.name}: {model.unreadable[0]}{more}")
+            continue
         definitions = model.topologies(deployment.topology)
         if len(definitions) != 1 or definitions[0].path not in {f.resolve() for f in files}:
             evidence.unavailable.append(

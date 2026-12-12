@@ -1,6 +1,8 @@
 """C1 (5.2) and C2 (5.3): CI evidence comes from the checked-in list of CI-built deployments."""
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -51,6 +53,15 @@ BOARD = Deployment(
 )
 CATALOG = [REF, BOARD]
 
+FPP_SYNTAX = shutil.which("fpp-syntax")
+#: e.g. "4.0.0a2": the fixture checkout pins whatever fpp-syntax the tests found.
+FPP_VERSION = (
+    subprocess.run([FPP_SYNTAX, "--help"], capture_output=True, text=True).stdout.split("\n")[0].split(" v")[-1]
+    if FPP_SYNTAX
+    else ""
+)
+needs_fpp = pytest.mark.skipif(not FPP_SYNTAX, reason="fpp-syntax (fprime-fpp) is not installed")
+
 
 def _component(root: Path, module: str, name: str) -> Path:
     directory = root / module.replace(".", "/") / name
@@ -67,6 +78,7 @@ def tree(tmp_path):
     (fprime / "cmake").mkdir()
     (fprime / "cmake" / "FPrime.cmake").write_text("")
     (fprime / "Fw" / "Types").mkdir(parents=True)
+    (fprime / "requirements.txt").write_text(f"fprime-fpp=={FPP_VERSION or '0'}\n")
     for name in ("Thing", "Other", "Ghost", "Unused", "Declared", "Twin"):
         _component(fprime, "Svc", name)
     _component(fprime, "Drv", "Flash")
@@ -167,12 +179,14 @@ def test_shipped_entries_name_their_topology_and_trigger():
 # --- 5.2 ----------------------------------------------------------------------------------------
 
 
+@needs_fpp
 def test_direct_instance_names_deployment_and_workflow(tree):
     evidence = _evidence(tree, "Svc/Other")
     assert evidence.built == ["instance Ref.other in deployment Ref, built by nasa/fprime workflow ref.yml"]
     assert evidence.hardware == []
 
 
+@needs_fpp
 def test_instance_through_imported_subtopology(tree):
     evidence = _evidence(tree, "Svc/Thing")
     assert evidence.built[0] == (
@@ -181,6 +195,7 @@ def test_instance_through_imported_subtopology(tree):
     assert len(evidence.built) == 2  # the external deployment imports it too
 
 
+@needs_fpp
 def test_escaped_instance_name(tree):
     """FPP writes a name that is also a keyword as ``$health``."""
     fprime, _ = tree
@@ -194,6 +209,7 @@ def test_escaped_instance_name(tree):
     ]
 
 
+@needs_fpp
 def test_external_deployment_names_its_repository(tree):
     evidence = _evidence(tree, "Drv/Flash")
     line = "instance Board.flash in deployment Board of acme/board, built by nasa/fprime workflow ext-board.yml"
@@ -209,11 +225,13 @@ def test_external_deployment_names_its_repository(tree):
         "Svc/Declared",  # instance defined, but the topology does not name it
     ],
 )
+@needs_fpp
 def test_not_instantiated_gives_nothing(tree, module):
     evidence = _evidence(tree, module)
     assert evidence.built == [] and evidence.hardware == [] and evidence.unavailable == []
 
 
+@needs_fpp
 def test_same_named_component_of_another_module_is_not_matched(tree):
     """``instance twin: Twin`` inside module Ref is Ref.Twin, not Svc.Twin."""
     assert _evidence(tree, "Svc/Twin").built == []
@@ -222,6 +240,7 @@ def test_same_named_component_of_another_module_is_not_matched(tree):
     ]
 
 
+@needs_fpp
 def test_component_defined_twice_is_not_matched(tree):
     """The external project defines its own Svc.Other: which one the instance means is not known."""
     fprime, projects = tree
@@ -232,6 +251,7 @@ def test_component_defined_twice_is_not_matched(tree):
     assert evidence.unavailable == ["Board: component Drv.Flash is defined in more than one place"]
 
 
+@needs_fpp
 def test_instance_defined_twice_is_not_matched(tree):
     fprime, _ = tree
     (fprime / "Ref" / "Top" / "more.fpp").write_text("module Ref {\n  instance other: Svc.Ghost base id 1\n}\n")
@@ -245,6 +265,7 @@ def test_instance_defined_twice_is_not_matched(tree):
     assert _evidence(tree, "Svc/Declared").unavailable == []
 
 
+@needs_fpp
 def test_topology_not_in_the_list_gives_nothing(tree):
     """A deployment topology in the checkout that the list does not name is not CI evidence."""
     fprime, _ = tree
@@ -258,6 +279,7 @@ def test_topology_not_in_the_list_gives_nothing(tree):
 # --- round 8 ------------------------------------------------------------------------------------
 
 
+@needs_fpp
 def test_m1_framework_named_component_outside_f_prime_is_not_credited(tree, tmp_path, monkeypatch):
     """A repository that is not F Prime defines its own Svc.Other: the list says nothing about it."""
     _, projects = tree
@@ -278,6 +300,7 @@ def test_m1_framework_named_component_outside_f_prime_is_not_credited(tree, tmp_
     assert "not inside an F Prime checkout" in c2["failures"][0]
 
 
+@needs_fpp
 @pytest.mark.parametrize("marker", [".git", "cmake/FPrime.cmake", "Fw/Types"])
 def test_m1_every_marker_is_needed(tree, marker):
     fprime, _ = tree
@@ -289,6 +312,7 @@ def test_m1_every_marker_is_needed(tree, marker):
     assert _topology.framework_root(fprime / "Svc" / "Other") == fprime.resolve()
 
 
+@needs_fpp
 def test_m1_given_repository_must_be_f_prime_and_hold_the_module(tree, tmp_path):
     fprime, projects = tree
     other = tmp_path / "t8"
@@ -299,6 +323,7 @@ def test_m1_given_repository_must_be_f_prime_and_hold_the_module(tree, tmp_path)
         assert evidence.built == [] and "is not an F Prime checkout holding" in evidence.unavailable[0]
 
 
+@needs_fpp
 def test_m2_only_the_named_topology_is_walked(tree):
     """Another topology in the listed file instantiates the component; the deployment does not."""
     _, projects = tree
@@ -311,6 +336,7 @@ def test_m2_only_the_named_topology_is_walked(tree):
     assert evidence.built == [] and evidence.hardware == [] and evidence.unavailable == []
 
 
+@needs_fpp
 def test_m2_named_topology_not_found_is_unreadable(tree):
     absent = Deployment("Ref", "nasa/fprime", ("ref.yml",), ("Ref/Top/topology.fpp",), False, topology="Ref.Other")
     elsewhere = Deployment(
@@ -322,6 +348,7 @@ def test_m2_named_topology_not_found_is_unreadable(tree):
         assert evidence.unavailable == [f"Ref: topology {deployment.topology} not found in Ref/Top/topology.fpp"]
 
 
+@needs_fpp
 def test_m2_named_topology_defined_twice_is_unreadable(tree):
     fprime, _ = tree
     (fprime / "Ref" / "Top" / "again.fpp").write_text("module Ref {\n  topology Ref {\n  }\n}\n")
@@ -329,6 +356,7 @@ def test_m2_named_topology_defined_twice_is_unreadable(tree):
     assert evidence.built == [] and evidence.unavailable == ["Ref: topology Ref.Ref is defined 2 times"]
 
 
+@needs_fpp
 def test_s2_state_machine_instance_is_not_a_component_instance(tree):
     fprime, _ = tree
     (fprime / "Ref" / "Top" / "topology.fpp").write_text(
@@ -341,6 +369,7 @@ def test_s2_state_machine_instance_is_not_a_component_instance(tree):
     assert _evidence(tree, "Svc/Ghost", catalog=[REF]).built == []
 
 
+@needs_fpp
 def test_s3_evidence_says_when_the_workflow_does_not_run_on_pull_requests(tree):
     soak = Deployment(
         "Board", "acme/board", ("soak.yml",), ("Board/Top/topology.fpp",), True, "", "", "Board.Board",
@@ -355,6 +384,7 @@ def test_s3_evidence_says_when_the_workflow_does_not_run_on_pull_requests(tree):
     assert "not run on pull requests" not in _evidence(tree, "Drv/Flash").built[0]
 
 
+@needs_fpp
 def test_s5_unreadable_import_is_not_a_no(tree):
     fprime, _ = tree
     (fprime / "Svc" / "Subtopologies" / "Sub.fpp").unlink()
@@ -365,6 +395,7 @@ def test_s5_unreadable_import_is_not_a_no(tree):
     assert len(_evidence(tree, "Svc/Other", catalog=[REF]).built) == 1
 
 
+@needs_fpp
 def test_s5_ambiguous_import_is_not_a_no(tree, monkeypatch, tmp_path):
     fprime, _ = tree
     (fprime / "Svc" / "Subtopologies" / "Again.fpp").write_text("module Sub {\n  topology Subtopology {\n  }\n}\n")
@@ -376,6 +407,7 @@ def test_s5_ambiguous_import_is_not_a_no(tree, monkeypatch, tmp_path):
     assert code == 0 and record["status"] == "skip" and "defined 2 times" in record["detail"]
 
 
+@needs_fpp
 def test_fppi_file_nothing_includes_is_not_read(tree):
     """An instance defined in a file no source includes is unknown: the deployment is undecided."""
     fprime, _ = tree
@@ -399,6 +431,7 @@ def _ref_top(tree, text, **more):
     return lambda module: _evidence(tree, module, catalog=[REF])
 
 
+@needs_fpp
 def test_n1_topology_shadows_an_outer_instance_of_the_same_name(tree):
     """The reviewer's reproducer: `instance foo` is the empty inner topology, not the outer instance."""
     run = _ref_top(
@@ -410,6 +443,7 @@ def test_n1_topology_shadows_an_outer_instance_of_the_same_name(tree):
     assert evidence.built == [] and evidence.unavailable == []  # decided: not instantiated
 
 
+@needs_fpp
 def test_n1_instance_shadows_an_outer_topology_of_the_same_name(tree):
     run = _ref_top(
         tree,
@@ -420,6 +454,7 @@ def test_n1_instance_shadows_an_outer_topology_of_the_same_name(tree):
     assert len(run("Svc/Ghost").built) == 1
 
 
+@needs_fpp
 def test_n1_same_name_as_topology_and_instance_in_one_module_is_judged_per_definition(tree):
     run = _ref_top(
         tree,
@@ -433,6 +468,7 @@ def test_n1_same_name_as_topology_and_instance_in_one_module_is_judged_per_defin
     ]
 
 
+@needs_fpp
 def test_inner_module_decides_a_qualified_name_with_no_way_back_out(tree):
     """`Sub.thing` written in Ref, where Ref.Sub exists: it is Ref.Sub.thing, never the outer Sub.thing."""
     run = _ref_top(
@@ -444,6 +480,7 @@ def test_inner_module_decides_a_qualified_name_with_no_way_back_out(tree):
     assert evidence.unavailable == ["Ref: Sub.thing, named by Ref.Ref, is not defined in a file read"]
 
 
+@needs_fpp
 def test_inner_module_decides_a_component_type_too(tree):
     """`Svc.Other` written in Ref, where Ref.Svc exists and has no Other: not the framework's Svc.Other."""
     run = _ref_top(
@@ -456,6 +493,7 @@ def test_inner_module_decides_a_component_type_too(tree):
     assert evidence.unavailable == ["Ref: component Svc.Other is not defined in a file read"]
 
 
+@needs_fpp
 def test_module_reopened_in_another_file_shadows(tree):
     fprime, _ = tree
     run = _ref_top(
@@ -467,7 +505,8 @@ def test_module_reopened_in_another_file_shadows(tree):
     assert len(run("Svc/Ghost").built) == 1
 
 
-@pytest.mark.parametrize("ref", [".Sub.thing", "Sub..thing", "Sub.thing."])
+@needs_fpp
+@pytest.mark.parametrize("ref", ["Sub..thing", "Sub.thing."])
 def test_reference_that_is_not_a_plain_qualified_name_is_undecided(tree, ref):
     run = _ref_top(tree, f"module Ref {{\n  deployment topology Ref {{\n    instance {ref}\n  }}\n}}\n")
     evidence = run("Svc/Thing")
@@ -477,6 +516,7 @@ def test_reference_that_is_not_a_plain_qualified_name_is_undecided(tree, ref):
 _N2 = 'module Ref {\n  passive component Mine {\n  }\n  include "inst.fppi"\n  deployment topology Ref {\n    instance f\n  }\n}\ninstance f: Svc.Other base id 9\n'
 
 
+@needs_fpp
 def test_n2_include_is_spliced_where_it_stands(tree):
     """The reviewer's reproducer: the included instance is Ref.f and shadows the outer f."""
     run = _ref_top(tree, _N2, inst_fppi="instance f: Ref.Mine base id 1\n")
@@ -484,21 +524,22 @@ def test_n2_include_is_spliced_where_it_stands(tree):
     assert evidence.built == [] and evidence.unavailable == []
 
 
+@needs_fpp
 def test_n2_included_instance_is_credited_in_its_real_scope(tree):
     run = _ref_top(tree, _N2, inst_fppi="instance f: Svc.Ghost base id 1\n")
     assert len(run("Svc/Ghost").built) == 1
 
 
+@needs_fpp
 def test_n2_include_that_cannot_be_read_leaves_the_deployment_undecided(tree):
     fprime, _ = tree
     run = _ref_top(tree, _N2)
     evidence = run("Svc/Other")
     assert evidence.built == []
-    assert evidence.unavailable == [
-        f"Ref: include 'inst.fppi' in {fprime / 'Ref' / 'Top' / 'topology.fpp'} cannot be read"
-    ]
+    assert len(evidence.unavailable) == 1 and "topology.fpp does not parse" in evidence.unavailable[0]
 
 
+@needs_fpp
 def test_n2_nested_include_is_relative_to_the_including_file_and_may_define_modules(tree):
     fprime, _ = tree
     (fprime / "Ref" / "Top" / "inc").mkdir()
@@ -514,6 +555,7 @@ def test_n2_nested_include_is_relative_to_the_including_file_and_may_define_modu
     assert len(run("Svc/Other").built) == 1
 
 
+@needs_fpp
 def test_n2_include_inside_a_topology_and_in_a_comment_or_string(tree):
     run = _ref_top(
         tree,
@@ -525,12 +567,14 @@ def test_n2_include_inside_a_topology_and_in_a_comment_or_string(tree):
     assert len(evidence.built) == 1 and evidence.unavailable == []
 
 
+@needs_fpp
 def test_n2_include_of_itself_is_undecided(tree):
     run = _ref_top(tree, 'module Ref {\n  include "topology.fpp"\n  deployment topology Ref {\n  }\n}\n')
     evidence = run("Svc/Other")
     assert evidence.built == [] and len(evidence.unavailable) == 1
 
 
+@needs_fpp
 def test_n2_fpp_file_another_includes_is_not_read_on_its_own(tree):
     """Read on its own, parts.fpp would define a top-level `f`; it only defines Ref.f."""
     fprime, _ = tree
@@ -539,9 +583,13 @@ def test_n2_fpp_file_another_includes_is_not_read_on_its_own(tree):
         'module Ref {\n  include "parts.fpp"\n}\nmodule Else {\n  deployment topology Ref {\n    instance f\n  }\n}\n',
         parts_fpp="instance f: Svc.Other base id 1\n",
     )
-    assert _topology.load(fprime).names.keys() >= {"Ref.f"} and "f" not in _topology.load(fprime).names
+    assert (
+        _topology.load(FPP_SYNTAX, fprime).names.keys() >= {"Ref.f"}
+        and "f" not in _topology.load(FPP_SYNTAX, fprime).names
+    )
 
 
+@needs_fpp
 def test_component_defined_in_an_include_of_the_module(tree):
     fprime, _ = tree
     (fprime / "Svc" / "Other" / "Other.fpp").write_text('module Svc {\n  include "Other.fppi"\n}\n')
@@ -557,26 +605,32 @@ def test_component_defined_in_an_include_of_the_module(tree):
         "instance other\n    module M {\n    }",
     ],
 )
+@needs_fpp
 def test_topology_holding_something_not_understood_is_undecided(tree, body):
     run = _ref_top(
         tree,
         f"module Ref {{\n  instance other: Svc.Other base id 3\n  deployment topology Ref {{\n    {body}\n  }}\n}}\n",
     )
     evidence = run("Svc/Other")
-    assert evidence.built == [] and "not understood" in evidence.unavailable[0]
+    assert evidence.built == [] and "does not parse" in evidence.unavailable[0]
 
 
+@needs_fpp
 def test_locate_specifiers_define_nothing(tree):
     fprime, _ = tree
     run = _ref_top(
         tree,
-        'locate instance other at "x.fpp"\nlocate topology T at "y.fpp"\nlocate component Svc.Other at "z.fpp"\n'
+        'locate instance other at "x.fpp"\nlocate component Svc.Other at "z.fpp"\n'
         "module Ref {\n  instance other: Svc.Other base id 3\n  deployment topology Ref {\n    instance other\n  }\n}\n",
     )
     assert len(run("Svc/Other").built) == 1
-    assert set(_topology.load(fprime).names) >= {"Ref.other"} and "other" not in _topology.load(fprime).names
+    assert (
+        set(_topology.load(FPP_SYNTAX, fprime).names) >= {"Ref.other"}
+        and "other" not in _topology.load(FPP_SYNTAX, fprime).names
+    )
 
 
+@needs_fpp
 def test_hidden_directory_is_read_and_build_directories_are_not(tree):
     fprime, _ = tree
     run = _ref_top(
@@ -591,6 +645,7 @@ def test_hidden_directory_is_read_and_build_directories_are_not(tree):
     assert run("Svc/Other").built == []  # the hidden file's Ref.foo shadows the outer foo
 
 
+@needs_fpp
 def test_instance_statement_naming_a_topology_is_followed(tree):
     fprime, _ = tree
     text = (fprime / "Ref" / "Top" / "topology.fpp").read_text()
@@ -598,6 +653,7 @@ def test_instance_statement_naming_a_topology_is_followed(tree):
     assert len(_evidence(tree, "Svc/Thing", catalog=[REF]).built) == 1
 
 
+@needs_fpp
 def test_missing_external_checkout_gives_no_evidence_and_says_so(tree):
     evidence = _evidence(tree, "Drv/Flash", projects=False)
     assert evidence.built == [] and evidence.hardware == []
@@ -605,6 +661,7 @@ def test_missing_external_checkout_gives_no_evidence_and_says_so(tree):
     assert evidence.unavailable[0].startswith("Board: no checkout of acme/board at ")
 
 
+@needs_fpp
 def test_missing_topology_file_gives_no_evidence_and_says_so(tree):
     fprime, _ = tree
     (fprime / "Ref" / "Top" / "topology.fpp").unlink()
@@ -613,6 +670,7 @@ def test_missing_topology_file_gives_no_evidence_and_says_so(tree):
     assert evidence.unavailable == [f"Ref: Ref/Top/topology.fpp not found in {fprime}"]
 
 
+@needs_fpp
 def test_nested_checkout_in_external_project_is_not_read(tree):
     """A project's own copy of F Prime (a submodule) must not define the framework's names twice."""
     fprime, projects = tree
@@ -645,6 +703,7 @@ def _library(projects, text=_SENSORS):
     return library
 
 
+@needs_fpp
 def test_library_submodule_of_external_project_is_read(tree):
     _, projects = tree
     _library(projects)
@@ -656,6 +715,7 @@ def test_library_submodule_of_external_project_is_read(tree):
     assert _evidence(tree, "Svc/Ghost", catalog=[BOARD]).unavailable == []  # read, and not there: decided
 
 
+@needs_fpp
 def test_library_submodule_not_checked_out_is_unreadable_and_named(tree):
     _, projects = tree
     library = _library(projects)
@@ -669,6 +729,7 @@ def test_library_submodule_not_checked_out_is_unreadable_and_named(tree):
     ]
 
 
+@needs_fpp
 def test_copy_of_f_prime_in_a_library_is_not_read_either(tree):
     _, projects = tree
     library = _library(projects)
@@ -685,6 +746,7 @@ def _twice(projects, second):
     (library / "Again.fpp").write_text(second)
 
 
+@needs_fpp
 def test_topology_defined_twice_no_definition_uses_it_is_decided(tree):
     _, projects = tree
     _twice(projects, "module Sensors {\n  topology Subtopology {\n  }\n}\n")
@@ -692,6 +754,7 @@ def test_topology_defined_twice_no_definition_uses_it_is_decided(tree):
     assert evidence.built == [] and evidence.unavailable == []
 
 
+@needs_fpp
 def test_topology_defined_twice_every_definition_uses_it_is_credited(tree):
     _, projects = tree
     _twice(
@@ -702,6 +765,7 @@ def test_topology_defined_twice_every_definition_uses_it_is_credited(tree):
     assert len(evidence.built) == 1 and evidence.unavailable == []
 
 
+@needs_fpp
 def test_topology_defined_twice_definitions_disagree_is_never_credited(tree):
     _, projects = tree
     _twice(projects, "module Sensors {\n  topology Subtopology {\n  }\n}\n")
@@ -712,6 +776,7 @@ def test_topology_defined_twice_definitions_disagree_is_never_credited(tree):
     ]
 
 
+@needs_fpp
 def test_instance_defined_twice_every_definition_is_the_component(tree):
     fprime, _ = tree
     (fprime / "Ref" / "Top" / "more.fpp").write_text("module Ref {\n  instance other: Svc.Other base id 9\n}\n")
@@ -719,6 +784,7 @@ def test_instance_defined_twice_every_definition_is_the_component(tree):
     assert len(evidence.built) == 1 and evidence.unavailable == []
 
 
+@needs_fpp
 def test_disagreement_does_not_hide_a_certain_credit(tree):
     """Ref.other is in doubt, but the deployment also names Sub.Subtopology, which has Thing for certain."""
     fprime, _ = tree
@@ -727,6 +793,7 @@ def test_disagreement_does_not_hide_a_certain_credit(tree):
     assert len(evidence.built) == 1 and "Sub.thing through Sub.Subtopology" in evidence.built[0]
 
 
+@needs_fpp
 def test_c1_verdicts_over_decided_and_undecided_deployments(tree, monkeypatch, tmp_path):
     """NO only when every deployment is decided; UNCHECKED when one is not; YES when any credits."""
     _, projects = tree
@@ -739,6 +806,7 @@ def test_c1_verdicts_over_decided_and_undecided_deployments(tree, monkeypatch, t
     assert code == 0 and record["status"] == "pass"  # Ref credits
 
 
+@needs_fpp
 def test_s1_module_in_a_projects_copy_of_f_prime(tree, tmp_path):
     """MyProj/lib/fprime/Svc/Other: the framework is lib/fprime (nearest markers), not MyProj."""
     fprime, projects = tree
@@ -751,6 +819,7 @@ def test_s1_module_in_a_projects_copy_of_f_prime(tree, tmp_path):
     assert len(_topology.ci_evidence(None, inner / "Svc" / "Other", projects, CATALOG).built) == 1
 
 
+@needs_fpp
 def test_projects_directory_from_environment(tree, monkeypatch):
     fprime, projects = tree
     monkeypatch.setenv(_topology.PROJECTS_ENV, str(projects))
@@ -772,6 +841,7 @@ def _run(check, tree, module, monkeypatch, tmp_path, projects=True, catalog=None
     return code, json.loads(out.read_text().splitlines()[-1])
 
 
+@needs_fpp
 def test_c1_passes_with_deployment_and_workflow_in_the_evidence(tree, monkeypatch, tmp_path):
     code, record = _run(check_topology_build, tree, "Svc/Thing", monkeypatch, tmp_path)
     assert code == 0 and record["status"] == "pass"
@@ -779,18 +849,21 @@ def test_c1_passes_with_deployment_and_workflow_in_the_evidence(tree, monkeypatc
     assert "(+1 more)" in record["detail"]
 
 
+@needs_fpp
 def test_c1_fails_when_every_listed_deployment_was_read(tree, monkeypatch, tmp_path):
     code, record = _run(check_topology_build, tree, "Svc/Unused", monkeypatch, tmp_path)
     assert code == 1 and record["status"] == "fail"
     assert "not instantiated in any deployment in the list of CI-built deployments" in record["failures"][0]
 
 
+@needs_fpp
 def test_c1_is_not_decided_when_a_listed_project_has_no_checkout(tree, monkeypatch, tmp_path):
     code, record = _run(check_topology_build, tree, "Drv/Flash", monkeypatch, tmp_path, projects=False)
     assert code == 0 and record["status"] == "skip"
     assert "no checkout of acme/board" in record["detail"]
 
 
+@needs_fpp
 def test_c2_passes_only_for_a_hardware_deployment(tree, monkeypatch, tmp_path):
     code, record = _run(check_hardware_run, tree, "Drv/Flash", monkeypatch, tmp_path)
     assert code == 0 and record["status"] == "pass"
@@ -800,12 +873,14 @@ def test_c2_passes_only_for_a_hardware_deployment(tree, monkeypatch, tmp_path):
     assert code == 1 and record["failures"][0].startswith("no docs/hardware-run.md")
 
 
+@needs_fpp
 def test_c2_without_the_external_checkout_is_as_before(tree, monkeypatch, tmp_path):
     code, record = _run(check_hardware_run, tree, "Drv/Flash", monkeypatch, tmp_path, projects=False)
     assert code == 1 and record["failures"][0].startswith("no docs/hardware-run.md")
     assert "CI deployments not read: Board: no checkout of acme/board" in record["failures"][0]
 
 
+@needs_fpp
 def test_c2_record_decides_when_present(tree, monkeypatch, tmp_path):
     """A failing hardware-run record is not overridden by CI evidence."""
     fprime, _ = tree
@@ -815,3 +890,262 @@ def test_c2_record_decides_when_present(tree, monkeypatch, tmp_path):
     )
     code, record = _run(check_hardware_run, tree, "Drv/Flash", monkeypatch, tmp_path)
     assert code == 1 and any("Result is 'FAIL'" in f for f in record["failures"])
+
+
+# --- round 11: FPP is read by fpp-syntax; what is not understood is never a NO or a YES ----------
+
+_GLOBAL_F = "instance f: Svc.Other base id 9\n"
+_MINE = "module Ref {\n  passive component Mine {\n  }\n"
+_TOP = "  topology Ref {\n    instance f\n  }\n}\n"
+_SHADOWED = [
+    # M1: line continuation, after each keyword
+    _MINE + "  instance f \\\n  : Ref.Mine base id 1\n" + _TOP,
+    _MINE + "  instance \\\n  f: Ref.Mine base id 1\n" + _TOP,
+    "module \\\n Ref {\n  topology \\\n f {\n  }\n  topology \\\n Ref {\n    instance \\\n f\n  }\n}\n",
+    "module Ref {\n  passive \\\n component \\\n Mine {\n  }\n  instance f: Mine base id 1\n" + _TOP,
+    # M2: escaped names
+    "module Ref {\n  topology $f {\n  }\n" + _TOP,
+    "module $Ref {\n  topology f {\n  }\n  topology $Ref {\n    instance $f\n  }\n}\n",
+    "module Ref {\n  passive component $Mine {\n  }\n  instance $f: $Mine base id 1\n" + _TOP,
+    # M4: implements
+    "interface I {\n}\nmodule Ref {\n  topology f implements I {\n  }\n" + _TOP,
+]
+
+
+@needs_fpp
+@pytest.mark.parametrize("text", _SHADOWED)
+def test_m1_m2_m4_shadowing_definition_is_seen(tree, text):
+    """The reviewer's reproducers: Ref.f shadows the outer f, however it is written."""
+    evidence = _ref_top(tree, text + _GLOBAL_F)("Svc/Other")
+    assert evidence.built == [] and evidence.unavailable == []
+
+
+@needs_fpp
+def test_m1_continued_include(tree):
+    run = _ref_top(
+        tree, _MINE + '  include \\\n "inst.fppi"\n' + _TOP + _GLOBAL_F, inst_fppi="instance f: Ref.Mine base id 1\n"
+    )
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and evidence.unavailable == []
+
+
+@needs_fpp
+@pytest.mark.parametrize(
+    "text",
+    [
+        "module template T {\n  instance f: Ref.Mine base id 1\n}\n" + _MINE + "  expand T\n" + _TOP,
+        "module Ref {\n" + _TOP + "module template Unused {\n}\n",
+    ],
+)
+def test_m3_module_template_is_never_credited(tree, text):
+    evidence = _ref_top(tree, text + _GLOBAL_F)("Svc/Other")
+    assert evidence.built == []
+    assert len(evidence.unavailable) == 1 and "which this reader does not handle" in evidence.unavailable[0]
+
+
+@needs_fpp
+def test_m3_template_anywhere_in_the_checkouts_leaves_every_deployment_undecided(tree, monkeypatch, tmp_path):
+    fprime, _ = tree
+    (fprime / "Svc" / "stray.fpp").write_text("module template T {\n}\n")
+    code, record = _run(check_topology_build, tree, "Svc/Unused", monkeypatch, tmp_path)
+    assert code == 0 and record["status"] == "skip"  # was a NO: nothing listed uses Svc.Unused
+    assert _evidence(tree, "Svc/Thing").built == []  # was a YES
+
+
+@needs_fpp
+def test_s1_absolute_name_is_looked_up_from_the_top(tree):
+    run = _ref_top(
+        tree,
+        "module Ref {\n  module Sub {\n    instance thing: .Svc.Ghost base id 1\n  }\n"
+        "  topology Ref {\n    instance .Sub.thing\n  }\n}\n",
+    )
+    assert len(run("Svc/Thing").built) == 1  # the framework's Sub.thing, not Ref.Sub.thing
+    assert run("Svc/Ghost").built == []
+
+
+@needs_fpp
+def test_file_that_does_not_parse_leaves_every_deployment_undecided(tree):
+    fprime, _ = tree
+    (fprime / "Svc" / "broken.fpp").write_text("module Ref {\n  instance f:\n")
+    evidence = _evidence(tree, "Svc/Thing")
+    assert evidence.built == []
+    assert len(evidence.unavailable) == 2 and all("broken.fpp does not parse" in u for u in evidence.unavailable)
+
+
+def _inject(monkeypatch, where):
+    """Make the parser report one construct the reader has never heard of, in every file that
+    has a topology: among the members of the first module, or of the first topology."""
+    real = _topology.syntax_tree
+
+    def find(nodes, kinds):
+        for node in nodes:
+            found = node if node[0] in kinds else find(node[1], kinds)
+            if found:
+                return found
+        return None
+
+    def patched(tool, path, expand=False):
+        nodes = real(tool, path, expand)
+        topology = find(nodes, _topology._TOPOLOGIES)
+        if topology:
+            target = topology if where == "topology" else find(nodes, ("def module",))
+            target[1].append(("def construct of a later FPP", [("ident f", [])]))
+        return nodes
+
+    monkeypatch.setattr(_topology, "syntax_tree", patched)
+
+
+@needs_fpp
+@pytest.mark.parametrize("where", ["module", "topology"])
+@pytest.mark.parametrize("module", ["Svc/Thing", "Svc/Other", "Drv/Flash", "Svc/Unused", "Svc/Ghost"])
+def test_unknown_construct_in_any_fixture_topology_is_never_a_yes_or_a_no(tree, monkeypatch, tmp_path, where, module):
+    """The invariant: input the reader does not completely understand gives UNCHECKED."""
+    _inject(monkeypatch, where)
+    evidence = _evidence(tree, module)
+    assert evidence.built == [] and evidence.hardware == [] and evidence.unavailable
+    code, record = _run(check_topology_build, tree, module, monkeypatch, tmp_path)
+    assert code == 0 and record["status"] == "skip"
+
+
+# Pure Python from here: no fpp-syntax needed.
+
+_LISTING = """def module
+  ident Ref
+  @ def component instance
+  def component
+    kind passive
+    ident Mine
+    spec event
+      ident E
+      format def component instance
+               ident f
+               component qual ident Svc.Other
+  def constant
+    ident text
+    literal string first
+                   def module
+                     ident Fake
+  def component instance
+    ident f
+    component qual ident Mine
+    base id literal int 1
+  def topology
+    ident Ref
+    implements
+      qual ident I
+    spec interface instance
+      qual ident f
+    spec connection graph direct
+      ident C
+def component instance
+  ident f
+  component qual ident Svc.Other
+"""
+
+
+def _model(listing):
+    model = _topology.Model()
+    _topology._define(_topology.tree(listing), (), Path("x.fpp"), model)
+    return model
+
+
+def test_listing_is_read_strings_and_annotations_are_not_nodes():
+    model = _model(_LISTING)
+    assert set(model.names) == {"Ref.f", "Ref.Ref", "f"} and model.modules == {"Ref"}
+    assert set(model.components) == {"Ref.Mine"}
+    assert model.names["Ref.Ref"][0].refs == [("instance", "f")] and model.names["Ref.Ref"][0].unknown == []
+    verdict, _, _ = _topology.instance_of(model, model.names["Ref.Ref"][0], {"Svc.Other": {Path("o.fpp")}})
+    assert verdict == _topology.NO
+
+
+@pytest.mark.parametrize(
+    "member",
+    ["expand\n    qual ident T", "def module template\n    ident T", "spec include\n    file x.fppi", "def anything"],
+)
+def test_unknown_member_of_a_module_is_unreadable(member):
+    with pytest.raises(_topology.Unreadable, match="does not handle"):
+        _model(_LISTING.replace("  def constant\n", f"  {member}\n  def constant\n"))
+    with pytest.raises(_topology.Unreadable, match="does not handle"):
+        _model(_LISTING + member.replace("\n    ", "\n  ") + "\n")
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        "    def component instance\n      ident g\n",
+        "    spec include\n      file x.fppi\n",
+        "    spec anything new\n",
+        "    spec interface instance\n      qual ident f\n      something more\n",
+        "    spec interface instance\n",
+    ],
+)
+def test_unknown_member_of_a_topology_is_undecided_even_beside_a_credit(member):
+    model = _model(_LISTING.replace("    implements\n", member + "    implements\n"))
+    top = model.names["Ref.Ref"][0]
+    assert top.unknown
+    for components in ({"Ref.Mine": {Path("x.fpp")}}, {"Svc.Other": {Path("o.fpp")}}):
+        assert _topology.instance_of(model, top, components)[0] == _topology.UNDECIDED
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        "def module\n",  # no name
+        "def module\n  ident A\n  ident B\n",
+        "def component instance\n  ident f\n",  # no type
+        "def module\n  ident A\n   def component\n",  # odd indentation
+    ],
+)
+def test_listing_that_is_not_as_expected_is_unreadable(listing):
+    with pytest.raises(_topology.Unreadable):
+        _model(listing)
+
+
+def _fake_tool(tmp_path, monkeypatch, body, version=None):
+    """A stand-in `fpp-syntax` on PATH: the right banner, then `body` for every parse."""
+    tool = tmp_path / "bin" / "fpp-syntax"
+    tool.parent.mkdir()
+    banner = f"fpp-syntax v{version or FPP_VERSION or '0'}"
+    tool.write_text(f'#!/bin/sh\nif [ "$1" = --help ]; then echo "{banner}"; exit 0; fi\n{body}\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:/usr/bin:/bin")
+    monkeypatch.setattr(_topology.sys, "executable", str(tool.parent / "python"))
+
+
+def _undecided(tree, monkeypatch, tmp_path, note):
+    """Neither check may say YES or NO from the list; Svc/Thing would be YES, Svc/Unused NO."""
+    for module in ("Svc/Thing", "Svc/Unused"):
+        evidence = _evidence(tree, module)
+        assert evidence.built == [] and evidence.hardware == []
+        assert len(evidence.unavailable) >= 1 and all(note in u for u in evidence.unavailable)
+        code, record = _run(check_topology_build, tree, module, monkeypatch, tmp_path)
+        assert code == 0 and record["status"] == "skip" and note in record["detail"]
+
+
+def test_fpp_syntax_missing_is_undecided(tree, monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(_topology.sys, "executable", str(tmp_path / "python"))
+    _undecided(tree, monkeypatch, tmp_path, "is not installed, so FPP cannot be read")
+
+
+def test_fpp_syntax_of_another_version_is_undecided(tree, monkeypatch, tmp_path):
+    _fake_tool(tmp_path, monkeypatch, "exit 0", version="0.0.1")
+    _undecided(tree, monkeypatch, tmp_path, "is fpp-syntax v0.0.1")
+
+
+def test_checkout_that_does_not_pin_fpp_is_undecided(tree, monkeypatch, tmp_path):
+    fprime, _ = tree
+    (fprime / "requirements.txt").write_text("fprime-fpp>=1\n")
+    _undecided(tree, monkeypatch, tmp_path, "does not pin fprime-fpp")
+    (fprime / "requirements.txt").unlink()
+    _undecided(tree, monkeypatch, tmp_path, "does not pin fprime-fpp")
+
+
+def test_fpp_syntax_that_fails_is_undecided(tree, monkeypatch, tmp_path):
+    _fake_tool(tmp_path, monkeypatch, "echo 'error: internal' >&2; exit 1")
+    _undecided(tree, monkeypatch, tmp_path, "does not parse: error: internal")
+
+
+def test_fpp_syntax_printing_a_tree_not_understood_is_undecided(tree, monkeypatch, tmp_path):
+    _fake_tool(tmp_path, monkeypatch, "echo 'def module'; echo '  ident Svc'; echo '  def novelty'")
+    _undecided(tree, monkeypatch, tmp_path, "which this reader does not handle")
