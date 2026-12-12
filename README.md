@@ -155,7 +155,9 @@ only the container declared directly below, and the row's note quotes the
 reason.  A suppression without a reason is not honored and is reported with
 the container, as is one on a container the component's C++ uses
 (`dpRequest_<Name>`, `dpGet_<Name>`, `dpRecv_<Name>_handler`,
-`ContainerId::<Name>`, `ContainerPriority::<Name>`).
+`ContainerId::<Name>`, `ContainerPriority::<Name>`), or in a component whose
+C++ (tests aside) holds a token paste (`##`) anywhere: a macro can then build
+the call without the container's name appearing whole.
 
 Convergence with CodeQL is tested three ways: `tests/test_convergence.py` runs
 every vendored CodeQL fixture (`codeql/fprime-queries-tests/*/test.cpp`)
@@ -193,7 +195,10 @@ registered with CTest.  A leak or memory error the sanitizer reports is a
 failure; a unit test that fails without one is a failure reported as a test
 failure, not a leak; a run that could not have found a leak (no test ran, or
 a test executable is not an AddressSanitizer build in every unit-test build
-cache that holds it) is UNCHECKED.  valgrind
+cache that holds it) is UNCHECKED.  So is a clean run when a `CMakeLists.txt`
+or `*.cmake` file below the module mentions `detect_leaks`, `ASAN_OPTIONS` or
+`LSAN_OPTIONS` (the note gives file and line): CMake can give a test its own
+environment, which replaces the forced one, and CMake is not parsed to tell.  valgrind
 is no longer used.
 
 `U5` (coverage) reads the `coverage/summary.txt` that
@@ -422,9 +427,15 @@ none does, no credit, decided; some do, undecided, never a credit.
 Every `.fpp` file below a checkout is read, hidden directories included,
 whether or not the build uses it; a file the build takes from outside the
 checkouts is not.  Only `.git` and the directories `fprime-util` generates
-(`build-fprime-*`, `build-artifacts`) are skipped: what is in them is produced
+(`build-fprime-*`, `build-artifacts`) are skipped, and those only when git
+tracks no file in them (`git ls-files` in the repository or submodule that
+holds the directory is empty): what is in them is then build output, produced
 from the sources already read, and reading the copies would define every name
-twice.
+twice.  A directory of such a name with a tracked file is read like any other.
+When git cannot be asked, every deployment read from that checkout is
+undecided.  A file is known by its real path: one reached both through an
+`include` and as a source (through a symbolic link, say) leaves the
+deployments undecided.
 
 A deployment of nasa/fprime is read from the checkout that holds the module.
 A deployment of an external project is read from a local checkout,

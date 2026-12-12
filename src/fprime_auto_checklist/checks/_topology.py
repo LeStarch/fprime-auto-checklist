@@ -208,19 +208,44 @@ def _has_framework_files(root: Path) -> bool:
     return (root / "cmake" / "FPrime.cmake").is_file() and (root / "Fw" / "Types").is_dir()
 
 
+class Unreadable(Exception):
+    """FPP that could not be read for certain; the message says what and why."""
+
+
 def _fpp_files(root: Path) -> List[Path]:
     """``.fpp`` files of one checkout, its library submodules and hidden directories included.
-    Skipped: ``.git``, the build directories ``fprime-util`` generates, and a copy of F Prime
-    below the root (a directory holding ``cmake/FPrime.cmake`` and ``Fw/Types``): the framework
-    is read from the module's checkout."""
+    Skipped: ``.git``, a directory named as ``fprime-util`` names its build output in which git
+    tracks no file, and a copy of F Prime below the root (a directory holding
+    ``cmake/FPrime.cmake`` and ``Fw/Types``): the framework is read from the module's checkout.
+    ``Unreadable`` when git cannot say whether such a directory is build output."""
     found: List[Path] = []
     for directory, names, files in os.walk(root):
         here = Path(directory)
         names[:] = sorted(
-            n for n in names if n != ".git" and not _BUILD_DIR_RE.match(n) and not _has_framework_files(here / n)
+            n
+            for n in names
+            if n != ".git"
+            and not (_BUILD_DIR_RE.match(n) and not _tracked(here / n))
+            and not _has_framework_files(here / n)
         )
         found.extend(here / f for f in sorted(files) if f.endswith(".fpp"))
     return found
+
+
+def _tracked(directory: Path) -> bool:
+    """Whether git tracks a file below ``directory``, in the repository or submodule holding it."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(directory), "ls-files", "--", "."], capture_output=True, text=True, timeout=120
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Unreadable(f"git could not be asked whether {directory} is build output: {error}") from error
+    if done.returncode != 0:
+        lines = done.stderr.strip().splitlines()
+        raise Unreadable(
+            f"git could not say whether {directory} is build output: {lines[-1] if lines else 'no message'}"
+        )
+    return bool(done.stdout.strip())
 
 
 def missing_submodules(root: Path) -> List[str]:
@@ -231,10 +256,6 @@ def missing_submodules(root: Path) -> List[str]:
         return []
     paths = re.findall(r"^\s*path\s*=\s*(\S+)\s*$", text, re.MULTILINE)
     return [p for p in paths if not (root / p / ".git").exists()]
-
-
-class Unreadable(Exception):
-    """FPP that could not be read for certain; the message says what and why."""
 
 
 Node = Tuple[str, list]  # (label, children)
@@ -404,9 +425,9 @@ def _read(paths: List[Path], model: Model, tool: str) -> None:
         except Unreadable as error:
             model.unreadable.append(str(error))
     for path, (nodes, _) in zip(paths, results):
-        if path in included:
-            continue
         try:
+            if path in included:  # e.g. through a symbolic link named .fpp
+                raise Unreadable(f"{path} is included by another file and is also a source read on its own")
             if isinstance(nodes, Unreadable):
                 raise nodes
             _define(nodes, (), path, model)
@@ -418,7 +439,12 @@ def load(tool: str, *roots: Path) -> Model:
     model = Model()
     paths: List[Path] = []
     for root in roots:
-        for path in _fpp_files(root):
+        try:
+            files = _fpp_files(root)
+        except Unreadable as error:
+            model.unreadable.append(str(error))
+            continue
+        for path in files:
             if path.resolve() not in paths:
                 paths.append(path.resolve())
     _read(paths, model, tool)

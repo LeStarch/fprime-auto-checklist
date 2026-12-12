@@ -633,6 +633,8 @@ def test_hidden_directory_is_read_and_build_directories_are_not(tree):
     run = _ref_top(
         tree, "module Ref {\n  deployment topology Ref {\n    instance foo\n  }\n}\ninstance foo: Svc.Other base id 1\n"
     )
+    (fprime / ".git").rmdir()
+    subprocess.run(["git", "init", "-q", str(fprime)], check=True)
     for name in ("build-fprime-automatic-native", "build-artifacts", ".git"):
         (fprime / name / "x").mkdir(parents=True, exist_ok=True)
         (fprime / name / "x" / "shadow.fpp").write_text("module Ref {\n  instance foo: Svc.Ghost base id 2\n}\n")
@@ -1234,3 +1236,74 @@ def test_sf3_the_same_pin_twice_is_one_pin(tree):
     fprime, _ = tree
     (fprime / "requirements.txt").write_text(f"fprime-fpp=={FPP_VERSION}\nfprime-fpp=={FPP_VERSION}\n")
     assert len(_evidence(tree, "Svc/Thing").built) >= 1
+
+
+# --- round 13 ------------------------------------------------------------------------------------
+
+_SHADOW = "module Ref {\n  instance foo: Svc.Ghost base id 2\n}\n"
+_FOO_TOP = "module Ref {\n  deployment topology Ref {\n    instance foo\n  }\n}\ninstance foo: Svc.Other base id 1\n"
+
+
+def _git(fprime, *args):
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run(["git", "-C", str(fprime), *identity, *args], check=True, capture_output=True)
+
+
+@needs_fpp
+@pytest.mark.parametrize("name", ["build-artifacts", "build-fprime-automatic-native"])
+def test_mf1_tracked_file_in_a_build_named_directory_is_read(tree, name):
+    """The reviewer's reproducer: the shadowing Ref.foo is in Ref/Top/build-artifacts, tracked."""
+    fprime, _ = tree
+    run = _ref_top(tree, _FOO_TOP)
+    (fprime / ".git").rmdir()
+    _git(fprime, "init", "-q")
+    shadow = fprime / "Ref" / "Top" / name / "s.fpp"
+    shadow.parent.mkdir()
+    shadow.write_text(_SHADOW)
+    assert len(run("Svc/Other").built) == 1  # not tracked: build output, skipped
+    _git(fprime, "add", str(shadow))
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and evidence.unavailable == []  # tracked: read, Ref.foo shadows
+
+
+@needs_fpp
+def test_mf1_build_named_directory_git_cannot_judge_is_undecided(tree, monkeypatch, tmp_path):
+    fprime, _ = tree
+    run = _ref_top(tree, _FOO_TOP)
+    (fprime / "build-artifacts").mkdir()  # the fixture's .git is an empty directory: no repository
+    for module in ("Svc/Other", "Svc/Unused"):
+        evidence = run(module)
+        assert evidence.built == [] and "git could not say whether" in evidence.unavailable[0]
+    code, record = _run(check_topology_build, tree, "Svc/Unused", monkeypatch, tmp_path)
+    assert code == 0 and record["status"] == "skip"
+
+
+def test_mf1_no_git_is_unreadable(tmp_path, monkeypatch):
+    (tmp_path / "build-artifacts").mkdir()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(_topology.Unreadable, match="git could not be asked"):
+        _topology._fpp_files(tmp_path)
+    assert "git could not be asked" in _topology.load("fpp-syntax", tmp_path).unreadable[0]
+
+
+@needs_fpp
+def test_sf1_fppi_reached_as_a_source_through_a_link_is_undecided(tree):
+    fprime, _ = tree
+    top = fprime / "Ref" / "Top"
+    run = _ref_top(tree, 'module Ref {\n  include "inst.fppi"\n  deployment topology Ref {\n    instance foo\n  }\n}\n')
+    (top / "inst.fppi").write_text("instance foo: Svc.Other base id 1\n")
+    assert len(run("Svc/Other").built) == 1
+    (top / "link.fpp").symlink_to(top / "inst.fppi")
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and "is also a source read on its own" in evidence.unavailable[0]
+
+
+@needs_fpp
+def test_sf1_included_link_to_an_fpp_is_undecided(tree):
+    fprime, _ = tree
+    top = fprime / "Ref" / "Top"
+    run = _ref_top(tree, 'module Ref {\n  include "link.fppi"\n  deployment topology Ref {\n    instance foo\n  }\n}\n')
+    (top / "real.fpp").write_text("instance foo: Svc.Other base id 1\n")
+    (top / "link.fppi").symlink_to(top / "real.fpp")
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and "real.fpp, which is not a .fppi file" in evidence.unavailable[0]
