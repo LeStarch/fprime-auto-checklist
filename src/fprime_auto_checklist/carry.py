@@ -166,6 +166,8 @@ def apply_previous(
     A carried row is flagged STALE when the inputs its own section judges changed
     (per-section ``fingerprints``), and also when the previous checklist recorded no
     fingerprint for the section: a decision is never carried silently on a commit comparison.
+    A row the previous checklist already shows STALE stays STALE, with the same note, until
+    ``decide`` records a new decision (which drops the note).
     Decided rows that cannot be recognised as former review rows are appended to ``skipped``."""
     carried: List[str] = []
     for verdict in verdicts:
@@ -195,12 +197,17 @@ def apply_previous(
             if skipped is not None:
                 skipped.append(verdict.item.id)
             continue
+        still_stale = [n for n in notes if n.startswith("STALE")]
         notes = [n for n in notes if not n.startswith("Carried from ") and not n.startswith("STALE")]
         if status == YES:
             notes = []
         inputs = SECTION_INPUTS.get(section, "the component")
         section_state = section_changed(previous, fingerprints, section, changed)
-        if section_state is True:
+        if still_stale:
+            # Flagged by an earlier run and not decided again since: that run's header already carries the
+            # new fingerprints, so comparing them would clear a flag nobody acted on.
+            notes.append(still_stale[0])
+        elif section_state is True:
             notes.append(f"STALE: {inputs} changed since {reviewed_at}; re-review.")
         elif section_state is None:
             notes.append(

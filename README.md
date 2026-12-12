@@ -190,19 +190,25 @@ literal in a `case` label or a `static_assert` is still reported.
 `U4` (leak check, `--build`) builds the module's unit tests with
 `fprime-util build --ut` and takes the tests from
 `ctest --show-only=json-v1` in the unit-test build cache.  One selection
-rule: the module's tests are those registered in the module directory or in
-a directory below it, stopping at a directory below that registers a module
-of its own (`register_fprime_module`, `register_fprime_library` or
+rule, in two parts.  *What is run*: every test registered in the module
+directory or anywhere below it, those of modules nested below included.  All
+of them are rebuilt and run in this run; a leak or failure in any is NO, and
+one that cannot be rebuilt or run is UNCHECKED.  *Whether the module is
+judged at all*: at least one of those tests must be the module's own, that
+is, registered in the module directory or in a directory below it with no
+directory on the way down that registers a module, library or
+implementation (`register_fprime_module`, `register_fprime_library` or
 `register_fprime_implementation`, directly or through any macro, include or
-wrapper that ends in one of them).  The tests there and further down belong
-to that module (run the tool on it); a directory that only registers unit
-tests belongs to the module above it, at any depth.  Which directory
-registers a module is read from the build, not from the text of a
-`CMakeLists.txt`: the check runs `cmake <cache>` with a CMake file API query
-and reads, for every target, the directory and the commands that created
-it.  If that record cannot be read, or a directory on the way down to a test
-has a target with no such record, the row is UNCHECKED.  A module with no
-test of its own is UNCHECKED.  Before a test is run its executable is
+wrapper that ends in one of them).  Without a test of its own the module is
+UNCHECKED, however many tests below it ran clean.  So whose test it is can
+only turn a YES into UNCHECKED, never a NO into YES, and a test added
+anywhere below can only turn a YES into NO.  Which directory registers a
+module is read from the build, not from the text of a `CMakeLists.txt`: the
+check runs `cmake <cache>` with a CMake file API query and reads, for every
+target, the directory and the commands that created it.  If that record
+cannot be read the row is UNCHECKED; a directory with a target that has no
+such record is treated as not known to be the module's, so its tests are
+run but are not the module's own.  Before a test is run its executable is
 brought up to date in this run: `cmake --build <cache> --target <executable
 path>` (a test not built yet has no command; the target of its name is built
 first and the tests are listed again).  An executable left by an earlier
@@ -362,7 +368,9 @@ fingerprints in the rendered header. A previous checklist with no fingerprint
 line, without the section in it, or with fingerprints an older version of the
 tool wrote (the format is part of the hash, so they match nothing) makes
 every carried review decision `STALE:`; git is not asked instead, because a
-commit comparison does not see uncommitted work. A stale review row is flagged `STALE:` and
+commit comparison does not see uncommitted work. A row the previous checklist
+already shows `STALE:` keeps that note on every later run, whatever the
+fingerprints say, until `decide` records a new decision for it. A stale review row is flagged `STALE:` and
 re-queued; a stale override is dropped (the tool's verdict stands until the
 reviewer overrides again).
 

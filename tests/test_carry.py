@@ -200,3 +200,30 @@ def test_a_matching_fingerprint_still_carries_silently(tmp_path):
     carry.apply_previous(rerun, previous, changed=True, fingerprints={"1": "abc"})
     row = {v.item.id: v for v in rerun}["1.4"]
     assert row.status == results.YES and not any(n.startswith("STALE") for n in row.notes)
+
+
+def test_a_stale_decision_stays_stale_when_its_own_output_is_the_previous_checklist(tmp_path):
+    """The flagged run writes the new fingerprints in its header; feeding it back must not clear the flag."""
+    first = _fresh()
+    carry.apply_previous(first, _decided(tmp_path), changed=False, fingerprints={"1": "abc"})
+    flagged = next(n for n in {v.item.id: v for v in first}["1.4"].notes if n.startswith("STALE: "))
+    out = tmp_path / "second"
+    out.mkdir()
+    path = out / "checklist.md"
+    path.write_text(
+        render.render_markdown(
+            first,
+            component="X",
+            module_rel="Svc/X",
+            commit="abcdef1234567890",
+            codeql=results.CodeqlEvidence(ran=False, reason="skipped"),
+            fingerprints={"1": "abc"},
+        )
+    )
+    previous = carry.parse_previous(path)
+    assert previous.fingerprints == {"1": "abc"}
+    for _ in range(2):
+        rerun = _fresh()
+        carry.apply_previous(rerun, previous, changed=False, fingerprints={"1": "abc"})
+        row = {v.item.id: v for v in rerun}["1.4"]
+        assert row.status == results.YES and row.notes == [flagged]
