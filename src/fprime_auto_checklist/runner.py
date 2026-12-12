@@ -271,9 +271,9 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
         _invoke(check_build_warnings, base + platforms + jobs, records_file, log)
         _invoke(check_leaks, base + jobs, records_file, log)
         _invoke(check_coverage_threshold, base + threshold, records_file, log)
-        if opts.deployments:
-            deployments = [a for d in opts.deployments for a in ("--deployment", str(d))]
-            _invoke(check_topology_build, base + projects + deployments + platforms + jobs, records_file, log)
+        # Without a deployment to build, C1 still answers from the list of CI-built deployments.
+        deployments = [a for d in opts.deployments for a in ("--deployment", str(d))]
+        _invoke(check_topology_build, base + projects + deployments + platforms + jobs, records_file, log)
     else:
         # Evidence-only: answer from what the development process already produced, never run it.
         if opts.build_log is not None and opts.build_log.is_file():

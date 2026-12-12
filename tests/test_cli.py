@@ -269,3 +269,33 @@ def test_pattern_drift_diagrams(tmp_path):
     assert statuses["2.2"] == "NO" and statuses["2.7"] == "NO"
     assert statuses["1.4"] == "REVIEW" and statuses["1.6"] == "REVIEW"
     assert statuses["1.7"] == "YES"
+
+
+def test_run_build_without_deployment_still_runs_c1(tmp_path, monkeypatch):
+    """Round 13: ``run --build`` with no ``--deployment`` is how checklists are regenerated; C1 (5.2)
+    must still be asked, to answer from the list of CI-built deployments."""
+    from fprime_auto_checklist import runner
+    from fprime_auto_checklist.checks import check_topology_build
+
+    project, _widget = _copy_widget(tmp_path)
+    calls = []
+    real = runner._invoke
+
+    def invoke(module, argv, records_file, log):
+        calls.append((module.__name__.rsplit(".", 1)[-1], list(argv)))
+        if module in (runner.check_build_warnings, runner.check_leaks, runner.check_coverage_threshold):
+            return  # the checks that build are not what is under test
+        real(module, argv, records_file, log)
+
+    monkeypatch.setattr(runner, "_invoke", invoke)
+    out = tmp_path / "r.json"
+    cli.main(
+        ["run", "--project", str(project), "--module", "Svc/Widget", "--skip-codeql", "--build"]
+        + ["-o", str(tmp_path / "c.md"), "--json-output", str(out)]
+    )
+    c1 = [argv for name, argv in calls if name == "check_topology_build"]
+    assert len(c1) == 1 and "--deployment" not in c1[0]
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert "C1" in data["checks"]  # C1 ran and left a record: 5.2 is not left without evidence
+    assert check_topology_build.__name__.endswith("check_topology_build")
+

@@ -52,8 +52,8 @@ fprime-auto-checklist run --module Svc/MyComponent -o MyComponent-checklist.md -
    the vendored pack's dependency (`codeql/cpp-all`, downloaded from the
    public GitHub package registry) and run the checklist rules;
 2. run the model/doc/source checks in-process; add build-level checks with
-   `--build` (`I2` warnings, `U4` leaks, `U5` coverage, and `C1` with
-   `--deployment`), `U1` with `--artifacts-dir`, `C3` when `GITHUB_TOKEN` is
+   `--build` (`I2` warnings, `U4` leaks, `U5` coverage; `C1` also builds the
+   deployments given with `--deployment`), `U1` with `--artifacts-dir`, `C3` when `GITHUB_TOKEN` is
    set (repo/sha default to `origin`/`HEAD`);
 3. write the checklist Markdown with every item marked
 
