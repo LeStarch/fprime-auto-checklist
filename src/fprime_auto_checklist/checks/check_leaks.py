@@ -89,7 +89,8 @@ def _without(options: str, names) -> str:
 
     The runtime separates settings by ``:``, ``,`` or white space and lets a value be quoted
     (``suppressions='a file'``), so the string is split with those rules, not on ``:`` alone.
-    A string that cannot be split that way (an open quote) is dropped whole.
+    A string that cannot be split that way (an open quote) is dropped whole.  A word with no
+    ``=`` is dropped: the runtime stops on it (exit 23) before any test runs, with no report.
     """
     kept, position = [], 0
     setting = re.compile(r"""[\s:,]*([^\s:,='"]+)(?:=('[^']*'|"[^"]*"|[^\s:,'"]*))?""")
@@ -100,7 +101,7 @@ def _without(options: str, names) -> str:
                 return ""
             break
         position = match.end()
-        if match.group(1) not in names:
+        if match.group(1) not in names and match.group(2) is not None:
             kept.append(match.group(0).lstrip(" \t\r\n:,"))
     return ":".join(kept)
 

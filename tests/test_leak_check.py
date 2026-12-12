@@ -248,3 +248,25 @@ def test_an_inherited_log_path_cannot_take_the_leak_report_away(project, monkeyp
     for options in (call["asan"], call["lsan"]):
         assert "asan.log" not in options
         assert _last(options, "log_path") == "stderr"
+
+
+@pytest.mark.parametrize("variable", ["ASAN_OPTIONS", "LSAN_OPTIONS"])
+@pytest.mark.parametrize(
+    "inherited, kept",
+    [
+        ("x:suppressions=/tmp/all.supp", ""),
+        ("x", ""),
+        ("verbosity=1:x:color=never", "verbosity=1:color=never"),
+        ("x y,z:verbosity=1", "verbosity=1"),
+        ("verbosity:verbosity=1", "verbosity=1"),
+        ("verbosity=:color=never", "verbosity=:color=never"),  # an empty value is a value
+    ],
+)
+def test_an_inherited_setting_without_a_value_is_dropped(project, monkeypatch, variable, inherited, kept):
+    """Review round 5, row 12: the runtime dies on a word with no ``=`` and reports no leak."""
+    _, run = project
+    monkeypatch.setenv(variable, inherited)
+    _, _, call = run(PASSED, 0)
+    options = call["asan" if variable == "ASAN_OPTIONS" else "lsan"]
+    forced = "detect_leaks=1:leak_check_at_exit=1:log_path=stderr:exitcode=" + check_leaks._LSAN_EXIT
+    assert options == (kept + ":" + forced if kept else forced)
