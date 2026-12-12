@@ -272,3 +272,39 @@ def test_an_inherited_setting_without_a_value_is_dropped(project, monkeypatch, v
     options = call["asan" if variable == "ASAN_OPTIONS" else "lsan"]
     forced = "detect_leaks=1:leak_check_at_exit=1:log_path=stderr:exitcode=" + check_leaks._LSAN_EXIT
     assert options == (kept + ":" + forced if kept else forced)
+
+
+_CLEAN = HEADER.format(names="Lib_Comp_ut_exe", first="Lib_Comp_ut_exe") + PASSED
+_SWITCH = 'set_tests_properties(Lib_Comp_ut_exe PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0;LSAN_OPTIONS=detect_leaks=0")\n'
+
+
+@pytest.mark.parametrize(
+    "name, text, where",
+    [
+        ("CMakeLists.txt", "register_fprime_ut()\n" + _SWITCH, "CMakeLists.txt:2"),
+        ("test/ut/CMakeLists.txt", "set(X detect_leaks=0)\n", "test/ut/CMakeLists.txt:1"),
+        ("cmake/leak.cmake", "\n\nset(ENV{LSAN_OPTIONS} x)\n", "cmake/leak.cmake:3"),
+        ("CMakeLists.txt", "# ASAN_OPTIONS are left alone\n", "CMakeLists.txt:1"),
+    ],
+)
+def test_cmake_mentioning_sanitizer_options_is_unchecked_never_passed(project, name, text, where):
+    """Round 12 MF-2: a test's own ENVIRONMENT replaces the forced one, so a clean run proves nothing."""
+    module, run = project
+    (module / name).parent.mkdir(parents=True, exist_ok=True)
+    (module / name).write_text(text)
+    code, record, _ = run(_CLEAN, 0)
+    assert code == 0 and record["status"] == "skip" and where in record["detail"]
+
+
+def test_cmake_mentioning_sanitizer_options_does_not_hide_a_leak(project):
+    module, run = project
+    (module / "CMakeLists.txt").write_text(_SWITCH)
+    code, record, _ = run(LEAK, 8)
+    assert code != 0 and record["status"] == "fail"
+
+
+def test_cmake_without_sanitizer_options_still_passes(project):
+    module, run = project
+    (module / "CMakeLists.txt").write_text("register_fprime_ut()\n")
+    code, record, _ = run(_CLEAN, 0)
+    assert code == 0 and record["status"] == "pass"

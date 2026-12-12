@@ -145,6 +145,24 @@ def judge(module: Path, returncode: int, output: str):
     return [], None, f"{len(results)} CTest unit test(s) clean under LeakSanitizer via 'fprime-util check': {names}"
 
 
+_LEAK_SWITCH_RE = re.compile(r"detect_leaks|ASAN_OPTIONS|LSAN_OPTIONS")
+
+
+def leak_switches(module: Path) -> List[str]:
+    """``file:line`` of each CMake line below the module that mentions the sanitizer options.
+    CMake can hand a test its own environment (``set_tests_properties(... ENVIRONMENT ...)``),
+    which replaces the one this check forces; CMake is not parsed to tell whether it does."""
+    found = []
+    for path in sorted(p for p in module.rglob("*") if p.name == "CMakeLists.txt" or p.suffix == ".cmake"):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            found.append(f"{path.relative_to(module)} (cannot be read)")
+            continue
+        found.extend(f"{path.relative_to(module)}:{n}" for n, line in enumerate(lines, 1) if _LEAK_SWITCH_RE.search(line))
+    return found
+
+
 def main(argv=None) -> int:
     parser = make_parser(__doc__)
     parser.add_argument("--jobs", type=int, default=None, help="Parallel jobs for the unit-test build")
@@ -161,6 +179,12 @@ def main(argv=None) -> int:
         failures, skipped_reason, detail = judge(
             args.module, proc.returncode, (proc.stdout or "") + (proc.stderr or "")
         )
+        switches = leak_switches(args.module)
+        if switches and not failures and skipped_reason is None:
+            skipped_reason = (
+                f"CMake of the module mentions sanitizer options ({', '.join(switches)}), which can switch leak "
+                "detection off for a test, so a clean run proves nothing"
+            )
     return finish(
         check_id="U4",
         name="Memory leak check passes",
