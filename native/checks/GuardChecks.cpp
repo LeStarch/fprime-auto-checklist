@@ -133,7 +133,15 @@ public:
     if (AE->getBase()->IgnoreParenImpCasts()->getType()->isPointerType() &&
         !AE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType())
       return;
-    if (guardedBefore(V, AE, Fn, *R.Context, /*Strict=*/true, /*IndexReadsGuard=*/false))
+    // A member, a global or a reference names storage that a call or a write through another
+    // name can change, so its check counts only when nothing runs between it and the access.
+    // A local or by-value variable is changed only by name.
+    const auto *Var = dyn_cast<VarDecl>(V);
+    const bool Shared = !Var || !Var->hasLocalStorage() || Var->getType()->isReferenceType();
+    ASTContext &Ctx = *R.Context;
+    auto Quiet = [&](const Expr *Guard) { return quietBetween(Guard, AE, Fn, Ctx); };
+    if (guardedBefore(V, AE, Fn, Ctx, /*Strict=*/true, /*IndexReadsGuard=*/false,
+                      Shared ? llvm::function_ref<bool(const Expr *)>(Quiet) : nullptr))
       return;
     if (validEnumIndex(AE, Fn, *R.Context) || checkedSource(V, AE, Fn, *R.Context) || loopBounded(V, AE, Fn, *R.Context))
       return;
@@ -186,12 +194,17 @@ private:
   }
   // Nothing in the function can change `Root` after it is initialized: it is const, or every
   // mention of it reads its value, reads a field of it, or calls a const member function on it.
-  static bool neverWritten(const VarDecl *Root, const FunctionDecl *Fn, ASTContext &Ctx) {
+  // `Borrowed` is set for a const reference parameter.  It names the caller's argument, which
+  // may be a member or a global (`f(this->m_mode)`), so the function can change it without
+  // naming it: the caller of neverWritten must also see that nothing runs between the check
+  // and the use (see quietBetween).
+  static bool neverWritten(const VarDecl *Root, const FunctionDecl *Fn, ASTContext &Ctx, bool &Borrowed) {
     // A reference names storage something else can change (`const T& x = this->m_x;` and then
-    // `this->m_x = ...`).  Only a const reference parameter is taken as fixed: it names the
-    // caller's argument, which this function has no other name for.
-    if (Root->getType()->isReferenceType())
+    // `this->m_x = ...`).
+    if (Root->getType()->isReferenceType()) {
+      Borrowed = true;
       return isa<ParmVarDecl>(Root) && Root->getType().getNonReferenceType().isConstQualified();
+    }
     if (Root->getType().isConstQualified())
       return true;
     llvm::SmallVector<const DeclRefExpr *, 16> Refs;
@@ -212,6 +225,70 @@ private:
       if (Call && Call->getCallee()->IgnoreParens() == ME && Call->getMethodDecl() && Call->getMethodDecl()->isConst())
         continue;
       return false;
+    }
+    return true;
+  }
+  // No call and no write to anything stands between the check `From` and the use `To`: in
+  // source order after the statement of the check and before the use, and, when the use is
+  // in a loop the check is outside of, anywhere in that loop.  What the check's own macro
+  // expands to (FW_ASSERT's call to the assert handler) is part of the check.
+  static bool inside(const Stmt *S, const Stmt *Root, ASTContext &Ctx) {
+    for (const Stmt *P = parentStmt(S, Ctx); P; P = parentStmt(P, Ctx))
+      if (P == Root)
+        return true;
+    return false;
+  }
+  static bool quietBetween(const Stmt *From, const Stmt *To, const FunctionDecl *Fn, ASTContext &Ctx) {
+    const SourceManager &SM = Ctx.getSourceManager();
+    const SourceLocation Start = SM.getExpansionLoc(From->getBeginLoc());
+    SourceLocation End = SM.getExpansionLoc(To->getBeginLoc());
+    bool WholeLoop = false;
+    for (const Stmt *P = parentStmt(To, Ctx); P; P = parentStmt(P, Ctx)) {
+      if (isa<LambdaExpr>(P))
+        return false;
+      if (!(isa<ForStmt>(P) || isa<WhileStmt>(P) || isa<DoStmt>(P) || isa<CXXForRangeStmt>(P)))
+        continue;
+      bool Holds = false;
+      for (const Stmt *Q = parentStmt(From, Ctx); Q && !Holds; Q = parentStmt(Q, Ctx))
+        Holds = Q == P;
+      // A check in the loop's own condition or step is not made again before each use.
+      if (!Holds || !SM.isBeforeInTranslationUnit(Start, End)) {
+        End = SM.getExpansionLoc(P->getEndLoc());
+        WholeLoop = true;
+      }
+    }
+    if (!SM.isBeforeInTranslationUnit(Start, End))
+      return false;
+    llvm::SmallVector<const Stmt *, 64> Nodes;
+    collect<Stmt>(Fn->getBody(), Nodes);
+    for (const Stmt *N : Nodes) {
+      const auto *B = dyn_cast<BinaryOperator>(N);
+      const auto *U = dyn_cast<UnaryOperator>(N);
+      if (!(isa<CallExpr>(N) || isa<CXXConstructExpr>(N) || isa<CXXNewExpr>(N) || isa<CXXDeleteExpr>(N) || isa<LambdaExpr>(N) ||
+            isa<GotoStmt>(N) || isa<LabelStmt>(N) || isa<CoroutineSuspendExpr>(N) || (B && B->isAssignmentOp()) ||
+            (U && U->isIncrementDecrementOp())))
+        continue;
+      if (isa<GotoStmt>(N) || isa<LabelStmt>(N))
+        return false;
+      // What the access is an operand of (`r += arr[x]`, `use(arr[x])`) runs after it.
+      if (inside(To, N, Ctx))
+        continue;
+      // The step of a `for` whose condition is the check runs before the check is made again.
+      bool Step = false;
+      for (const Stmt *P = parentStmt(To, Ctx); P && !Step; P = parentStmt(P, Ctx))
+        if (const auto *F = dyn_cast<ForStmt>(P))
+          Step = F->getCond() && F->getInc() && (From == F->getCond() || inside(From, F->getCond(), Ctx)) &&
+                 (N == F->getInc() || inside(N, F->getInc(), Ctx)) && inside(To, F->getBody(), Ctx);
+      if (Step)
+        continue;
+      // FW_ASSERT's own call to the assert handler, written in the macro's body.
+      const SourceLocation Raw = N->getBeginLoc();
+      if (isa<CallExpr>(N) && Raw.isMacroID() && SM.isMacroBodyExpansion(Raw) &&
+          Lexer::getImmediateMacroName(Raw, SM, Ctx.getLangOpts()) == "FW_ASSERT")
+        continue;
+      const SourceLocation At = SM.getExpansionLoc(N->getBeginLoc());
+      if (SM.isBeforeInTranslationUnit(Start, At) && (SM.isBeforeInTranslationUnit(At, End) || (WholeLoop && At == End)))
+        return false;
     }
     return true;
   }
@@ -293,7 +370,8 @@ private:
     for (const EnumConstantDecl *K : ET->getDecl()->enumerators())
       if (K->getInitVal().isNegative() || K->getInitVal().getExtValue() >= static_cast<int64_t>(Size.getLimitedValue(INT64_MAX)))
         return false;
-    if (!neverWritten(Index.Root, Fn, Ctx))
+    bool Borrowed = false;
+    if (!neverWritten(Index.Root, Fn, Ctx, Borrowed))
       return false;
     llvm::SmallVector<const Expr *, 16> Conds;
     conditions(Fn->getBody(), Conds);
@@ -303,7 +381,8 @@ private:
           Call->getNumArgs() != 0 || Call->getMethodDecl()->getParent() != Index.Field->getParent())
         continue;
       Path Object = pathOfValue(Call->getImplicitObjectArgument());
-      if (Object && !Object.Field && Object.Root == Index.Root && asserted(Cond, Ctx) && dominatesUse(Cond, AE, Fn, Ctx))
+      if (Object && !Object.Field && Object.Root == Index.Root && asserted(Cond, Ctx) && dominatesUse(Cond, AE, Fn, Ctx) &&
+          (!Borrowed || quietBetween(Cond, AE, Fn, Ctx)))
         return true;
     }
     return false;
@@ -326,7 +405,8 @@ private:
     if (!Local || !Local->isLocalVarDecl() || !Local->getInit() || Local->getType()->isReferenceType() || !arraySize(AE, Ctx, Size))
       return false;
     Path Source = pathOfValue(Local->getInit());
-    if (!Source || Source.Root == Local || !neverWritten(Local, Fn, Ctx) || !neverWritten(Source.Root, Fn, Ctx))
+    bool Borrowed = false, Unused = false;
+    if (!Source || Source.Root == Local || !neverWritten(Local, Fn, Ctx, Unused) || !neverWritten(Source.Root, Fn, Ctx, Borrowed))
       return false;
     const Stmt *Copy = nullptr; // the declaration statement of `v`
     llvm::SmallVector<const DeclStmt *, 16> Decls;
@@ -344,6 +424,8 @@ private:
       int64_t Most = 0;
       bool WhenTrue = true;
       if (!Rel || !upperBound(Rel, Source, Ctx, Most, WhenTrue) || Most >= Limit || !holds(Local->getInit(), Local->getType(), Most, Ctx))
+        continue;
+      if (Borrowed && !quietBetween(Cond, Copy, Fn, Ctx))
         continue;
       if (WhenTrue && asserted(Cond, Ctx) && dominatesUse(Cond, Copy, Fn, Ctx))
         return true;

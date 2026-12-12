@@ -191,7 +191,8 @@ bool isCheckingAccess(const ValueDecl *V, const Expr *Access, const FunctionDecl
   return llvm::is_contained(Collector.Guards, Access);
 }
 
-bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict, bool IndexReadsGuard) {
+bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict, bool IndexReadsGuard,
+                   llvm::function_ref<bool(const Expr *)> Accept) {
   if (!V || !Use || !F || !F->hasBody())
     return false;
   GuardCollector Collector(V, IndexReadsGuard);
@@ -212,7 +213,7 @@ bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, A
   for (const Expr *Guard : Collector.Guards) {
     unsigned GuardIndex = 0;
     const CFGBlock *GuardBlock = blockOfOrParent(*G, Guard, Ctx, &GuardIndex);
-    if (!GuardBlock)
+    if (!GuardBlock || (Accept && !Accept(Guard)))
       continue;
     if (GuardBlock == UseBlock) {
       if (!Strict || GuardIndex < UseIndex)

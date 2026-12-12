@@ -583,3 +583,149 @@ struct Db {
   }
 };
 } // namespace round4loops
+// Review round 6, row 3: a const reference parameter, a member and a global name storage the
+// function can change without naming it.  Their check counts only when no call and no write
+// to anything stands between it and the access.  A local or a by-value parameter is changed
+// only by name.
+namespace round6 {
+#include "FppEnumAc.hpp"
+U32 raw();
+extern U32 g_idx;
+struct Comp {
+  U32 m_tab[Fpp::NUM_CONSTANTS];
+  U32 m_four[4];
+  Fpp m_mode;
+  U32 m_idx;
+  void refresh(); // may rewrite m_mode and m_idx
+  void setMode(const Fpp& m) { m_mode = m; }
+  U32 a1(const Fpp& mode) { // called as a1(this->m_mode)
+    FW_ASSERT(mode.isValid());
+    this->m_mode.e = static_cast<Fpp::T>(raw());
+    return m_tab[mode.e]; // BAD: a write between; the reference may name m_mode
+  }
+  U32 opaqueCall(const Fpp& mode) {
+    FW_ASSERT(mode.isValid());
+    this->refresh();
+    return m_tab[mode.e]; // BAD: a call between
+  }
+  U32 setter(const Fpp& mode, const Fpp& next) {
+    FW_ASSERT(mode.isValid());
+    this->setMode(next);
+    return m_tab[mode.e]; // BAD: a call between
+  }
+  U32 otherWrite(const Fpp& mode) {
+    FW_ASSERT(mode.isValid());
+    m_idx = 0;
+    return m_tab[mode.e]; // BAD: a write to anything between refuses
+  }
+  U32 assertWithCall(const Fpp& mode) {
+    FW_ASSERT(mode.isValid());
+    FW_ASSERT(raw() < 4);
+    return m_tab[mode.e]; // BAD: the second assert's condition calls
+  }
+  U32 inLoop(const Fpp& mode) {
+    U32 r = 0;
+    FW_ASSERT(mode.isValid());
+    for (U32 k = 0; k < 2; k++) {
+      r += m_tab[mode.e]; // BAD: the loop runs a call after this access and comes back
+      this->refresh();
+    }
+    return r;
+  }
+  U32 nothingBetween(const Fpp& mode) {
+    FW_ASSERT(mode.isValid());
+    return m_tab[mode.e]; // ok: nothing between
+  }
+  U32 assertBetween(const Fpp& mode, U32 n) {
+    FW_ASSERT(mode.isValid());
+    FW_ASSERT(n < 4, static_cast<int>(n));
+    return m_tab[mode.e] + n; // ok: a plain assert between runs nothing unless it fails
+  }
+  U32 byValue(Fpp mode) {
+    FW_ASSERT(mode.isValid());
+    this->refresh();
+    return m_tab[mode.e]; // ok: a by-value parameter is this function's own
+  }
+  U32 local() {
+    const Fpp mode = m_mode;
+    FW_ASSERT(mode.isValid());
+    this->refresh();
+    return m_tab[mode.e]; // ok: a local copy
+  }
+  U32 copyOfReference(const U32& idx) {
+    FW_ASSERT(idx < 4);
+    this->refresh();
+    const U32 v = idx;
+    return m_four[v]; // BAD: a call between the check and the copy
+  }
+  U32 copyOfReferenceQuiet(const U32& idx) {
+    FW_ASSERT(idx < 4);
+    const U32 v = idx;
+    return m_four[v]; // ok: nothing between
+  }
+  U32 memberThenCall() {
+    FW_ASSERT(this->m_idx < 4);
+    this->refresh();
+    return m_four[this->m_idx]; // BAD: a call between the check of a member and the access
+  }
+  U32 memberThenWrite() {
+    FW_ASSERT(m_idx < 4);
+    m_idx = raw();
+    return m_four[m_idx]; // BAD: written between
+  }
+  U32 memberQuiet() {
+    FW_ASSERT(m_idx < 4);
+    return m_four[m_idx]; // ok: nothing between
+  }
+  U32 memberIf() {
+    if (m_idx < 4) {
+      return m_four[m_idx]; // ok: nothing between
+    }
+    return 0;
+  }
+  U32 memberIfCall() {
+    if (m_idx < 4) {
+      this->refresh();
+      return m_four[m_idx]; // BAD: a call between
+    }
+    return 0;
+  }
+  U32 memberLoop() {
+    U32 r = 0;
+    for (m_idx = 0; m_idx < 4; m_idx++) {
+      r += m_four[m_idx]; // ok: checked again each pass, nothing between
+    }
+    return r;
+  }
+  U32 memberLoopCall() {
+    U32 r = 0;
+    for (m_idx = 0; m_idx < 4; m_idx++) {
+      this->refresh();
+      r += m_four[m_idx]; // BAD: a call between the condition and the access
+    }
+    return r;
+  }
+  U32 global() {
+    FW_ASSERT(g_idx < 4);
+    this->refresh();
+    return m_four[g_idx]; // BAD: a global, a call between
+  }
+  U32 localThenCall() {
+    U32 i = raw();
+    FW_ASSERT(i < 4);
+    this->refresh();
+    return m_four[i]; // ok: a local is changed only by name
+  }
+  U32 localReference() {
+    U32& i = m_idx;
+    FW_ASSERT(i < 4);
+    this->refresh();
+    return m_four[i]; // BAD: a reference to a member, a call between
+  }
+  U32 referenceParameter(const U32& idx) {
+    FW_ASSERT(idx < 4);
+    this->refresh();
+    return m_four[idx]; // not reported (main and CodeQL neither): a parameter used as the index itself is never judged
+  }
+};
+} // namespace round6
