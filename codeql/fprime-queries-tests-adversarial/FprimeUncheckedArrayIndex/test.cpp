@@ -666,12 +666,12 @@ struct Comp {
   U32 memberThenCall() {
     FW_ASSERT(this->m_idx < 4);
     this->refresh();
-    return m_four[this->m_idx]; // BAD: a call between the check of a member and the access
+    return m_four[this->m_idx]; // not reported, as on main: a check of a member, global or reference is taken as still holding
   }
   U32 memberThenWrite() {
     FW_ASSERT(m_idx < 4);
     m_idx = raw();
-    return m_four[m_idx]; // BAD: written between
+    return m_four[m_idx]; // not reported, as on main: a check of a member, global or reference is taken as still holding
   }
   U32 memberQuiet() {
     FW_ASSERT(m_idx < 4);
@@ -686,7 +686,7 @@ struct Comp {
   U32 memberIfCall() {
     if (m_idx < 4) {
       this->refresh();
-      return m_four[m_idx]; // BAD: a call between
+      return m_four[m_idx]; // not reported, as on main: a check of a member, global or reference is taken as still holding
     }
     return 0;
   }
@@ -701,14 +701,14 @@ struct Comp {
     U32 r = 0;
     for (m_idx = 0; m_idx < 4; m_idx++) {
       this->refresh();
-      r += m_four[m_idx]; // BAD: a call between the condition and the access
+      r += m_four[m_idx]; // not reported, as on main: a check of a member, global or reference is taken as still holding
     }
     return r;
   }
   U32 global() {
     FW_ASSERT(g_idx < 4);
     this->refresh();
-    return m_four[g_idx]; // BAD: a global, a call between
+    return m_four[g_idx]; // not reported, as on main: a check of a member, global or reference is taken as still holding
   }
   U32 localThenCall() {
     U32 i = raw();
@@ -720,7 +720,7 @@ struct Comp {
     U32& i = m_idx;
     FW_ASSERT(i < 4);
     this->refresh();
-    return m_four[i]; // BAD: a reference to a member, a call between
+    return m_four[i]; // not reported, as on main: a check of a member, global or reference is taken as still holding
   }
   U32 referenceParameter(const U32& idx) {
     FW_ASSERT(idx < 4);

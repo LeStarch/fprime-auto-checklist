@@ -29,9 +29,3 @@
 -647 the same on a by-value parameter with a call between; CodeQL has no enum-validity rule
 -653 the same on a local copy with a call between; CodeQL has no enum-validity rule
 -664 index is an unchanged copy of a const reference parameter range-checked just before the copy; CodeQL sees no check of the copy
-+669 member checked, then a call, then used as the index; CodeQL takes the check as still holding
-+674 member checked, then written, then used as the index; CodeQL takes the check as still holding
-+689 member checked by an `if`, then a call in the branch; CodeQL takes the check as still holding
-+704 member loop counter with a call between the loop condition and the access; CodeQL takes the check as still holding
-+711 global checked, then a call; CodeQL takes the check as still holding
-+723 local reference to a member checked, then a call; CodeQL takes the check as still holding

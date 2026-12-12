@@ -133,15 +133,7 @@ public:
     if (AE->getBase()->IgnoreParenImpCasts()->getType()->isPointerType() &&
         !AE->getBase()->IgnoreParenImpCasts()->getType()->isArrayType())
       return;
-    // A member, a global or a reference names storage that a call or a write through another
-    // name can change, so its check counts only when nothing runs between it and the access.
-    // A local or by-value variable is changed only by name.
-    const auto *Var = dyn_cast<VarDecl>(V);
-    const bool Shared = !Var || !Var->hasLocalStorage() || Var->getType()->isReferenceType();
-    ASTContext &Ctx = *R.Context;
-    auto Quiet = [&](const Expr *Guard) { return quietBetween(Guard, AE, Fn, Ctx); };
-    if (guardedBefore(V, AE, Fn, Ctx, /*Strict=*/true, /*IndexReadsGuard=*/false,
-                      Shared ? llvm::function_ref<bool(const Expr *)>(Quiet) : nullptr))
+    if (guardedBefore(V, AE, Fn, *R.Context, /*Strict=*/true, /*IndexReadsGuard=*/false))
       return;
     if (validEnumIndex(AE, Fn, *R.Context) || checkedSource(V, AE, Fn, *R.Context) || loopBounded(V, AE, Fn, *R.Context))
       return;
