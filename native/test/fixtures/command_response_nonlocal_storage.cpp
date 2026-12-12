@@ -18,8 +18,8 @@ struct Comp {
   void A_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 idx, bool block) {
     if (!block) { cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } else { this->m_table[idx].opCode = opCode; this->m_table[idx].cmdSeq = cmdSeq; }
   }
-  // Accepted: parallel member arrays.
-  void B_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 idx) { m_ops[idx] = opCode; m_seqs[idx] = cmdSeq; }
+  // Reported since round 6: parallel member arrays are two objects, not one record.
+  void B_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 idx) { m_ops[idx] = opCode; m_seqs[idx] = cmdSeq; } // flagged
   // Accepted: struct field reached from a member, a member pointer, and a nested record.
   void C_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cur.opCode = opCode; m_cur.cmdSeq = cmdSeq; }
   void D_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_next->opCode = opCode; m_next->cmdSeq = cmdSeq; }
@@ -172,7 +172,9 @@ struct Slots {
   void N45_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; m_tab[i].cmdSeq++; } // flagged
   // Accepted: nothing after the save can change it, or the block that wipes it answers.
   void U_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { memset(m_tab, 0, sizeof(m_tab)); m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; look(m_tab, 4); quiet(); m_count = i; }
-  void V_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_ops[i] = opCode; m_seqs[i] = cmdSeq; if (failed()) { wipeAll(m_tab, 4); m_ops[i] = 0; cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } }
+  // (V: parallel arrays, reported since round 6; V2 is the same shape in one record.)
+  void V_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_ops[i] = opCode; m_seqs[i] = cmdSeq; if (failed()) { wipeAll(m_tab, 4); m_ops[i] = 0; cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } } // flagged
+  void V2_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; if (failed()) { wipeAll(m_tab, 4); m_tab[i].opCode = 0; cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } }
   void W_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; Pair local; local.opCode = 0; m_other.cmdSeq = 0; }
   // Refused though safe: a function with no body here is called after the save.
   void N77_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; Pair local; local.clear(); } // flagged
@@ -263,4 +265,39 @@ struct Own5 {
   void N79_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cmdSeq = cmdSeq; m_opCode = opCode; m_cmdSeq = 0; } // flagged
   void N80_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cmdSeq = cmdSeq; m_opCode = opCode; forget(); } // flagged
   void N81_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cmdSeq = cmdSeq; m_opCode = opCode; unseen(); } // flagged
+};
+// Review round 6, row 4: the two values must be saved by one statement or into the same
+// object expression, with nothing between the two saves that could make it name another
+// object: no call, and no write except to a local the expression does not mention.
+struct Rec6 { FwOpcodeType op; U32 seq; void setOp(FwOpcodeType o) { op = o; } void setSeq(U32 s) { seq = s; } void set(FwOpcodeType o, U32 s) { op = o; seq = s; } };
+U32 next6_();
+struct Ring6 {
+  void cmdResponse_out(FwOpcodeType op, U32 seq, Fw::CmdResponse::T r);
+  Rec6 m_slots[4]; Rec6 m_pool[4]; Rec6 m_cur; Rec6 m_prev; Rec6* m_next; U32 m_n; U32 m_count; FwOpcodeType m_opCode; U32 m_cmdSeq;
+  U32 peek() const { return m_slots[m_n].op + m_slots[m_n].seq + m_pool[0].op + m_pool[0].seq + m_cur.op + m_cur.seq + m_prev.op + m_prev.seq + m_next->op + m_next->seq + m_opCode + m_cmdSeq; }
+  void bump() { m_count++; }
+  // Reported: the two values go to different records.
+  void N82_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_slots[m_n].op = opCode; m_n = (m_n + 1) % 4; m_slots[m_n].seq = cmdSeq; } // flagged
+  void N83_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_slots[0].op = opCode; m_slots[1].seq = cmdSeq; } // flagged
+  void N84_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { i = i % 3; m_slots[i].op = opCode; m_slots[i + 1].seq = cmdSeq; } // flagged
+  void N85_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { i = i % 3; m_slots[i++].op = opCode; m_slots[i].seq = cmdSeq; } // flagged
+  void N86_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_next->op = opCode; m_next = &m_slots[1]; m_next->seq = cmdSeq; } // flagged
+  void N87_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cur.op = opCode; m_prev.seq = cmdSeq; } // flagged
+  void N88_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Rec6& a = m_slots[0]; Rec6& b = m_slots[1]; a.op = opCode; b.seq = cmdSeq; } // flagged
+  void N89_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_slots[m_n].op = opCode; m_n = (m_n + 1) % 4; m_slots[m_n].op = 0; m_slots[m_n].seq = cmdSeq; } // flagged
+  void N90_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_slots[0].op = opCode; m_pool[0].seq = cmdSeq; } // flagged
+  void N91_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_slots[m_n].op = opCode; bump(); m_slots[m_n].seq = cmdSeq; } // flagged
+  void N92_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { i = i % 4; m_slots[i].op = opCode; i = 0; m_slots[i].seq = cmdSeq; } // flagged
+  void N93_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_slots[m_n].op = opCode; m_count = next6_(); m_slots[m_n].seq = cmdSeq; } // flagged
+  void N94_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cur.setOp(opCode); m_prev.setSeq(cmdSeq); } // flagged
+  void N95_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_slots[next6_() % 4].op = opCode; m_slots[next6_() % 4].seq = cmdSeq; } // flagged
+  // Reported, as before round 6: the second setter is a non-const call on the saved record.
+  void D_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cur.setOp(opCode); m_cur.setSeq(cmdSeq); } // flagged
+  // Accepted: one record.
+  void A_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_slots[m_n].op = opCode; m_slots[m_n].seq = cmdSeq; m_n = (m_n + 1) % 4; }
+  void B_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { i = i % 3; U32 k = 0; m_slots[i + 1].op = opCode; k = i; m_slots[i + 1].seq = cmdSeq; m_count = k; }
+  void C_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Rec6& a = m_slots[0]; a.op = opCode; a.seq = cmdSeq; }
+  void E_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cur.set(opCode, cmdSeq); }
+  void F_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_opCode = opCode; bump(); m_cmdSeq = cmdSeq; }
+  void G_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_next->op = opCode; m_next->seq = cmdSeq; }
 };

@@ -402,6 +402,7 @@ private:
     const ParmVarDecl *OpParam = H->getParamDecl(0), *SeqParam = H->getParamDecl(1);
     // Fields this handler saves opCode and cmdSeq into.  The saved pair answers the command later.
     std::set<const ValueDecl *> DeferredOp, DeferredSeq;
+    std::set<const Stmt *> PairedOp, PairedSeq;
     llvm::SmallVector<const Stmt *, 8> Nodes;
     collect<Stmt>(H->getBody(), Nodes);
     for (const Stmt *N : Nodes) {
@@ -416,6 +417,31 @@ private:
       for (auto It = Set->begin(); It != Set->end();)
         It = (overwrittenAfterSave(H, *It, Set == &DeferredOp ? OpParam : SeqParam, OpParam, SeqParam, Model, Context) || !readSomewhere(*It)) ? Set->erase(It)
                                                                                                                          : std::next(It);
+    // The two values must go to one record: saved by the same statement, or into the same
+    // object expression with nothing between the two saves that could make it name another
+    // object (see sameRecord).  A save with no such partner keeps half a pair.
+    {
+      std::set<const Stmt *> OpSaves, SeqSaves;
+      for (const Stmt *N : Nodes) {
+        if (const ValueDecl *F = storedField(N, OpParam, Model); F && DeferredOp.count(F))
+          OpSaves.insert(N);
+        if (const ValueDecl *F = storedField(N, SeqParam, Model); F && DeferredSeq.count(F))
+          SeqSaves.insert(N);
+      }
+      for (const Stmt *O : OpSaves)
+        for (const Stmt *S : SeqSaves)
+          if (sameRecord(O, S, H, Context)) {
+            PairedOp.insert(O);
+            PairedSeq.insert(S);
+          }
+      for (auto *Set : {&DeferredOp, &DeferredSeq})
+        for (auto It = Set->begin(); It != Set->end();) {
+          bool Paired = false;
+          for (const Stmt *N : Set == &DeferredOp ? PairedOp : PairedSeq)
+            Paired |= storesParamToField(N, Set == &DeferredOp ? OpParam : SeqParam, *It, Model);
+          It = Paired ? std::next(It) : Set->erase(It);
+        }
+    }
     // The pair needs two members: one member cannot hold both values.
     bool Distinct = false;
     for (const ValueDecl *FOp : DeferredOp)
@@ -432,6 +458,8 @@ private:
       if (handsOff(S, OpParam, SeqParam))
         return true;
       const auto &Fields = Op ? DeferredOp : DeferredSeq;
+      if (!(Op ? PairedOp : PairedSeq).count(S))
+        return false;
       for (const ValueDecl *F : Fields)
         if (storesParamToField(S, Op ? OpParam : SeqParam, F, Model))
           return true;
@@ -442,6 +470,98 @@ private:
       diag(H->getLocation(), "Command handler %0 has a path that neither calls cmdResponse_out nor saves opCode and cmdSeq into "
                              "member variables or a request for a deferred response.")
           << H->getName();
+  }
+
+  // The object a save statement stores into: the base of the assigned field (`m_slots[i]` of
+  // `m_slots[i].op = opCode`, `this` of `m_opCode = opCode`), or the object a storing method
+  // is called on.  Null for any other save.
+  static const Expr *recordOf(const Stmt *Save) {
+    if (const auto *B = dyn_cast<BinaryOperator>(Save)) {
+      const auto *ME = dyn_cast<MemberExpr>(B->getLHS()->IgnoreParenImpCasts());
+      return ME && isa<FieldDecl>(ME->getMemberDecl()) ? ME->getBase() : nullptr;
+    }
+    if (const auto *MC = dyn_cast<CXXMemberCallExpr>(Save))
+      return MC->getImplicitObjectArgument();
+    return nullptr;
+  }
+  // A and B are the same expression, written only with names, fields, `this`, subscripts,
+  // `*`, integer literals and arithmetic: evaluating it changes nothing, and it names the
+  // same object both times as long as nothing in it is written in between.  The names in it
+  // go to `Named`.
+  static bool sameObject(const Expr *A, const Expr *B, llvm::SmallPtrSetImpl<const ValueDecl *> &Named) {
+    A = A->IgnoreParenImpCasts();
+    B = B->IgnoreParenImpCasts();
+    if (A->getStmtClass() != B->getStmtClass() || A->getType().isVolatileQualified())
+      return false;
+    if (isa<CXXThisExpr>(A))
+      return true;
+    if (const auto *RA = dyn_cast<DeclRefExpr>(A)) {
+      Named.insert(RA->getDecl());
+      return isa<VarDecl>(RA->getDecl()) && RA->getDecl() == cast<DeclRefExpr>(B)->getDecl();
+    }
+    if (const auto *MA = dyn_cast<MemberExpr>(A)) {
+      const auto *MB = cast<MemberExpr>(B);
+      Named.insert(MA->getMemberDecl());
+      return isa<FieldDecl>(MA->getMemberDecl()) && MA->getMemberDecl() == MB->getMemberDecl() && sameObject(MA->getBase(), MB->getBase(), Named);
+    }
+    if (const auto *SA = dyn_cast<ArraySubscriptExpr>(A)) {
+      const auto *SB = cast<ArraySubscriptExpr>(B);
+      return sameObject(SA->getBase(), SB->getBase(), Named) && sameObject(SA->getIdx(), SB->getIdx(), Named);
+    }
+    if (const auto *LA = dyn_cast<IntegerLiteral>(A))
+      return llvm::APInt::isSameValue(LA->getValue(), cast<IntegerLiteral>(B)->getValue());
+    if (const auto *UA = dyn_cast<UnaryOperator>(A)) {
+      const auto *UB = cast<UnaryOperator>(B);
+      return UA->getOpcode() == UO_Deref && UB->getOpcode() == UO_Deref && sameObject(UA->getSubExpr(), UB->getSubExpr(), Named);
+    }
+    if (const auto *BA = dyn_cast<BinaryOperator>(A)) {
+      const auto *BB = cast<BinaryOperator>(B);
+      return (BA->isAdditiveOp() || BA->isMultiplicativeOp()) && BA->getOpcode() == BB->getOpcode() &&
+             sameObject(BA->getLHS(), BB->getLHS(), Named) && sameObject(BA->getRHS(), BB->getRHS(), Named);
+    }
+    return false;
+  }
+  // Do the saves OpSave and SeqSave put the two values into one record?  Yes when they are
+  // one statement, or both store into the same object expression (sameObject) and, unless
+  // that object is the component itself, nothing between them in the handler could change
+  // what the expression names: no call, no construction, and no write other than to a local
+  // variable the expression does not mention.
+  static bool sameRecord(const Stmt *OpSave, const Stmt *SeqSave, const CXXMethodDecl *H, ASTContext &Context) {
+    if (OpSave == SeqSave)
+      return true;
+    const Expr *OpObject = recordOf(OpSave), *SeqObject = recordOf(SeqSave);
+    llvm::SmallPtrSet<const ValueDecl *, 8> Named;
+    if (!OpObject || !SeqObject || !sameObject(OpObject, SeqObject, Named))
+      return false;
+    if (isa<CXXThisExpr>(OpObject->IgnoreParenImpCasts()))
+      return true;
+    const SourceManager &SM = Context.getSourceManager();
+    SourceLocation First = SM.getExpansionLoc(OpSave->getBeginLoc()), Last = SM.getExpansionLoc(SeqSave->getBeginLoc());
+    if (SM.isBeforeInTranslationUnit(Last, First))
+      std::swap(First, Last);
+    llvm::SmallVector<const Stmt *, 32> Nodes;
+    collect<Stmt>(H->getBody(), Nodes);
+    for (const Stmt *N : Nodes) {
+      if (N == OpSave || N == SeqSave)
+        continue;
+      const SourceLocation At = SM.getExpansionLoc(N->getBeginLoc());
+      if (SM.isBeforeInTranslationUnit(At, First) || !SM.isBeforeInTranslationUnit(At, Last))
+        continue;
+      if (isa<CallExpr>(N) || isa<CXXConstructExpr>(N) || isa<CXXNewExpr>(N) || isa<CXXDeleteExpr>(N) || isa<LambdaExpr>(N))
+        return false;
+      const Expr *Target = nullptr;
+      if (const auto *B = dyn_cast<BinaryOperator>(N); B && B->isAssignmentOp())
+        Target = B->getLHS();
+      if (const auto *U = dyn_cast<UnaryOperator>(N); U && U->isIncrementDecrementOp())
+        Target = U->getSubExpr();
+      if (!Target)
+        continue;
+      const auto *R = dyn_cast<DeclRefExpr>(Target->IgnoreParenImpCasts());
+      const auto *V = R ? dyn_cast<VarDecl>(R->getDecl()) : nullptr;
+      if (!V || !V->hasLocalStorage() || V->getType()->isReferenceType() || Named.count(V))
+        return false;
+    }
+    return true;
   }
 
   struct ClassModel {
