@@ -221,15 +221,13 @@ one (gcov or gcovr failed), or a summary counts no lines, the row is
 UNCHECKED "coverage not measured" with what the coverage tools reported; it
 is never 0%.  A summary left by an earlier run is removed before the run.
 
-`basic-int-types` (clang-tidy) judges an `auto` variable by the declared type
-of its initializer: `const auto fuel = (fuelParam == 0) ? 1 : fuelParam` with
-a `U64 fuelParam` is a `U64`, although the arithmetic conversions leave only
-`unsigned long` to deduce.  The initializer is followed through parentheses,
-implicit conversions, the arms of `?:` and the operands of arithmetic to an
-operand declared with a sized typedef whose type is exactly the deduced one.
-Still reported: `auto x = 1`, `auto x = rawCall()` returning a basic type, a
-promotion (`auto x = u8 + 1` is an `int`), `sizeof`, and a basic type spelled
-out.
+`basic-int-types` (clang-tidy) treats an `auto` variable as on main: it is
+judged by the type the compiler deduces, which keeps the typedef when the
+initializer as a whole has it (`auto fuel = this->fuelGet()` with a `U64
+fuelGet`).  No rule of the tool's own is added for `auto`; the fixture
+`native/test/fixtures/basic_int_auto.cpp` records what is accepted and what
+is reported (`auto x = 1`, a raw call, a promotion, `sizeof`, arithmetic on a
+typedef operand, `(fuelParam == 0) ? 1 : fuelParam`).
 
 `command-response` accepts a handler that responds on every path, stores the
 opcode and sequence number in two members, or passes a record holding both

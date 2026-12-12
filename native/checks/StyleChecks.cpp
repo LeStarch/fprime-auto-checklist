@@ -345,11 +345,6 @@ public:
     const BuiltinType *Used = nullptr;
     if (!usesBasicInt(T, SM, Used, 0))
       return;
-    // `auto` takes the declared type of its initializer: `auto fuel = this->fuelGet()` with a
-    // U64 `fuelGet` is a U64, although only `unsigned long` is left to deduce.
-    if (const auto *V = dyn_cast<VarDecl>(D); V && V->getInit() && V->getType()->getContainedAutoType())
-      if (declaredAs(V->getInit(), plain(V->getType(), *Ctx), SM, 0))
-        return;
     if (Used->getKind() == BuiltinType::Char_S || Used->getKind() == BuiltinType::Char_U)
       if (isPlainCharIndirection(T))
         return;
@@ -417,27 +412,6 @@ private:
     if (const auto *DT = dyn_cast<DecayedType>(Ty))
       return usesBasicInt(DT->getOriginalType(), SM, Used, Depth + 1);
     return false;
-  }
-  static QualType plain(QualType T, ASTContext &C) {
-    return C.getCanonicalType(T.getNonReferenceType()).getUnqualifiedType();
-  }
-  // Is the initializer E, as written, an expression whose own type is the sized typedef `Deduced`
-  // (a call, member, cast or variable declared with it), or a conditional whose two arms both
-  // are?  Nothing is inferred from the operands of an arithmetic operator: `fuel * sizeof(n)`
-  // is whatever the conversions make it, as `sizeof(n)` alone is.
-  bool declaredAs(const Expr *E, QualType Deduced, const SourceManager &SM, unsigned Depth) const {
-    if (!E || Depth > 16)
-      return false;
-    E = E->IgnoreParenImpCasts();
-    if (const auto *EWC = dyn_cast<ExprWithCleanups>(E))
-      return declaredAs(EWC->getSubExpr(), Deduced, SM, Depth + 1);
-    if (const auto *CO = dyn_cast<ConditionalOperator>(E))
-      return declaredAs(CO->getTrueExpr(), Deduced, SM, Depth + 1) && declaredAs(CO->getFalseExpr(), Deduced, SM, Depth + 1);
-    if (isa<BinaryOperator>(E) || isa<UnaryOperator>(E) || isa<IntegerLiteral>(E) || isa<CharacterLiteral>(E) ||
-        isa<UnaryExprOrTypeTraitExpr>(E))
-      return false;
-    const BuiltinType *Used = nullptr;
-    return plain(E->getType(), *Ctx) == Deduced && !usesBasicInt(E->getType(), SM, Used, 0);
   }
   static bool isPlainCharIndirection(QualType T) {
     const Type *Ty = T.getTypePtr();

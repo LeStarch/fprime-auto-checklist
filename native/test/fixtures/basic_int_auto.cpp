@@ -1,4 +1,4 @@
-// fprime-basic-int-types: `auto` is judged by the declared type of its initializer.
+// fprime-basic-int-types: `auto` is judged by the type the compiler deduces, typedef kept or not.
 typedef unsigned long U64;
 typedef unsigned int U32;
 typedef unsigned char U8;
@@ -14,7 +14,7 @@ struct Comp {
     auto nested = flag ? (flag ? fuelParam : m_fuel) : this->paramGet_FUEL();
     const auto& ref = m_fuel;
     auto cast = static_cast<U32>(small);
-    // As on main: the compiler itself gives these expressions the typedef, nothing is inferred.
+    // The compiler itself gives these expressions the typedef.
     auto negated = -fuelParam;
     auto pick = flag ? fuelParam : 0UL;
     (void)negated; (void)pick;
@@ -31,7 +31,7 @@ struct Comp {
     auto compared = (n < 2) + 0; // flagged
     auto size = sizeof(n); // flagged
     unsigned long spelled = m_fuel; // flagged
-    // Round 13: nothing is inferred from an operand; only the whole initializer's own type counts.
+    // Nothing is inferred from an operand.
     auto scaled = this->paramGet_FUEL() * sizeof(n); // flagged
     auto twice = fuelParam * 2; // flagged
     auto sum = fuelParam + m_fuel; // flagged
