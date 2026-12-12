@@ -15,7 +15,7 @@ and -- at close-out -- the tool's NO / UNCHECKED rows to read).  ``decide``
 records each decision in the Markdown itself: the Status cell reads
 ``<status> @<commit>`` (tool), ``… by review`` or ``… overridden by reviewer``,
 so the Markdown is the only record and staleness is judged per row on the next
-run from the commit in the stamp (section fingerprints or a section-scoped git diff).
+run from the section fingerprints (none to compare with is stale).
 """
 
 from __future__ import annotations
@@ -157,7 +157,7 @@ def apply_decisions(
         # A reviewer's YES needs no note; NO and N/A carry their one-line reason.
         notes = [] if decision.status == YES else [n for n in decision.notes if not n.startswith("STALE")]
         if decision.fingerprint is None or current_fp is None:
-            notes.append(f"STALE?: no fingerprint to compare with the review at {decision.stamp()}; re-review.")
+            notes.append(f"STALE: no fingerprint to compare with the review at {decision.stamp()}; re-review.")
             outcome[verdict.item.id] = "stale"
         elif not same_inputs:
             notes.append(

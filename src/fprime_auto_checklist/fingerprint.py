@@ -43,8 +43,12 @@ def fpp_files(module_dir: Path) -> List[Path]:
     return sorted(out)
 
 
+#: Hashed first: a fingerprint written when the sections had other inputs matches nothing now.
+_FORMAT = b"sections-2\0"
+
+
 def digest(module_dir: Path, paths: Iterable[Path]) -> str:
-    h = hashlib.sha256()
+    h = hashlib.sha256(_FORMAT)
     for path in sorted(set(paths)):
         try:
             data = path.read_bytes()

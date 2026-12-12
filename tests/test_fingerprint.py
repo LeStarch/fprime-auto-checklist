@@ -1,5 +1,7 @@
 """Per-section fingerprints and section-scoped staleness."""
 
+import hashlib
+
 from fprime_auto_checklist import carry, fingerprint, results
 
 
@@ -62,12 +64,23 @@ def test_carried_rows_are_stale_only_when_their_section_changed(tmp_path):
     assert not any(n.startswith("STALE") for n in rows["4.3"].notes)  # UT sources unchanged
 
 
-def test_without_fingerprints_falls_back_to_whole_module_comparison(tmp_path):
+def test_a_fingerprint_written_for_other_section_inputs_matches_nothing_now(tmp_path):
+    """The format is part of the hash, so a line an older tool wrote for the same files is a mismatch (STALE)."""
+    m = tmp_path / "M"
+    m.mkdir()
+    (m / "M.cpp").write_text("int x;\n")
+    old = hashlib.sha256()
+    old.update(b"M.cpp\0int x;\n\0")
+    now = fingerprint.section_fingerprints(m)
+    assert now["3"] != old.hexdigest()[: len(now["3"])]
     md = tmp_path / "prev.md"
-    md.write_text("| # | Item | Status | Notes |\n|---|---|---|---|\n| 1.4 | memory | YES | CL-6: reviewed |\n")
+    md.write_text(
+        f"_Section fingerprints (inputs each section judges): 3={old.hexdigest()[: len(now['3'])]}_\n"
+        "| # | Item | Status | Notes |\n|---|---|---|---|\n| 3.33 | names | YES | CL-3: reviewed |\n"
+    )
     rerun = results.judge_all({}, results.CodeqlEvidence(ran=False, reason="skipped"))
-    carry.apply_previous(rerun, carry.parse_previous(md), changed=True, fingerprints={"1": "abc"})
-    assert any(n.startswith("STALE: the SDD changed") for n in {v.item.id: v for v in rerun}["1.4"].notes)
+    carry.apply_previous(rerun, carry.parse_previous(md), changed=False, fingerprints=now)
+    assert any(n.startswith("STALE: ") for n in {v.item.id: v for v in rerun}["3.33"].notes)
 
 
 def test_a_model_change_makes_the_rows_that_read_the_model_stale(tmp_path):

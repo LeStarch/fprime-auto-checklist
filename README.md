@@ -329,7 +329,8 @@ hand-edited — and a justification goes in Notes only where a reader could not
 otherwise tell why: an override, or a reviewer's NO / N/A (one clause). A
 reviewer's YES carries no note; a tool NO keeps the tool's own finding. On the
 next `run --previous`, `by review` rows carry (flagged `STALE:` and re-queued
-when the inputs their section judges changed since the stamped commit) and an
+when the inputs their section judges changed, or the previous checklist has
+no fingerprint to show they did not) and an
 override holds while those inputs are unchanged and the tool still disagrees —
 otherwise the tool's verdict stands again. `--from decisions.json` records a
 batch (`[{"id", "status", "notes": [..]}]`). The evidence behind every tool
@@ -356,9 +357,12 @@ disagrees; tool rows are always recomputed. Staleness is judged per section —
 section 1 (requirements) the SDD, section 2 (design) the SDD and FPP model,
 section 3 (implementation) the FPP model and the non-test sources, section 4
 (unit testing) the FPP model and the `test/ut` sources (the review rows of
-both read the model: 3.12, 3.33, 3.38, 4.3) — from the per-section fingerprints in the rendered header
-when both sides have them, else from a `git diff` of that section's files
-between the stamped commit and HEAD. A stale review row is flagged `STALE:` and
+both read the model: 3.12, 3.33, 3.38, 4.3) — from the per-section
+fingerprints in the rendered header. A previous checklist with no fingerprint
+line, without the section in it, or with fingerprints an older version of the
+tool wrote (the format is part of the hash, so they match nothing) makes
+every carried review decision `STALE:`; git is not asked instead, because a
+commit comparison does not see uncommitted work. A stale review row is flagged `STALE:` and
 re-queued; a stale override is dropped (the tool's verdict stands until the
 reviewer overrides again).
 

@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from fprime_auto_checklist import carry, checklist, render, results
 
 
@@ -31,7 +33,8 @@ def test_reviewer_decisions_survive_a_rerun(tmp_path):
     assert previous.rows["1.4"][0] == results.YES and previous.rows["3.21"][0] == results.NA
 
     rerun = _fresh()
-    carried = carry.apply_previous(rerun, previous, changed=False)
+    previous.fingerprints = {"1": "aa", "3": "bb"}
+    carried = carry.apply_previous(rerun, previous, changed=False, fingerprints=dict(previous.fingerprints))
     again = {v.item.id: v for v in rerun}
     assert carried == ["1.4", "3.21"]
     assert again["1.4"].status == results.YES and again["1.4"].notes == []  # a YES is silent
@@ -154,3 +157,46 @@ def test_note_with_a_pipe_round_trips(tmp_path):
     assert row.status == results.NO
     assert row.notes == ["SDD table header `| Name | Description |` has no port column."]
     assert len(carry.parse_document(path).verdicts) == len(verdicts)
+
+
+def _decided(tmp_path, fingerprint_line=""):
+    """A previous checklist with one reviewer YES on 1.4, as an older tool wrote it."""
+    md = tmp_path / "prev.md"
+    md.write_text(
+        "# Checklist\n_Generated at `abcdef123456`._\n"
+        + fingerprint_line
+        + "\n| # | Item | Status | Notes |\n|---|---|---|---|\n| 1.4 | memory | YES | CL-6: reviewed |\n"
+    )
+    return carry.parse_previous(md)
+
+
+@pytest.mark.parametrize("changed", [False, True, None])
+def test_a_decision_from_a_checklist_without_fingerprints_is_stale_whatever_git_says(tmp_path, changed):
+    rerun = _fresh()
+    carried = carry.apply_previous(rerun, _decided(tmp_path), changed=changed, fingerprints={"1": "abc"})
+    row = {v.item.id: v for v in rerun}["1.4"]
+    assert carried == ["1.4"]
+    assert any(n.startswith("STALE: ") for n in row.notes) and not any(n.startswith("STALE?") for n in row.notes)
+
+
+def test_a_decision_is_stale_when_the_previous_line_lacks_its_section(tmp_path):
+    rerun = _fresh()
+    previous = _decided(tmp_path, "_Section fingerprints (inputs each section judges): 3=abc_\n")
+    assert previous.fingerprints == {"3": "abc"}
+    carry.apply_previous(rerun, previous, changed=False, fingerprints={"1": "abc", "3": "abc"})
+    assert any(n.startswith("STALE: ") for n in {v.item.id: v for v in rerun}["1.4"].notes)
+
+
+def test_a_decision_is_stale_when_this_run_has_no_fingerprints(tmp_path):
+    rerun = _fresh()
+    previous = _decided(tmp_path, "_Section fingerprints (inputs each section judges): 1=abc_\n")
+    carry.apply_previous(rerun, previous, changed=False)
+    assert any(n.startswith("STALE: ") for n in {v.item.id: v for v in rerun}["1.4"].notes)
+
+
+def test_a_matching_fingerprint_still_carries_silently(tmp_path):
+    rerun = _fresh()
+    previous = _decided(tmp_path, "_Section fingerprints (inputs each section judges): 1=abc_\n")
+    carry.apply_previous(rerun, previous, changed=True, fingerprints={"1": "abc"})
+    row = {v.item.id: v for v in rerun}["1.4"]
+    assert row.status == results.YES and not any(n.startswith("STALE") for n in row.notes)

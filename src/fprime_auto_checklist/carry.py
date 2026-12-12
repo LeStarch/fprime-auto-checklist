@@ -107,24 +107,6 @@ def parse_previous(path: Path, json_path: Optional[Path] = None) -> PreviousChec
     return previous
 
 
-def section_sources_changed(
-    project: Path, module: Path, section: str, since: Optional[str], current: Optional[str]
-) -> Optional[bool]:
-    """Did the files ``section`` judges change between ``since`` and ``current``? (git; None when it cannot tell)."""
-    if not since or not current:
-        return None
-    if since == current or current.startswith(since) or since.startswith(current):
-        return False
-    from .fingerprint import section_inputs
-
-    paths = section_inputs(module).get(section) or []
-    rels = [str(q.resolve().relative_to(project.resolve())) for q in paths if q.exists()]
-    if not rels:
-        return None
-    proc = _git.run(["diff", "--quiet", since, current, "--", *rels], cwd=project, timeout=None)
-    return False if proc.returncode == 0 else True if proc.returncode == 1 else None
-
-
 def sources_changed(project: Path, module_rel: str, since: Optional[str], current: Optional[str]) -> Optional[bool]:
     """True/False when git can compare the module between the two commits, None when it cannot."""
     if not since or not current:
@@ -156,11 +138,13 @@ def section_changed(
 ) -> Optional[bool]:
     """Did the inputs of ``section`` change since the previous checklist?
 
-    Compares the section fingerprints when both sides recorded them; otherwise falls back to
-    the whole-module git comparison (``fallback``), or None when nothing can be compared."""
+    Compares the section fingerprints when both sides recorded them.  Without a fingerprint on
+    either side the answer is None, whatever git says about the commits: a commit comparison
+    does not see uncommitted work, and a fingerprint of an older format (it differs from any
+    current one) or none at all says nothing about what the reviewer saw."""
     if fingerprints and section in fingerprints and section in previous.fingerprints:
         return fingerprints[section] != previous.fingerprints[section]
-    return fallback
+    return None
 
 
 def apply_previous(
@@ -179,10 +163,10 @@ def apply_previous(
     Stamped ``overridden by reviewer`` rows carry over a tool verdict too (while the section's inputs are unchanged
     since the row's commit and the tool still disagrees).
 
-    A carried row is flagged STALE only when the inputs its own section judges changed
-    (per-section ``fingerprints``); ``changed`` is the whole-module fallback when the previous
-    checklist recorded no fingerprints.  Decided rows that cannot be recognised as former
-    review rows are appended to ``skipped``."""
+    A carried row is flagged STALE when the inputs its own section judges changed
+    (per-section ``fingerprints``), and also when the previous checklist recorded no
+    fingerprint for the section: a decision is never carried silently on a commit comparison.
+    Decided rows that cannot be recognised as former review rows are appended to ``skipped``."""
     carried: List[str] = []
     for verdict in verdicts:
         if verdict.item.id in previous.decisions:
@@ -199,8 +183,6 @@ def apply_previous(
             if verdict.status == status:
                 continue  # the tool now agrees: the override is moot, the tool row stands
             section_state = section_changed(previous, fingerprints, section, changed)
-            if section_state is None and project is not None and module is not None:
-                section_state = section_sources_changed(project, module, section, row_commit, current)
             if section_state is not False:
                 continue  # inputs changed (or unknown): the tool's verdict stands, the reviewer may override again
             verdict.status, verdict.kind, verdict.commit = status, OVERRIDE, row_commit
@@ -218,14 +200,12 @@ def apply_previous(
             notes = []
         inputs = SECTION_INPUTS.get(section, "the component")
         section_state = section_changed(previous, fingerprints, section, changed)
-        if section_state is None and project is not None and module is not None:
-            section_state = section_sources_changed(project, module, section, row_commit, current)
         if section_state is True:
             notes.append(f"STALE: {inputs} changed since {reviewed_at}; re-review.")
         elif section_state is None:
             notes.append(
-                f"STALE?: cannot tell whether {inputs} changed since the review "
-                "(no fingerprint or commit to compare); re-review."
+                f"STALE: the previous checklist records no fingerprint of {inputs} to compare with, "
+                "so the decision cannot be shown to cover what is there now; re-review."
             )
         verdict.status, verdict.notes, verdict.kind, verdict.commit = status, notes, BY_REVIEW, row_commit
         carried.append(verdict.item.id)
