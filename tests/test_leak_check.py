@@ -408,7 +408,7 @@ def test_a_test_of_a_nested_module_is_run_but_is_not_the_modules_own(project):
     project.add("Lib_Comp_Nested_ut_exe", here="nested")
     code, record = project.run()
     assert record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
-    assert "1 test(s) below it ran clean" in record["detail"]
+    assert "1 other test(s) ran clean" in record["detail"]
     assert "Lib_Comp_Nested_ut_exe" in (project.root / "targets.txt").read_text()
     project.add("Lib_Comp_ut_exe")
     shutil.rmtree(project.root / "reply")
@@ -620,3 +620,63 @@ def test_a_linked_cache_is_unchecked(project, tmp_path_factory):
     project.cache.symlink_to(elsewhere)
     code, record = project.run()
     assert record["status"] == "skip" and "another location" in record["detail"]
+
+
+def test_a_leaking_test_named_after_the_module_but_registered_beside_it_fails_the_module(project):
+    """The reviewer's case A: a sibling directory registers <module>_ut_exe; main finds it by name."""
+    project.add("Lib_Comp_unit")
+    project.add("Lib_Comp_ut_exe", LEAK, here=project.root / "Lib" / "CompTests")
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail" and "Lib_Comp_ut_exe" in record["failures"][0]
+
+
+def test_a_leaking_test_named_after_the_module_but_registered_above_it_fails_the_module(project):
+    """The reviewer's case B: the parent directory registers <module>_ut_exe."""
+    project.add("Lib_Comp_unit")
+    project.add("Lib_Comp_ut_exe", LEAK, here=project.root / "Lib")
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail" and "Lib_Comp_ut_exe" in record["failures"][0]
+
+
+def test_a_test_named_after_the_module_is_found_by_its_executable_too(project):
+    project.add("Lib_Comp_unit")
+    project.add("Lib_Comp_ut_exe", LEAK, here=project.root / "Lib" / "CompTests")
+    project.tests[-1]["name"] = "AnotherName"
+    code, record = project.run()
+    assert code == 1 and record["status"] == "fail" and record["failures"][0].startswith("AnotherName: ")
+
+
+def test_clean_tests_inside_and_outside_the_module_pass_together(project):
+    project.add("Lib_Comp_unit")
+    project.add("Lib_Comp_ut_exe", here=project.root / "Lib" / "CompTests")
+    code, record = project.run()
+    assert record["status"] == "pass" and "2 unit test executable(s)" in record["detail"]
+    assert "Lib_Comp_ut_exe" in record["detail"]
+
+
+def test_a_test_named_after_the_module_outside_it_counts_as_its_own(project):
+    """Main's rule selects it, so it is enough for the module to be judged."""
+    project.add("Lib_Comp_ut_exe", here=project.root / "Lib" / "CompTests")
+    code, record = project.run()
+    assert record["status"] == "pass" and "1 unit test executable(s)" in record["detail"]
+
+
+def test_a_test_outside_the_module_that_cannot_be_rebuilt_is_unchecked(project):
+    project.add("Lib_Comp_unit")
+    project.add("Lib_Comp_ut_exe", here=project.root / "Lib" / "CompTests", instrumented=False)
+    assert project.run()[1]["status"] == "skip"
+    project.tests[-1]["command"] = None
+    project.tests[-1] = {k: v for k, v in project.tests[-1].items() if v is not None}
+    code, record = project.run()
+    assert record["status"] == "skip" and "Lib_Comp_ut_exe has no command" in record["detail"]
+
+
+def test_the_test_of_a_sibling_with_a_longer_name_is_never_this_modules(project):
+    """Negative: Lib/CompBar's leaking test is not selected for Lib/Comp, by directory or by name."""
+    project.add("Lib_Comp_ut_exe")
+    project.add("Lib_CompBar_ut_exe", LEAK, here=project.root / "Lib" / "CompBar")
+    project.add("Lib_Comp_ut_exe_more", LEAK, here=project.root / "Lib" / "CompBar")
+    project.add("Other_Lib_Comp_ut_exe", LEAK, here=project.root / "Lib" / "CompBar")
+    code, record = project.run()
+    assert record["status"] == "pass" and "1 unit test executable(s)" in record["detail"]
+    assert (project.root / "targets.txt").read_text().split() == ["bin/Linux/Lib_Comp_ut_exe"]

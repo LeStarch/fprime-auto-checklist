@@ -10,7 +10,9 @@ anything that calls them): the tests there and further down belong to that modul
 directory that only registers unit tests belongs to the module above it.  Which directory
 registers a module is read from the build itself (the CMake file API's record of the command
 that created each target), not from the text of a ``CMakeLists.txt``; when the build does not
-say, nothing is checked.  Each selected test is
+say, nothing is checked.  Tests of modules below are run as well, and so is a test registered
+anywhere else that is the executable named after the module (``<module path>_ut_exe``): a
+test left out can never give a pass.  Each selected test is
 brought up to date by building its executable as a target in the cache
 (``cmake --build <cache> --target <executable>``) and only then run, directly, in the working
 directory CMake gave it, with an environment the check controls.  CTest only lists the tests;
@@ -174,13 +176,22 @@ def _property(test: dict, name: str):
     return None
 
 
+def _named_after(test: dict, named: str) -> bool:
+    """Whether the test is, or runs, the executable ``<module path with underscores>_ut_exe``."""
+    command = test.get("command")
+    runs = Path(command[0]).name if isinstance(command, list) and command and isinstance(command[0], str) else None
+    return named in (test.get("name"), runs)
+
+
 def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
     """(the tests to run as CTest lists them in the build cache, why none is the module's own) or (None, why not).
 
     Every test registered in the module directory or anywhere below it is run, those of nested
-    modules included, so leaving a test out can never give YES.  A test is the module's *own* when
-    no directory on the way down to it registers a module; the second value is "" when at least one
-    test is, and the module is only judged then."""
+    modules included, and so is every test registered anywhere else that is the executable named
+    after the module (``<module path with underscores>_ut_exe``), so leaving a test out can never
+    give YES.  A test in the tree is the module's *own* when no directory on the way down to it
+    registers a module; a test from outside the tree is, being named after the module.  The second
+    value is "" when at least one test is the module's own, and the module is only judged then."""
     modules, unknown, why = module_directories(cache)
     if modules is None:
         return None, why
@@ -201,11 +212,19 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
     if len(tests) != len(listing["tests"]):
         return None, f"'ctest --show-only=json-v1' in {cache.name} gave a test list that is not understood"
     here, selected, own, undecided = module.resolve(), [], False, set()
+    try:
+        named = here.relative_to(cache.resolve().parent).as_posix().replace("/", "_") + "_ut_exe"
+    except ValueError:
+        return None, f"{cache.name} is not the build cache of the checkout that holds the module"
     for test in tests:
         where = _registering_directory(test, graph)
         if where is None:
             return None, f"test {test.get('name')} in {cache.name} does not say which directory registered it"
         if where != here and here not in where.parents:
+            # Registered elsewhere: run when it is the executable named after the module, wherever it is.
+            if _named_after(test, named):
+                selected.append(test)
+                own = True
             continue
         below = [d for d in [where, *where.parents] if here in d.parents]
         selected.append(test)
@@ -224,7 +243,7 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
         )
     return selected, (
         f"no unit test of this module's own is registered in {cache.name} (in the module directory, or in a "
-        "directory below it with no module, library or implementation registered on the way down)"
+        f"directory below it with no module, library or implementation registered on the way down, or as {named})"
     )
 
 
@@ -350,7 +369,7 @@ def judge(module: Path, cache: Path):
     if unproven:
         return [], "; ".join(sorted(unproven)), ""
     if no_own:
-        return [], f"{no_own}, so no leak check counts for it ({len(tests)} test(s) below it ran clean)", ""
+        return [], f"{no_own}, so no leak check counts for it ({len(tests)} other test(s) ran clean)", ""
     names = ", ".join(sorted(str(test["name"]) for test in tests))
     return [], None, f"{len(tests)} unit test executable(s) rebuilt and run directly, clean under LeakSanitizer: {names}"
 
