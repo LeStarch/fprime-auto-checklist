@@ -684,8 +684,83 @@ private:
     llvm::SmallVector<const Stmt *, 32> Nodes;
     collect<Stmt>(Body, Nodes);
     for (const Stmt *N : Nodes)
-      if (changes(N, F, Saves) || changedByOwnCall(N, F, Saves, Class, Seen, Depth))
+      if (changes(N, F, Saves) || (ownCall(N, Class) ? changedByOwnCall(N, F, Saves, Class, Seen, Depth) : runsUnreadCode(N, F, Seen, Depth)))
         return true;
+    return false;
+  }
+  // The function may change a saved F, or cannot be read: it has no body in this translation
+  // unit, is virtual or a builtin, or its body writes, by any route, an object that could be
+  // or hold F, or runs such a function.  Inside a callee the saved storage has no name, so
+  // only the type of what is written says whether it is reached.
+  static bool unreadOrWrites(const FunctionDecl *Callee, const ValueDecl *F, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
+    if (!Callee)
+      return true;
+    if (Callee->isTrivial())
+      return false; // a trivial constructor, destructor or copy runs no code
+    const FunctionDecl *Def = nullptr;
+    const auto *M = dyn_cast<CXXMethodDecl>(Callee);
+    if (Depth > 4 || Callee->getBuiltinID() != 0 || (M && M->isVirtual()) || !Callee->hasBody(Def) || Def->isDependentContext())
+      return true;
+    if (!Seen.insert(Def).second)
+      return false;
+    const std::pair<Chain, bool> Unnamed[] = {{Chain(), false}};
+    llvm::SmallVector<const Stmt *, 32> Nodes;
+    collect<Stmt>(Def->getBody(), Nodes);
+    if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Def))
+      for (const CXXCtorInitializer *Init : Ctor->inits())
+        collect<Stmt>(Init->getInit(), Nodes);
+    for (const Stmt *N : Nodes)
+      if (changes(N, F, Unnamed) || runsUnreadCode(N, F, Seen, Depth + 1))
+        return true;
+    if (const auto *Dtor = dyn_cast<CXXDestructorDecl>(Def))
+      return leavesUnread(QualType(Dtor->getParent()->getTypeForDecl(), 0), F, Seen, Depth + 1, false);
+    return false;
+  }
+  // Destroying an object of type T runs a destructor that may change F or cannot be read.
+  static bool leavesUnread(QualType T, const ValueDecl *F, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth, bool Self = true) {
+    T = T.getNonReferenceType().getCanonicalType();
+    while (const auto *A = dyn_cast<ArrayType>(T.getTypePtr()))
+      T = A->getElementType().getCanonicalType();
+    const CXXRecordDecl *RD = T->getAsCXXRecordDecl();
+    RD = RD ? RD->getDefinition() : nullptr;
+    if (!RD)
+      return T->isRecordType() || T->isDependentType();
+    if (RD->hasTrivialDestructor())
+      return false;
+    if (Depth > 6)
+      return true;
+    if (Self)
+      if (const CXXDestructorDecl *D = RD->getDestructor(); D && !D->isImplicit() && !D->isDefaulted())
+        return unreadOrWrites(D, F, Seen, Depth);
+    for (const CXXBaseSpecifier &B : RD->bases())
+      if (leavesUnread(B.getType(), F, Seen, Depth + 1))
+        return true;
+    for (const FieldDecl *Fd : RD->fields())
+      if (leavesUnread(Fd->getType(), F, Seen, Depth + 1))
+        return true;
+    return false;
+  }
+  // Statement N runs code, other than a call on `this` followed by changedByOwnCall, that may
+  // change a saved F or cannot be read: a call, a constructor, the destructor of a local or a
+  // temporary.
+  static bool runsUnreadCode(const Stmt *N, const ValueDecl *F, llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
+    if (const auto *Call = dyn_cast<CallExpr>(N)) {
+      if (isa<CXXPseudoDestructorExpr>(Call->getCallee()->IgnoreParenImpCasts()))
+        return false;
+      return unreadOrWrites(Call->getDirectCallee(), F, Seen, Depth);
+    }
+    if (const auto *Ctor = dyn_cast<CXXConstructExpr>(N))
+      return unreadOrWrites(Ctor->getConstructor(), F, Seen, Depth) || leavesUnread(Ctor->getType(), F, Seen, Depth);
+    if (const auto *DS = dyn_cast<DeclStmt>(N)) {
+      for (const Decl *D : DS->decls())
+        if (const auto *V = dyn_cast<VarDecl>(D); V && leavesUnread(V->getType(), F, Seen, Depth))
+          return true;
+      return false;
+    }
+    if (isa<CXXNewExpr>(N) || isa<CXXDeleteExpr>(N) || isa<LambdaExpr>(N))
+      return true;
+    if (isa<CXXBindTemporaryExpr>(N) || isa<MaterializeTemporaryExpr>(N))
+      return leavesUnread(cast<Expr>(N)->getType(), F, Seen, Depth);
     return false;
   }
   static bool changedByOwnCall(const Stmt *N, const ValueDecl *F, llvm::ArrayRef<std::pair<Chain, bool>> Saves, const CXXRecordDecl *Class,
@@ -732,7 +807,8 @@ private:
       llvm::SmallPtrSet<const FunctionDecl *, 8> Seen;
       if (const auto *C = dyn_cast<CallExpr>(N); C && isDirectResponse(C, Op, Seq, M))
         continue;
-      if (!changes(N, F, Saves) && !changedByOwnCall(N, F, Saves, H->getParent(), Seen, 0))
+      if (!changes(N, F, Saves) &&
+          !(ownCall(N, H->getParent()) ? changedByOwnCall(N, F, Saves, H->getParent(), Seen, 0) : runsUnreadCode(N, F, Seen, 0)))
         continue;
       // the block this happens in
       const Stmt *Inner = N;

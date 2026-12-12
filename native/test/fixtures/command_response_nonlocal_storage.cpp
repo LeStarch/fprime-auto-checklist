@@ -61,7 +61,7 @@ struct Comp {
   // Accepted: cleared first, then saved.
   void I_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cur.opCode = 0; m_cur.cmdSeq = 0; m_cur.opCode = opCode; m_cur.cmdSeq = cmdSeq; }
   // Accepted: the pair is cleared only on an error branch that responds (Svc/CmdSequencer CS_RUN).
-  bool failed() const;
+  bool m_bad; bool failed() const { return m_bad; }
   void J_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) {
     m_cur.opCode = opCode; m_cur.cmdSeq = cmdSeq;
     if (failed()) { m_cur.opCode = 0; m_cur.cmdSeq = 0; cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::EXECUTION_ERROR); return; }
@@ -107,7 +107,7 @@ struct Readers {
 // Review round 2, row 9: a pair saved through a reference to a member slot, then the slot wiped.
 struct Table {
   void cmdResponse_out(FwOpcodeType opCode, U32 cmdSeq, Fw::CmdResponse::T response);
-  bool failed() const;
+  bool m_bad; bool failed() const { return m_bad; }
   Entry m_table[4]; Entry m_one;
   void N21_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Entry& slot = m_table[0]; slot.opCode = opCode; slot.cmdSeq = cmdSeq; slot = Entry(); } // flagged
   void N22_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; m_one = Entry(); } // flagged
@@ -118,9 +118,10 @@ struct Table {
 };
 // Round 3: a record saved to, then wiped by memset or by a call that may change it.
 void* memset(void* dest, int value, unsigned long size);
-struct Rec { FwOpcodeType opCode; U32 cmdSeq; void clear(); U32 age() const; };
+struct Rec { FwOpcodeType opCode; U32 cmdSeq; void clear(); U32 age() const { return cmdSeq; } U32 far() const; };
 void reset_(Rec& r);
-void inspect_(const Rec& r);
+inline void inspect_(const Rec& r) { (void)r; }
+void inspectFar_(const Rec& r);
 struct Wiped {
   void cmdResponse_out(FwOpcodeType op, U32 seq, Fw::CmdResponse::T r);
   Rec m_table[4]; Rec m_one;
@@ -133,16 +134,19 @@ struct Wiped {
   void R_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { Rec& s = m_table[i]; memset(&s, 0, sizeof(s)); s.clear(); s.opCode = opCode; s.cmdSeq = cmdSeq; }
   void S_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; inspect_(m_one); (void)m_one.age(); }
   void T_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; if (m_one.age() > 3) { m_one.clear(); cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } }
+  // Refused though safe: a function with no body here is called after the save.
+  void N75_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; inspectFar_(m_one); } // flagged
+  void N76_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_one.opCode = opCode; m_one.cmdSeq = cmdSeq; (void)m_one.far(); } // flagged
 };
 // Round 4, row 4: after the save, anything that may change the record, its array or an element refuses.
 struct Pair { FwOpcodeType opCode; U32 cmdSeq; void clear(); };
 void wipeAll(Pair* table, U32 count);
 void wipeOps(FwOpcodeType* ops);
-void look(const Pair* table, U32 count);
+inline void look(const Pair* table, U32 count) { (void)table; (void)count; }
 static Pair g_tab[4];
 struct Slots {
   void cmdResponse_out(FwOpcodeType op, U32 seq, Fw::CmdResponse::T r);
-  bool failed() const;
+  bool m_bad; bool failed() const { return m_bad; }
   Pair m_tab[4]; FwOpcodeType m_ops[4]; U32 m_seqs[4]; U32 m_count; Pair* m_ptr; Pair m_other;
   void wipeMine() { m_tab[0].clear(); }
   void quiet() { m_count++; }
@@ -169,7 +173,10 @@ struct Slots {
   // Accepted: nothing after the save can change it, or the block that wipes it answers.
   void U_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { memset(m_tab, 0, sizeof(m_tab)); m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; look(m_tab, 4); quiet(); m_count = i; }
   void V_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_ops[i] = opCode; m_seqs[i] = cmdSeq; if (failed()) { wipeAll(m_tab, 4); m_ops[i] = 0; cmdResponse_out(opCode, cmdSeq, Fw::CmdResponse::OK); } }
-  void W_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; Pair local; local.clear(); m_other.clear(); }
+  void W_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; Pair local; local.opCode = 0; m_other.cmdSeq = 0; }
+  // Refused though safe: a function with no body here is called after the save.
+  void N77_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; Pair local; local.clear(); } // flagged
+  void N78_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; m_other.clear(); } // flagged
 };
 // Round 4, row 5: a local record handed off must hold both values at the hand-off, whole.
 struct Item { FwOpcodeType opCode; U32 cmdSeq; U32 other; void clear(); void set(FwOpcodeType op, U32 seq); U32 age() const; };
@@ -177,7 +184,7 @@ struct Box { int send(const U8* data, unsigned long size); void put(Item item); 
 void scrub(Item& item);
 struct Sender {
   void cmdResponse_out(FwOpcodeType op, U32 seq, Fw::CmdResponse::T r);
-  bool failed() const;
+  bool m_bad; bool failed() const { return m_bad; }
   Box m_q;
   void N46_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; memset(&e, 0, sizeof(e)); m_q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
   void N47_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.opCode = opCode; e.cmdSeq = cmdSeq; e.clear(); m_q.send(reinterpret_cast<U8*>(&e), sizeof(e)); } // flagged
@@ -200,3 +207,42 @@ struct Sender {
   void Y_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e; e.set(opCode, cmdSeq); m_q.send(reinterpret_cast<U8*>(&e), sizeof(Item)); }
   void Z_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { Item e{opCode, cmdSeq, 0}; m_q.put(e); }
 };
+
+// A call after the save must be one whose body is here and writes no record of the saved kind.
+struct Calls; extern Calls* g_calls; void freeOpaque_(); void freeWipes_(); inline void freeClean_(U32 v) { (void)v; }
+struct Stranger { void go(); void goConst() const; U32 m_n; void count() { m_n++; } };
+struct Guard { Guard(); ~Guard(); };
+struct Scrub { ~Scrub() { g_calls = nullptr; freeWipes_(); } };
+struct Calls {
+  Pair m_tab[4]; Pair* m_p; Calls* m_self; Stranger m_o; U32 m_count;
+  void cmdResponse_out(FwOpcodeType op, U32 seq, Fw::CmdResponse::T r);
+  void wipeAll() { for (U32 k = 0; k < 4; k++) { m_tab[k] = Pair(); } }
+  void constVis() const { m_p->opCode = 0; m_p->cmdSeq = 0; }
+  void constVisSelf() const { m_self->wipeAll(); }
+  void constVisGlobal() const { g_calls->wipeAll(); }
+  void constCast() const { const_cast<Calls*>(this)->wipeAll(); }
+  void constOpaque() const;
+  static void statVis() { g_calls->wipeAll(); }
+  static void statOpaque();
+  U32 constReads() const { return m_tab[0].cmdSeq + m_count; }
+  void bump() { m_count++; freeClean_(m_count); }
+  void N60_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; constVis(); } // flagged
+  void N61_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; constVisSelf(); } // flagged
+  void N62_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; constVisGlobal(); } // flagged
+  void N63_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; constCast(); } // flagged
+  void N64_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; constOpaque(); } // flagged
+  void N65_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; freeOpaque_(); } // flagged
+  void N66_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; freeWipes_(); } // flagged
+  void N67_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; statVis(); } // flagged
+  void N68_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; statOpaque(); } // flagged
+  void N69_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; m_o.go(); } // flagged
+  void N70_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; m_o.goConst(); } // flagged
+  // attacks of our own: constructor, destructor, a lambda, a function pointer
+  void N71_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; Guard g; (void)g; } // flagged
+  void N72_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; Scrub s; (void)s; } // flagged
+  void N73_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; auto f = [this]() { wipeAll(); }; f(); } // flagged
+  void N74_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; void (*f)() = freeWipes_; f(); } // flagged
+  // Accepted: the bodies are here and write no Pair.
+  void V_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; m_count += constReads(); bump(); freeClean_(i); m_o.count(); }
+};
+void freeWipes_() { g_calls->wipeAll(); }
