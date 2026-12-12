@@ -445,13 +445,32 @@ def _commands(script: str):
             previous = command
 
 
+_BUILD_FLAGS = {"-v", "--verbose", "--all"}
+_BUILD_FLAGS_WITH_VALUE = {"-j", "--jobs", "-r", "--build-root", "--build-cache"}
+
+
 def _is_build(command: str) -> bool:
-    """``fprime-util build`` of the whole directory: not ``check``, not a unit-test build
-    (``--ut``), not limited to a ``--target``."""
+    """``fprime-util build`` of the whole directory, with only options known to leave it one.
+
+    Accepted: ``--all``, ``-v``, ``-j``/``--jobs``, ``--build-root``, ``--build-cache``, a
+    platform name, a redirection.  Any other option refuses: ``--ut`` (a unit-test build),
+    ``--target`` (part of the project), ``-d``/``-p`` (another directory), ``--help``,
+    ``--dry-run`` and whatever this reader does not know.
+    """
     words = command.split()
-    return words[:2] == ["fprime-util", "build"] and not any(
-        word.startswith(("--ut", "--target")) for word in words[2:]
-    )
+    if words[:2] != ["fprime-util", "build"]:
+        return False
+    skip = False
+    for word in words[2:]:
+        if skip:
+            skip = False
+        elif word in _BUILD_FLAGS_WITH_VALUE or re.fullmatch(r"\d*(>>?|<)", word):
+            skip = True
+        elif word in _BUILD_FLAGS or re.fullmatch(r"-j\d+|--jobs=\d+|\d*(>>?|<)&?\S+", word):
+            continue
+        elif word.startswith("-"):
+            return False
+    return True
 
 
 def _directory(value, root: Path) -> Optional[Path]:

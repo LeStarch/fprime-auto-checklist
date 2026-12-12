@@ -414,8 +414,10 @@ directly or through the subtopologies it names (`instance Sub.Subtopology`,
 `.github/workflows/` builds in the directory of its topology file or one above
 it, inside the same F Prime project (the directory holding `settings.ini`).  A
 step builds when it uses the fprime-actions `build` action or runs the plain
-command `fprime-util build` (text that only mentions it, `check`, `--ut`, or a
-build limited to a `--target`, does not count), in its `working-directory:`
+command `fprime-util build` (text that only mentions it, `check`, `--ut`, a
+build limited to a `--target`, `--help`, `--dry-run` or any option other than
+`--all`, `-v`, `-j`/`--jobs`, `--build-root` and `--build-cache` does not
+count), in its `working-directory:`
 after the `cd` commands before it; a directory given by an expression other
 than `${{ github.workspace }}` is not counted.  The workflow must be started
 by push, pull_request, pull_request_target, merge_group or schedule.  A step

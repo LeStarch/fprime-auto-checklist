@@ -471,3 +471,43 @@ def test_a_condition_that_can_hold_keeps_the_build(tmp_path, condition):
 def test_the_evidence_says_shell_control_flow_is_not_followed(tmp_path):
     repo = _repo(tmp_path)
     assert "shell control flow" in " ".join(_topology.ci_built_uses(repo, repo / "Svc" / "Thing"))
+
+
+# Review round 5, row 10: only options known to leave it a whole-directory build are accepted.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "fprime-util build --help",
+        "fprime-util build -h",
+        "fprime-util build --dry-run",
+        "fprime-util build --ut",
+        "fprime-util build --all --ut -j4",
+        "fprime-util build --target Svc_Other --jobs 4",
+        "fprime-util build -d Deployments/Dep",
+        "fprime-util build -p Svc/Other",
+        "fprime-util build --some-new-option",
+        "fprime-util build -j4 --help 2>&1 | cat",
+    ],
+)
+def test_a_build_with_an_option_that_is_not_understood_is_not_a_build(tmp_path, command):
+    repo = _repo(tmp_path, f"jobs:\n  b:\n    steps:\n      - run: {command}\n")
+    assert _topology.ci_projects(repo) == {}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "fprime-util build",
+        "fprime-util build --all",
+        "fprime-util build -j4 2>&1 | cat",
+        "fprime-util build -j 4",
+        'fprime-util build --all --jobs "$(nproc || printf \'%s\\n\' 1)" 2>&1 | cat',
+        "fprime-util build --jobs=8 -v",
+        "fprime-util build aarch64-linux > build.log",
+        "fprime-util build -j8 ${VERBOSE_FLAG} ${TARGET_PLATFORM} 2>&1 | cat",
+        "fprime-util build -r build-artifacts --verbose",
+    ],
+)
+def test_a_build_with_known_options_is_a_build(tmp_path, command):
+    repo = _repo(tmp_path, "jobs:\n  b:\n    steps:\n      - run: |\n          " + command + "\n")
+    assert list(_topology.ci_projects(repo)) == [repo.resolve()]
