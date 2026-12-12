@@ -16,7 +16,9 @@ declaration carries a reasoned suppression on the comment line above it::
     product container Dummy default priority 0
 
 The reason is required (10 characters or more, holding three different words).  A suppression without one,
-or on a container the C++ requests, gets or receives, is reported.  A suppression covers the
+or on a container the C++ requests, gets or receives, is reported.  So is one in a component
+whose C++ holds a token paste (``##``) anywhere: a macro can then build the call without the
+container's name appearing whole.  A suppression covers the
 container of the component it is written in: a container of the same name in another component of the
 module needs its own.
 
@@ -86,6 +88,21 @@ def container_use(name: str, module) -> Optional[str]:
     return None
 
 
+def token_paste(module) -> Optional[str]:
+    """``file:line`` of the first ``##`` in the component's C++, or None.  A macro that pastes
+    tokens can spell ``dpRequest_<Container>`` without the name appearing whole, so with one
+    present the search for uses of a container proves nothing."""
+    for path in impl_sources(module):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return f"{path.name} (cannot be read)"
+        for number, line in enumerate(_code(text).splitlines(), 1):
+            if "##" in line:
+                return f"{path.name}:{number}"
+    return None
+
+
 def main(argv=None) -> int:
     parser = make_parser(__doc__)
     parser.add_argument(
@@ -128,6 +145,11 @@ def main(argv=None) -> int:
                     problem += f"; its suppression gives no reason and is not honored (accepted form: {_FORM})"
                 elif use is not None:
                     problem += f"; its suppression is not honored because the component uses the container at {use}"
+                elif (paste := token_paste(args.module)) is not None:
+                    problem += (
+                        f"; its suppression is not honored because the component pastes tokens (##) at {paste}, "
+                        "so a use of the container cannot be ruled out"
+                    )
                 else:
                     exempt.append(f"container '{container.name}' exempt, suppressed in FPP ({reason})")
                     continue

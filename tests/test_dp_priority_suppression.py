@@ -202,3 +202,24 @@ def test_a_brace_in_a_comment_or_string_does_not_move_a_container_to_another_com
     record = _two(tmp_path, first="    @ closes nothing: }\n" + _LINE)
     assert record["status"] == "fail"
     assert len(record["failures"]) == 1 and "Svc.Second" in record["failures"][0]
+
+
+_ABOVE = f"    # NOLINTNEXTLINE(fprime-dp-priority-configurable): {_REASON}"
+
+
+def test_token_pasting_macro_voids_the_suppression(tmp_path):
+    """Round 12 MF-3: REQ(Dummy, 100) requests the container without `dpRequest_Dummy` in the text."""
+    cpp = "#define REQ(n, s) this->dpRequest_##n(s)\nvoid f() {\n  REQ(Dummy, 100);\n}\n"
+    record = _i3(tmp_path, above=_ABOVE, cpp=cpp)
+    assert record["status"] == "fail"
+    assert "pastes tokens (##) at Proc.cpp:1" in record["failures"][0]
+
+
+def test_any_token_paste_voids_the_suppression(tmp_path):
+    record = _i3(tmp_path, above=_ABOVE, cpp="#define NAME(a, b) a ## b\n")
+    assert record["status"] == "fail" and "pastes tokens" in record["failures"][0]
+
+
+def test_token_paste_in_a_comment_or_string_does_not(tmp_path):
+    record = _i3(tmp_path, above=_ABOVE, cpp='// a ## b\nconst char* s = "x ## y";\n/* ## */\n')
+    assert record["status"] == "pass"
