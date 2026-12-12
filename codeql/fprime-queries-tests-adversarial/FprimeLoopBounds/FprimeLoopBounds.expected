@@ -137,3 +137,7 @@
 | test.cpp:449:3:449:53 | for(...;...;...) ... | This loop does not have a fixed bound. |
 | test.cpp:450:3:450:49 | for(...;...;...) ... | This loop does not have a fixed bound. |
 | test.cpp:451:3:451:52 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:458:3:458:50 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:459:3:459:49 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:463:3:463:52 | for(...;...;...) ... | This loop does not have a fixed bound. |
+| test.cpp:465:3:465:49 | for(...;...;...) ... | This loop does not have a fixed bound. |

@@ -451,3 +451,22 @@ void steps(U32 p) {
   for (U32 i = 0; i < (p % 256); i += 2) { use(i); } // ok: U32 counter
 }
 } // namespace round5steps
+namespace round5down {
+typedef unsigned char U8d;
+void use(U32);
+void down(U32 p, U32 n, int s) {
+  for (U32 i = 20; i >= (p % 10); i--) { use(i); } // BAD: the bound may be 0, and an unsigned counter is never under 0
+  for (U32 i = 20; i >= (p & 7); i--) { use(i); } // BAD: the bound may be 0
+  for (U32 i = 20; i >= n; i--) { use(i); } // BAD: nothing shows the bound is above 0
+  for (U32 i = 10; i >= 0; i--) { use(i); } // BAD: always true for an unsigned counter
+  for (U8d i = 10; i >= 0; i--) { use(i); } // BAD: always true for an unsigned counter
+  for (U32 i = 20; i > (p % 10); i -= 2) { use(i); } // BAD: 1 - 2 wraps over a bound of 0
+  for (U32 i = 20; i >= 1; i -= 2) { use(i); } // BAD: 1 - 2 wraps
+  for (U32 i = 20; i > (p % 10); i--) { use(i); } // ok: stops at the bound, at 0 at the latest
+  for (U32 i = 20; i > n; i--) { use(i); } // ok
+  for (U32 i = 20; i >= 1; i--) { use(i); } // ok: stops at 0
+  for (U32 i = 20; i >= 2; i -= 2) { use(i); } // ok: 2 - 2 is 0
+  for (U32 i = 20; i > 1; i -= 2) { use(i); } // ok: 2 - 2 is 0
+  for (int i = s; i >= 0; i--) { use(1); } // ok: a signed counter goes under 0
+}
+} // namespace round5down

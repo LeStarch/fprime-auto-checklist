@@ -52,3 +52,9 @@
 -449 remainder by a constant the counter reaches with its step (`i <= p % 254`, step 2); CodeQL has no constant-cap rule
 -450 remainder by a constant the counter reaches with step 1 (`p % 256`); CodeQL has no constant-cap rule
 -451 remainder by a constant on a U32 counter with step 2; CodeQL has no constant-cap rule
++40 unsigned counter stepped down by 2 against `> 0` (1 - 2 wraps); CodeQL only asks for a bound and a step
++460 unsigned counter counted down with `>=` against a variable that may be 0; CodeQL accepts a variable bound
++461 `i >= 0` on an unsigned counter is always true; CodeQL accepts any constant bound
++462 `i >= 0` on a U8 counter is always true; CodeQL accepts any constant bound
++464 unsigned counter stepped down by 2 against `>= 1` (1 - 2 wraps); CodeQL accepts any constant bound
+-465 unsigned counter counted down by 1 with `>` against a remainder; CodeQL has no constant-cap rule

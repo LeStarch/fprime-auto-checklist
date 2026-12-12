@@ -933,7 +933,7 @@ public:
         AnyBound = true;
         Counters.push_back({V, true});
       }
-      if (const ValueDecl *V = accessedDecl(Greater); V && validBound(Lesser, Where)) {
+      if (const ValueDecl *V = accessedDecl(Greater); V && validBound(Lesser, Where) && descends(V, Lesser, OrEqual, Loop, *R.Context)) {
         AnyBound = true;
         Counters.push_back({V, false});
       }
@@ -1734,6 +1734,27 @@ private:
       Last -= 1;
     return Last.ule(Top);
   }
+  // The unsigned counter V, counting down by its step, gets under the bound without wrapping
+  // past zero: `i > L` needs L + 1 >= step, `i >= L` needs L >= step, for the least value L
+  // the bound is proven to take.  `for (U32 i = 20; i >= p % 10; i--)` never ends when the
+  // bound is 0.  Only a constant has a proven least value; anything else may be 0.
+  static bool descends(const ValueDecl *V, const Expr *Bound, bool OrEqual, const Stmt *Loop, ASTContext &Ctx) {
+    QualType T = V->getType().getNonReferenceType();
+    if (!wrappingCounter(T) || !T->isUnsignedIntegerType())
+      return true;
+    llvm::APInt Step(128, 1);
+    widestStep(Loop, V, false, Ctx, Step);
+    llvm::APInt Least(128, 0);
+    Expr::EvalResult K;
+    Bound = Bound->IgnoreParenImpCasts();
+    if (!Bound->isValueDependent() && Bound->getType()->isIntegralOrEnumerationType() && Bound->EvaluateAsInt(K, Ctx)) {
+      if (K.Val.getInt().isNegative())
+        return false;
+      Least = K.Val.getInt().zext(128);
+    }
+    return (OrEqual ? Least : Least + 1).uge(Step);
+  }
+
   // Constant, const variable, variable the loop leaves alone, or a constant-capped value.
   static bool validBound(const Expr *E, const Scope &W) {
     if (isa<CharacterLiteral>(E))
