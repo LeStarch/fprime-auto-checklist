@@ -575,18 +575,15 @@ def test_n2_include_of_itself_is_undecided(tree):
 
 
 @needs_fpp
-def test_n2_fpp_file_another_includes_is_not_read_on_its_own(tree):
-    """Read on its own, parts.fpp would define a top-level `f`; it only defines Ref.f."""
+def test_n2_fpp_file_another_includes_is_never_decided(tree):
+    """Whether parts.fpp defines a top-level `f` too (read on its own) is not known."""
     fprime, _ = tree
     _ref_top(
         tree,
         'module Ref {\n  include "parts.fpp"\n}\nmodule Else {\n  deployment topology Ref {\n    instance f\n  }\n}\n',
         parts_fpp="instance f: Svc.Other base id 1\n",
     )
-    assert (
-        _topology.load(FPP_SYNTAX, fprime).names.keys() >= {"Ref.f"}
-        and "f" not in _topology.load(FPP_SYNTAX, fprime).names
-    )
+    assert any("parts.fpp, which is not a .fppi file" in u for u in _topology.load(FPP_SYNTAX, fprime).unreadable)
 
 
 @needs_fpp
@@ -1149,3 +1146,91 @@ def test_fpp_syntax_that_fails_is_undecided(tree, monkeypatch, tmp_path):
 def test_fpp_syntax_printing_a_tree_not_understood_is_undecided(tree, monkeypatch, tmp_path):
     _fake_tool(tmp_path, monkeypatch, "echo 'def module'; echo '  ident Svc'; echo '  def novelty'")
     _undecided(tree, monkeypatch, tmp_path, "which this reader does not handle")
+
+
+# --- round 12 ------------------------------------------------------------------------------------
+
+
+@needs_fpp
+def test_mf1_included_fpp_file_leaves_every_deployment_undecided(tree, monkeypatch, tmp_path):
+    """The reviewer's reproducer: shadow.fpp is included by z.fpp and is a source too."""
+    fprime, _ = tree
+    top = fprime / "Ref" / "Top"
+    (top / "topology.fpp").write_text(
+        "passive component Mine {\n}\nmodule Ref {\n  topology Ref {\n    instance f\n  }\n}\n"
+    )
+    (top / "shadow.fpp").write_text("module Ref {\n  instance f: Mine base id 1\n}\n")
+    (top / "z.fpp").write_text('module Q {\n  include "shadow.fpp"\n}\n')
+    (fprime / "Svc" / "Other" / "inst.fpp").write_text("instance f: Svc.Other base id 9\n")
+    for module in ("Svc/Other", "Svc/Thing", "Svc/Unused"):
+        evidence = _evidence(tree, module)
+        assert evidence.built == [] and evidence.hardware == []
+        assert evidence.unavailable and all("shadow.fpp, which is not a .fppi file" in u for u in evidence.unavailable)
+    code, record = _run(check_topology_build, tree, "Svc/Other", monkeypatch, tmp_path)
+    assert code == 0 and record["status"] == "skip"
+
+
+@needs_fpp
+def test_mf1_fppi_include_still_decides(tree):
+    fprime, _ = tree
+    top = fprime / "Ref" / "Top"
+    (top / "topology.fpp").write_text(
+        'passive component Mine {\n}\nmodule Ref {\n  include "shadow.fppi"\n  topology Ref {\n    instance f\n  }\n}\n'
+    )
+    (top / "shadow.fppi").write_text('include "inner.fppi"\n')
+    (top / "inner.fppi").write_text("instance f: Mine base id 1\n")
+    (fprime / "Svc" / "Other" / "inst.fpp").write_text("instance f: Svc.Other base id 9\n")
+    evidence = _evidence(tree, "Svc/Other")
+    assert evidence.built == [] and not any(u.startswith("Ref:") for u in evidence.unavailable)
+
+
+@needs_fpp
+def test_mf1_fppi_that_includes_an_fpp_is_undecided(tree):
+    fprime, _ = tree
+    top = fprime / "Ref" / "Top"
+    (top / "a.fpp").write_text('include "b.fppi"\n')
+    (top / "b.fppi").write_text('include "c.fpp"\n')
+    (top / "c.fpp").write_text("module Ref {\n}\n")
+    evidence = _evidence(tree, "Svc/Thing")
+    assert evidence.built == [] and all("c.fpp, which is not a .fppi file" in u for u in evidence.unavailable)
+
+
+@needs_fpp
+def test_sf2_include_path_over_two_lines_is_undecided(tree):
+    fprime, _ = tree
+    (fprime / "Ref" / "Top" / "a.fpp").write_text('module Q {\n  include "a\\\nb.fppi"\n}\n')
+    evidence = _evidence(tree, "Svc/Thing")
+    assert evidence.built == [] and all("include not understood" in u for u in evidence.unavailable)
+
+
+@pytest.mark.parametrize(
+    "children",
+    [
+        "    file a\n    b.fppi\n",  # SF-2: a path over two lines
+        "    file a.fppi\n    something more\n",  # SF-1
+        "    file a.fppi\n      child\n",
+        "    path a.fppi\n",
+        "",
+    ],
+)
+def test_sf1_include_node_that_is_not_one_file_is_unreadable(children):
+    with pytest.raises(_topology.Unreadable, match="include not understood"):
+        _topology._includes(_topology.tree("def module\n  ident Q\n  spec include\n" + children))
+
+
+def test_include_node_with_one_file_is_read():
+    listing = "def module\n  ident Q\n  spec include\n    file dir/a b.fppi\n"
+    assert _topology._includes(_topology.tree(listing)) == ["dir/a b.fppi"]
+
+
+def test_sf3_two_differing_pins_are_undecided(tree, monkeypatch, tmp_path):
+    fprime, _ = tree
+    (fprime / "requirements.txt").write_text(f"fprime-fpp=={FPP_VERSION or '0'}\nfprime-fpp==9.9.9\n")
+    _undecided(tree, monkeypatch, tmp_path, "pins fprime-fpp to ")
+
+
+@needs_fpp
+def test_sf3_the_same_pin_twice_is_one_pin(tree):
+    fprime, _ = tree
+    (fprime / "requirements.txt").write_text(f"fprime-fpp=={FPP_VERSION}\nfprime-fpp=={FPP_VERSION}\n")
+    assert len(_evidence(tree, "Svc/Thing").built) >= 1

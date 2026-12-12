@@ -379,7 +379,8 @@ FPP is read with the FPP parser itself, not by pattern: `fpp-syntax -a` (with
 tree is walked.  `fpp-syntax` must be on `PATH` or beside the Python
 interpreter, and must be the version the F Prime checkout pins
 (`fprime-fpp==<version>` in its `requirements.txt`; installing that file
-provides it).  When it is missing, is another version, the checkout pins none,
+provides it).  When it is missing, is another version, the checkout pins none
+or two different ones,
 or a file does not parse, no deployment is decided: the item is UNCHECKED,
 never YES or NO, and the note says why.  The walk knows a fixed set of tree
 nodes.  At module level: modules, components, component instances,
@@ -400,8 +401,10 @@ only); a component
 type is resolved the same way among components.  A module reopened in another
 file is the same module.  `include "file"` is replaced by the file's text
 where it stands (path relative to the including file, nested includes too), so
-what it defines takes the scope of the include.  A `.fppi` file, or a `.fpp`
-another file includes, is never read on its own.  `locate` specifiers define
+what it defines takes the scope of the include.  A `.fppi` file is never read on its own.  Only a
+`.fppi` may be included: an `include` of any other file (a `.fpp` too) leaves
+every deployment read from those checkouts undecided, because the tool cannot
+tell whether that file is a source of the build as well.  `locate` specifiers define
 nothing and are ignored.  A subtopology that no
 listed deployment names gives nothing.
 

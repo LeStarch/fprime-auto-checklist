@@ -68,6 +68,7 @@ _OTHER_DEFINITIONS = frozenset(
 _OTHER_MEMBERS = frozenset(
     {"spec connection graph direct", "spec connection graph pattern", "spec tlm packet set", "spec top port"}
 )
+INCLUDE_SUFFIX = ".fppi"
 _TOPOLOGIES = ("def topology", "def deployment topology")
 _QUALIFIED_RE = re.compile(r"\.?\w+(\.\w+)*")
 _NAME_RE = re.compile(r"\w+(\.\w+)*")
@@ -243,22 +244,24 @@ def fpp_syntax(framework: Path) -> str:
     """The ``fpp-syntax`` to read FPP with: on ``PATH`` or beside this interpreter, and of the
     ``fprime-fpp`` version ``<framework>/requirements.txt`` pins.  ``Unreadable`` otherwise."""
     try:
-        pin = _PIN_RE.search((framework / "requirements.txt").read_text(encoding="utf-8", errors="replace"))
+        pins = set(_PIN_RE.findall((framework / "requirements.txt").read_text(encoding="utf-8", errors="replace")))
     except OSError:
-        pin = None
-    if pin is None:
-        raise Unreadable(f"{framework / 'requirements.txt'} does not pin fprime-fpp, so FPP cannot be read")
+        pins = set()
+    if len(pins) != 1:
+        problem = "does not pin fprime-fpp" if not pins else f"pins fprime-fpp to {' and '.join(sorted(pins))}"
+        raise Unreadable(f"{framework / 'requirements.txt'} {problem}, so FPP cannot be read")
+    pinned = pins.pop()
     tool = shutil.which(FPP_SYNTAX) or shutil.which(FPP_SYNTAX, path=str(Path(sys.executable).parent))
     if tool is None:
-        raise Unreadable(f"{FPP_SYNTAX} (fprime-fpp=={pin.group(1)}) is not installed, so FPP cannot be read")
+        raise Unreadable(f"{FPP_SYNTAX} (fprime-fpp=={pinned}) is not installed, so FPP cannot be read")
     try:
         banner = subprocess.run([tool, "--help"], capture_output=True, text=True, timeout=60).stdout
     except (OSError, subprocess.SubprocessError):
         banner = ""
     version = banner.split("\n", 1)[0].strip()
-    if version != f"{FPP_SYNTAX} v{pin.group(1)}":
+    if version != f"{FPP_SYNTAX} v{pinned}":
         raise Unreadable(
-            f"{tool} is {version or 'of unknown version'}; {framework} pins fprime-fpp=={pin.group(1)}, "
+            f"{tool} is {version or 'of unknown version'}; {framework} pins fprime-fpp=={pinned}, "
             "so FPP cannot be read"
         )
     return tool
@@ -308,10 +311,14 @@ def _value(children: list, kind: str, what: str) -> str:
 
 
 def _includes(nodes: list) -> List[str]:
+    """The paths the ``include`` specifiers under ``nodes`` name.  One that is not exactly a
+    one-line ``file <path>`` is not understood."""
     found = []
     for label, children in nodes:
         if label == "spec include":
-            found.append(_value(children, "file ", "include"))
+            if len(children) != 1 or children[0][1] or not children[0][0].startswith("file "):
+                raise Unreadable(f"include not understood: {[c[0] for c in children]}")
+            found.append(children[0][0][len("file ") :])
         found.extend(_includes(children))
     return found
 
@@ -343,6 +350,16 @@ def _define(nodes: list, modules: Tuple[str, ...], path: Path, model: Model) -> 
             raise Unreadable(f"{path} holds {label!r}, which this reader does not handle")
 
 
+def _include_only(target: Path, source: Path) -> None:
+    """Only a ``.fppi`` is known to be read through its include alone.  Whether any other file
+    is a source of the build as well cannot be told, so it is not guessed."""
+    if target.suffix != INCLUDE_SUFFIX:
+        raise Unreadable(
+            f"{source} includes {target}, which is not a {INCLUDE_SUFFIX} file: whether it is also read "
+            "on its own is not known"
+        )
+
+
 def _nested_includes(target: Path, tool: str, included: Set[Path]) -> None:
     """Add what ``target``, itself included, includes in turn.  A file without the word has no
     include; one with it must parse on its own, or what it includes is not known."""
@@ -354,6 +371,7 @@ def _nested_includes(target: Path, tool: str, included: Set[Path]) -> None:
         return
     for name in _includes(syntax_tree(tool, target)):
         inner = (target.parent / name).resolve()
+        _include_only(inner, target)
         if inner not in included:
             included.add(inner)
             _nested_includes(inner, tool, included)
@@ -379,6 +397,7 @@ def _read(paths: List[Path], model: Model, tool: str) -> None:
         try:
             for name in names:
                 target = (path.parent / name).resolve()
+                _include_only(target, path)
                 if target not in included:
                     included.add(target)
                     _nested_includes(target, tool, included)
