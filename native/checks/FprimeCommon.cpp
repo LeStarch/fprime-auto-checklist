@@ -71,7 +71,7 @@ namespace {
 // (CodeQL's checkingAccess): the guard node is the access itself.
 class GuardCollector : public RecursiveASTVisitor<GuardCollector> {
 public:
-  explicit GuardCollector(const ValueDecl *V, bool IndexReadsGuard = true) : V(V), IndexReadsGuard(IndexReadsGuard) {}
+  explicit GuardCollector(const ValueDecl *V) : V(V) {}
 
   llvm::SmallVector<const Expr *, 8> Guards;
 
@@ -101,15 +101,11 @@ private:
     if (const auto *E = dyn_cast<Expr>(S))
       if (accessedDecl(E) == V && !llvm::is_contained(Guards, E))
         Guards.push_back(E);
-    // `arr[v]` in a condition tests the element, not `v`: it is a use of the index, not a check of it.
-    const auto *AS = dyn_cast<ArraySubscriptExpr>(S);
-    const Stmt *Skip = !IndexReadsGuard && AS && accessedDecl(AS->getIdx()->IgnoreParenCasts()) == V ? AS->getIdx() : nullptr;
     for (const Stmt *Child : S->children())
-      if (Child && Child != Skip)
+      if (Child)
         collectReads(Child);
   }
   const ValueDecl *V;
-  bool IndexReadsGuard;
 };
 
 
@@ -191,11 +187,10 @@ bool isCheckingAccess(const ValueDecl *V, const Expr *Access, const FunctionDecl
   return llvm::is_contained(Collector.Guards, Access);
 }
 
-bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict, bool IndexReadsGuard,
-                   llvm::function_ref<bool(const Expr *)> Accept) {
+bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx, bool Strict) {
   if (!V || !Use || !F || !F->hasBody())
     return false;
-  GuardCollector Collector(V, IndexReadsGuard);
+  GuardCollector Collector(V);
   Collector.TraverseStmt(F->getBody());
   if (Collector.Guards.empty())
     return false;
@@ -213,7 +208,7 @@ bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, A
   for (const Expr *Guard : Collector.Guards) {
     unsigned GuardIndex = 0;
     const CFGBlock *GuardBlock = blockOfOrParent(*G, Guard, Ctx, &GuardIndex);
-    if (!GuardBlock || (Accept && !Accept(Guard)))
+    if (!GuardBlock)
       continue;
     if (GuardBlock == UseBlock) {
       if (!Strict || GuardIndex < UseIndex)
@@ -239,26 +234,6 @@ bool guardedBefore(const ValueDecl *V, const Stmt *Use, const FunctionDecl *F, A
   return false;
 }
 
-
-bool dominatesUse(const Expr *Guard, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx) {
-  if (!Guard || !Use || !F || !F->hasBody())
-    return false;
-  CFG::BuildOptions Options;
-  Options.setAllAlwaysAdd();
-  std::unique_ptr<CFG> G = CFG::buildCFG(F, F->getBody(), &Ctx, Options);
-  if (!G)
-    return false;
-  unsigned UseIndex = 0, GuardIndex = 0;
-  const CFGBlock *UseBlock = blockOfOrParent(*G, Use, Ctx, &UseIndex);
-  const CFGBlock *GuardBlock = blockOfOrParent(*G, Guard, Ctx, &GuardIndex);
-  if (!UseBlock || !GuardBlock)
-    return false;
-  if (GuardBlock == UseBlock)
-    return GuardIndex < UseIndex;
-  CFGDominatorTreeImpl<false> Dom;
-  Dom.buildDominatorTree(G.get());
-  return Dom.dominates(GuardBlock, UseBlock);
-}
 
 bool definedOnEveryPath(llvm::ArrayRef<const Stmt *> Defs, const Stmt *Use, const FunctionDecl *F, ASTContext &Ctx) {
   if (Defs.empty() || !F || !F->getBody())
