@@ -246,3 +246,21 @@ struct Calls {
   void V_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 i) { m_tab[i].opCode = opCode; m_tab[i].cmdSeq = cmdSeq; m_count += constReads(); bump(); freeClean_(i); m_o.count(); }
 };
 void freeWipes_() { g_calls->wipeAll(); }
+// Round 5, row 5 applies to a slot.  A pair saved into members of the component itself (the
+// CmdSequencer shape) is judged by the writes in the handler and in the component's own
+// non-const functions; other calls after the save are not read.
+bool loadFar_(U32 file);
+struct Other5 { void run(); };
+struct Own5 {
+  void cmdResponse_out(FwOpcodeType op, U32 seq, Fw::CmdResponse::T r);
+  FwOpcodeType m_opCode; U32 m_cmdSeq; U32 m_count; Other5 m_other;
+  void forget() { m_opCode = 0; m_cmdSeq = 0; }
+  void bump() { m_count++; }
+  void unseen();
+  // Accepted
+  void A_cmdHandler(FwOpcodeType opCode, U32 cmdSeq, U32 file) { m_cmdSeq = cmdSeq; m_opCode = opCode; if (!loadFar_(file)) { m_count++; } m_other.run(); bump(); }
+  // Reported: the handler, or a function of the component, writes the saved member.
+  void N79_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cmdSeq = cmdSeq; m_opCode = opCode; m_cmdSeq = 0; } // flagged
+  void N80_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cmdSeq = cmdSeq; m_opCode = opCode; forget(); } // flagged
+  void N81_cmdHandler(FwOpcodeType opCode, U32 cmdSeq) { m_cmdSeq = cmdSeq; m_opCode = opCode; unseen(); } // flagged
+};

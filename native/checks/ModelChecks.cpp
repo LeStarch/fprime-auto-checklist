@@ -680,11 +680,11 @@ private:
     return M->getParent()->getCanonicalDecl() == Class->getCanonicalDecl() ? M : nullptr;
   }
   static bool changedIn(const Stmt *Body, const ValueDecl *F, llvm::ArrayRef<std::pair<Chain, bool>> Saves, const CXXRecordDecl *Class,
-                        llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
+                        llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth, bool Slot) {
     llvm::SmallVector<const Stmt *, 32> Nodes;
     collect<Stmt>(Body, Nodes);
     for (const Stmt *N : Nodes)
-      if (changes(N, F, Saves) || (ownCall(N, Class) ? changedByOwnCall(N, F, Saves, Class, Seen, Depth) : runsUnreadCode(N, F, Seen, Depth)))
+      if (changes(N, F, Saves) || (ownCall(N, Class) ? changedByOwnCall(N, F, Saves, Class, Seen, Depth, Slot) : Slot && runsUnreadCode(N, F, Seen, Depth)))
         return true;
     return false;
   }
@@ -764,14 +764,14 @@ private:
     return false;
   }
   static bool changedByOwnCall(const Stmt *N, const ValueDecl *F, llvm::ArrayRef<std::pair<Chain, bool>> Saves, const CXXRecordDecl *Class,
-                               llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth) {
+                               llvm::SmallPtrSet<const FunctionDecl *, 8> &Seen, unsigned Depth, bool Slot) {
     const CXXMethodDecl *M = ownCall(N, Class);
     if (!M)
       return false;
     const FunctionDecl *Def = nullptr;
     if (Depth > 3 || M->isVirtual() || !M->hasBody(Def))
       return true;
-    return Seen.insert(Def).second && changedIn(Def->getBody(), F, Saves, Class, Seen, Depth + 1);
+    return Seen.insert(Def).second && changedIn(Def->getBody(), F, Saves, Class, Seen, Depth + 1, Slot);
   }
   static bool overwrittenAfterSave(const CXXMethodDecl *H, const ValueDecl *F, const ParmVarDecl *P, const ParmVarDecl *Op,
                                    const ParmVarDecl *Seq, const ClassModel &M, ASTContext &Context) {
@@ -779,6 +779,10 @@ private:
     llvm::SmallVector<const Stmt *, 32> Nodes;
     collect<Stmt>(H->getBody(), Nodes);
     llvm::SmallVector<std::pair<Chain, bool>, 4> Saves;
+    // Calls after the save are read (and refused when they cannot be) for a save into a slot.
+    // A save into a member of the component itself is judged as before: by the writes in the
+    // handler and in the component's own non-const functions.
+    bool Slot = false;
     SourceLocation First;
     for (const Stmt *N : Nodes) {
       if (!storesParamToField(N, P, F, M))
@@ -789,6 +793,9 @@ private:
       if (!B || !chainOf(B->getLHS(), S, Exact))
         Exact = false; // saved by a callee: where is not known here
       Saves.push_back({S, Exact});
+      // `m_opCode = opCode`: a member of the component itself, not a slot of a table or record
+      const auto *Own = B ? dyn_cast<MemberExpr>(B->getLHS()->IgnoreParenImpCasts()) : nullptr;
+      Slot |= !(Own && isa<CXXThisExpr>(Own->getBase()->IgnoreParenImpCasts()) && !Own->getType()->isReferenceType());
       SourceLocation At = SM.getExpansionLoc(N->getBeginLoc());
       if (First.isInvalid() || SM.isBeforeInTranslationUnit(At, First))
         First = At;
@@ -808,7 +815,7 @@ private:
       if (const auto *C = dyn_cast<CallExpr>(N); C && isDirectResponse(C, Op, Seq, M))
         continue;
       if (!changes(N, F, Saves) &&
-          !(ownCall(N, H->getParent()) ? changedByOwnCall(N, F, Saves, H->getParent(), Seen, 0) : runsUnreadCode(N, F, Seen, 0)))
+          !(ownCall(N, H->getParent()) ? changedByOwnCall(N, F, Saves, H->getParent(), Seen, 0, Slot) : Slot && runsUnreadCode(N, F, Seen, 0)))
         continue;
       // the block this happens in
       const Stmt *Inner = N;
