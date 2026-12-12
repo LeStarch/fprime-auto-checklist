@@ -26,12 +26,10 @@ _TOKEN_RE = re.compile(
     r"|[{}]"
 )
 _ACTION_RE = re.compile(r"^nasa/fprime-actions/build(@|$)")
-_HEREDOC_RE = re.compile(r"<<-?\s*[\"']?(\w+)")
 _WORKSPACE = "${{ github.workspace }}"
 #: Events that run a workflow as CI.  One started only by hand, by a release or by another
 #: workflow is not counted.
 _CI_EVENTS = {"push", "pull_request", "pull_request_target", "merge_group", "schedule"}
-_DEPLOYMENT_CMAKE_RE = re.compile(r"\bregister_fprime_deployment\s*\(")
 
 
 @dataclass
@@ -381,94 +379,74 @@ def _disabled(node: dict) -> bool:
         return False  # not an expression this reads
 
 
-def _commands(script: str):
-    """``(command, runs)`` for each command of a shell script, in order.
+#: Words that start something other than a simple command, or a command that changes what
+#: the lines after it mean: where they run, whether they run, what a name stands for.
+_NOT_SIMPLE = {
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+    "select", "function", "time", "coproc", "!", "[[", "((",
+    "pushd", "popd", "source", ".", "eval", "exec", "exit", "return", "trap", "alias", "unalias",
+    "export", "unset", "declare", "typeset", "local", "readonly", "shopt", "builtin", "command",
+    "enable", "hash", "break", "continue", "wait", "kill", "logout", "suspend",
+}  # fmt: skip
+_SET_OK_RE = re.compile(r"-[eux]+|-[eux]*o|pipefail")
 
-    ``runs`` is false for a command that a literal ``false &&`` or any ``||`` guards, and for the
-    tail of a pipeline.  Heredoc bodies and comments are not commands.  Quotes, ``$( )`` and
-    parentheses are kept whole, so a subshell or an ``if``/``for`` body is not read as commands.
+
+_SINK_RE = re.compile(r"(.*\S)\s+2>&1\s*\|\s*[\w./-]+")
+
+
+def _commands(script: str, pipefail: bool = False) -> Optional[List[List[str]]]:
+    """The words of each command of a script made only of plain simple commands, one per line.
+
+    None when the script holds anything else: a list (``;``, ``&&``, ``||``), a pipeline, a
+    background job, a redirection or heredoc, a subshell, a group, a function, a substitution,
+    a continued line, a comment after a command, a compound command (``if``, ``for``, ...), an
+    assignment, or a command that changes the directory other than ``cd``, stops the script, or
+    can redefine a name (``_NOT_SIMPLE``).  ``set`` may only turn checking on.  With such a
+    script this reader does not know which commands run, or where.
+
+    One more shape is read when the shell runs with ``pipefail``: a command whose output goes
+    to one filter, ``command 2>&1 | filter``.  The filter takes no arguments, and the step
+    still fails when the command does.
     """
-    lines: List[str] = []
-    tag: Optional[str] = None
-    pending = ""
+    commands: List[List[str]] = []
     for raw in script.splitlines():
-        if tag is not None:
-            if raw.strip() == tag:
-                tag = None
+        line = raw.strip()
+        if not line or line.startswith("#"):
             continue
-        line = pending + raw.strip()
-        pending = ""
-        if line.endswith("\\"):
-            pending = line[:-1] + " "
-            continue
-        if line.endswith(("&&", "||", "|")):
-            pending = line + " "
-            continue
-        match = _HEREDOC_RE.search(line)
-        if match:
-            tag = match.group(1)
-        lines.append(line)
-    lines.append(pending)
-    for line in lines:
-        parts: List[Tuple[str, str]] = []  # (operator before, command)
-        operator, current, quote, depth, i = ";", "", "", 0, 0
-        while i < len(line):
-            char = line[i]
-            if quote:
-                quote = "" if char == quote else quote
-            elif char in "\"'":
-                quote = char
-            elif char in "({":
-                depth += 1
-            elif char in ")}":
-                depth -= 1
-            elif char == "#" and depth == 0 and (not current or current[-1].isspace()):
-                break
-            elif depth == 0 and (char in ";|" or line.startswith("&&", i)):
-                parts.append((operator, current.strip()))
-                operator = line[i : i + 2] if line[i : i + 2] in ("&&", "||") else char
-                current = ""
-                i += len(operator)
-                continue
-            current += char
-            i += 1
-        parts.append((operator, current.strip()))
-        runs = True
-        previous = ""
-        for operator, command in parts:
-            if operator == ";":
-                runs = True
-            elif operator == "&&":
-                runs = runs and previous != "false"
-            elif operator == "||":
-                runs = False
-            if command:
-                yield command, runs and operator != "|"
-            previous = command
+        sink = _SINK_RE.fullmatch(line) if pipefail else None
+        line = sink.group(1) if sink else line
+        if re.search(r"[;&|<>(){}`#\\!*?\[\]~]|\$\(", line):
+            return None
+        words = line.split()
+        if words[0] in _NOT_SIMPLE or "=" in words[0]:
+            return None
+        if words[0] == "set" and not all(_SET_OK_RE.fullmatch(word) for word in words[1:]):
+            return None
+        commands.append(words)
+    return commands
 
 
 _BUILD_FLAGS = {"-v", "--verbose", "--all"}
 _BUILD_FLAGS_WITH_VALUE = {"-j", "--jobs", "-r", "--build-root", "--build-cache"}
 
 
-def _is_build(command: str) -> bool:
+def _is_build(words: List[str]) -> bool:
     """``fprime-util build`` of the whole directory, with only options known to leave it one.
 
     Accepted: ``--all``, ``-v``, ``-j``/``--jobs``, ``--build-root``, ``--build-cache``, a
-    platform name, a redirection.  Any other option refuses: ``--ut`` (a unit-test build),
-    ``--target`` (part of the project), ``-d``/``-p`` (another directory), ``--help``,
-    ``--dry-run`` and whatever this reader does not know.
+    platform name.  Any other option refuses: ``--ut`` (a unit-test build), ``--target``
+    (part of the project), ``-d``/``-p`` (another directory), ``--help``, ``--dry-run`` and
+    whatever this reader does not know.
     """
-    words = command.split()
     if words[:2] != ["fprime-util", "build"]:
         return False
     skip = False
     for word in words[2:]:
         if skip:
             skip = False
-        elif word in _BUILD_FLAGS_WITH_VALUE or re.fullmatch(r"\d*(>>?|<)", word):
+        elif word in _BUILD_FLAGS_WITH_VALUE:
             skip = True
-        elif word in _BUILD_FLAGS or re.fullmatch(r"-j\d+|--jobs=\d+|\d*(>>?|<)&?\S+", word):
+        elif word in _BUILD_FLAGS or re.fullmatch(r"-j\d+|--jobs=\d+", word):
             continue
         elif word.startswith("-"):
             return False
@@ -489,15 +467,18 @@ def _directory(value, root: Path) -> Optional[Path]:
     return directory if directory.is_dir() and _within(directory, root) else None
 
 
-def _step_builds(step: dict, default, root: Path) -> List[Path]:
+def _step_builds(step: dict, default, root: Path, pipefail: bool = False) -> List[Path]:
     """Directories in which one workflow step runs an F Prime build.
 
-    The step's ``working-directory:`` (its own, its action input, or the job's or workflow's
-    default) and the ``cd`` commands before the build give the directory.  Only a step that
-    can run (no ``if: false``) counts, and in it only the fprime-actions ``build`` action or a
-    command that is a plain ``fprime-util build`` and is reached; see ``_commands`` and ``_is_build``.
+    A step gives evidence only in a shape this reader knows in full; anything else gives none:
+    - no ``continue-on-error``, and no ``if:`` that is constant false;
+    - a ``working-directory:`` (its own, its action input, or the job's or workflow's
+      default) that is a literal directory of the repository;
+    - the fprime-actions ``build`` action, or a ``run:`` script made only of plain simple
+      commands (see ``_commands``) in which every ``cd`` names a literal directory of the
+      repository and a plain ``fprime-util build`` is run (see ``_is_build``).
     """
-    if _disabled(step):
+    if _disabled(step) or step.get("continue-on-error") not in (None, False):
         return []
     inputs = step.get("with") if isinstance(step.get("with"), dict) else {}
     start = _directory(step.get("working-directory", inputs.get("working-directory", default)), root)
@@ -505,18 +486,20 @@ def _step_builds(step: dict, default, root: Path) -> List[Path]:
         return []
     if _ACTION_RE.match(str(step.get("uses", ""))):
         return [start]
+    commands = _commands(str(step.get("run", "")), pipefail)
+    if commands is None:
+        return []
     found: List[Path] = []
-    cwd: Optional[Path] = start
-    for command, runs in _commands(str(step.get("run", ""))):
-        if not runs:
-            continue
-        words = command.split()
+    cwd = start
+    for words in commands:
         if words[0] == "cd":
             target = words[1].strip("\"'") if len(words) == 2 else "$"
-            cwd = None if cwd is None or "$" in target else (cwd / target).resolve()
-            if cwd is not None and not (cwd.is_dir() and _within(cwd, root)):
-                cwd = None
-        elif cwd is not None and _is_build(command):
+            if "$" in target or target.startswith("-") or "'" in target or '"' in target:
+                return []
+            cwd = (cwd / target).resolve()
+            if not (cwd.is_dir() and _within(cwd, root)):
+                return []
+        elif _is_build(words):
             found.append(cwd)
     return found
 
@@ -532,8 +515,9 @@ def _default_directory(node: dict, inherited):
 
 
 def _shell_reads(shell) -> bool:
-    """The step's ``run:`` text is read by a POSIX shell: no ``shell:``, or ``bash``/``sh``."""
-    return shell is None or (isinstance(shell, str) and shell.split()[:1] in (["bash"], ["sh"]))
+    """The step's ``run:`` text is read by a POSIX shell that stops at the first failing
+    command: no ``shell:``, or exactly ``bash`` or ``sh`` (GitHub runs these with ``-e``)."""
+    return shell is None or (isinstance(shell, str) and shell.strip() in ("bash", "sh"))
 
 
 def _starts(events) -> bool:
@@ -559,6 +543,10 @@ def _starts(events) -> bool:
             continue
         if any(filters.get(key) == [] for key in ("branches", "paths", "types")):
             continue
+        ignored = filters.get("paths-ignore")
+        ignored = [ignored] if isinstance(ignored, str) else ignored
+        if isinstance(ignored, list) and "**" in map(str, ignored):
+            continue
         return True
     return False
 
@@ -582,7 +570,10 @@ def _live_jobs(jobs: dict) -> Dict[str, dict]:
     live = {
         str(name): job
         for name, job in jobs.items()
-        if isinstance(job, dict) and not _disabled(job) and not _no_matrix_jobs(job)
+        if isinstance(job, dict)
+        and not _disabled(job)
+        and not _no_matrix_jobs(job)
+        and job.get("continue-on-error") in (None, False)
     }
     changed = True
     while changed:
@@ -621,7 +612,9 @@ def _workflow_builds(text: str, root: Path) -> List[Path]:
         shell = _default(job, "shell", _default(workflow, "shell", None))
         for step in job["steps"]:
             if isinstance(step, dict) and ("run" not in step or _shell_reads(step.get("shell", shell))):
-                found.extend(_step_builds(step, default, root))
+                # GitHub runs an explicit `shell: bash` with `-eo pipefail`, the default with `-e`.
+                pipefail = str(step.get("shell", shell)).strip() == "bash"
+                found.extend(_step_builds(step, default, root, pipefail))
     return found
 
 
@@ -657,50 +650,99 @@ def built_by(path: Path, root: Path, builds: Dict[Path, str]) -> Optional[str]:
     return None
 
 
-_CMAKE_FALSE = {"false", "0", "off", "no", "n", "ignore", "notfound", ""}
-_CMAKE_TRUE = {"true", "1", "on", "yes", "y"}
-_CMAKE_BRANCH_RE = re.compile(r"^\s*(if|elseif|else|endif)\s*\((.*)\)\s*$", re.IGNORECASE)
-_CMAKE_ADD_RE = re.compile(r"\b(add_fprime_subdirectory|add_subdirectory|include)\s*\(\s*(\"[^\"]*\"|[^\s)]+)", re.IGNORECASE)
+_CMAKE_OPEN = {"if", "foreach", "while", "function", "macro", "block"}
+_CMAKE_CLOSE = {"endif", "endforeach", "endwhile", "endfunction", "endmacro", "endblock"}
+_CMAKE_BRACKET_RE = re.compile(r"\[(=*)\[")
 
 
-def _cmake_source(path: Path) -> str:
-    """The CMake file without comments and without the branches a constant condition turns
-    off (``if (FALSE) ... endif()``, the ``else()`` of ``if (TRUE)``)."""
+def _cmake_commands(path: Path) -> List[Tuple[str, List[str]]]:
+    """``(command, arguments)`` for the commands CMake runs at the top level of the file,
+    whatever the configuration is, up to the first ``return()``.
+
+    A command inside ``if``, ``foreach``, ``while``, ``function``, ``macro`` or ``block`` is
+    left out: whether it runs is not something this reader decides.  Comments, bracket
+    comments included, are not commands.  A file this cannot split into commands gives none.
+    """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return ""
-    kept: List[str] = []
-    # One entry per open `if`: [this branch is live, a constant-true branch was already taken]
-    stack: List[List[bool]] = []
-    for line in (line.split("#", 1)[0] for line in text.splitlines()):
-        match = _CMAKE_BRANCH_RE.match(line)
-        if match:
-            keyword = match.group(1).lower()
-            condition = match.group(2).strip().strip('"').lower()
-            if keyword == "if":
-                stack.append([condition not in _CMAKE_FALSE, condition in _CMAKE_TRUE])
-            elif keyword == "endif":
-                if stack:
-                    stack.pop()
-            elif stack:
-                taken = stack[-1][1]
-                stack[-1] = [not taken and (keyword == "else" or condition not in _CMAKE_FALSE), taken]
-                stack[-1][1] = taken or (keyword == "elseif" and condition in _CMAKE_TRUE)
+        return []
+    commands: List[Tuple[str, List[str]]] = []
+    depth, i, size = 0, 0, len(text)
+
+    def comment(at: int) -> int:  # text[at] is '#'; the index after the comment
+        bracket = _CMAKE_BRACKET_RE.match(text, at + 1)
+        if bracket:
+            end = text.find(f"]{bracket.group(1)}]", bracket.end())
+            return size if end < 0 else end + len(bracket.group(1)) + 2
+        end = text.find("\n", at)
+        return size if end < 0 else end
+
+    while i < size:
+        if text[i].isspace():
+            i += 1
             continue
-        if all(live for live, _ in stack):
-            kept.append(line)
-    return "\n".join(kept)
+        if text[i] == "#":
+            i = comment(i)
+            continue
+        match = re.compile(r"(\w+)[ \t]*\(").match(text, i)
+        if not match:
+            return []
+        name, i = match.group(1).lower(), match.end()
+        arguments: List[str] = []
+        current: Optional[str] = None
+        nested = 1
+        while i < size and nested:
+            char = text[i]
+            if char == "#":
+                i = comment(i)
+                continue
+            if char == '"':
+                end = i + 1
+                while end < size and text[end] != '"':
+                    end += 2 if text[end] == "\\" else 1
+                current = (current or "") + text[i + 1 : end]
+                i = end + 1
+                continue
+            bracket = _CMAKE_BRACKET_RE.match(text, i) if char == "[" else None
+            if bracket:
+                end = text.find(f"]{bracket.group(1)}]", bracket.end())
+                if end < 0:
+                    return []
+                current = (current or "") + text[bracket.end() : end]
+                i = end + len(bracket.group(1)) + 2
+                continue
+            if char in "()" or char.isspace() or char == ";":
+                if current is not None:
+                    arguments.append(current)
+                    current = None
+                nested += {"(": 1, ")": -1}.get(char, 0)
+            else:
+                current = (current or "") + char
+            i += 1
+        if nested:
+            return []
+        if name in _CMAKE_OPEN:
+            depth += 1
+        elif name in _CMAKE_CLOSE:
+            depth -= 1
+            if depth < 0:
+                return []
+        elif depth == 0:
+            if name == "return":
+                break
+            commands.append((name, arguments))
+    return commands
 
 
-def _cmake_text(directory: Path) -> str:
-    return _cmake_source(directory / "CMakeLists.txt")
+def _cmake_text(directory: Path) -> List[Tuple[str, List[str]]]:
+    return _cmake_commands(directory / "CMakeLists.txt")
 
 
 def cmake_reached(root: Path) -> Set[Path]:
     """Directories whose ``CMakeLists.txt`` the build of project ``root`` reads: ``root`` and
     what its CMake adds with ``add_fprime_subdirectory``/``add_subdirectory``, also from the
-    files it ``include``s, outside comments and turned-off branches.  A path written with a
+    files it ``include``s, at the top level of each file (see ``_cmake_commands``).  A path written with a
     variable other than the current or the project directory is not followed."""
     root = root.resolve()
     reached: Set[Path] = set()
@@ -712,8 +754,10 @@ def cmake_reached(root: Path) -> Set[Path]:
         files.add(path)
         if path.name == "CMakeLists.txt":
             reached.add(path.parent)
-        for command, argument in _CMAKE_ADD_RE.findall(_cmake_source(path)):
-            argument = argument.strip('"')
+        for command, arguments in _cmake_commands(path):
+            if command not in ("add_fprime_subdirectory", "add_subdirectory", "include") or not arguments:
+                continue
+            argument = arguments[0]
             for variable in ("CMAKE_CURRENT_LIST_DIR", "CMAKE_CURRENT_SOURCE_DIR"):
                 argument = argument.replace(f"${{{variable}}}", str(path.parent))
             for variable in ("CMAKE_SOURCE_DIR", "PROJECT_SOURCE_DIR"):
@@ -721,7 +765,7 @@ def cmake_reached(root: Path) -> Set[Path]:
             if "$" in argument:
                 continue
             target = (path.parent / argument).resolve()
-            if command.lower() == "include":
+            if command == "include":
                 read(target, project)
             else:
                 read(target / "CMakeLists.txt", project)
@@ -731,18 +775,29 @@ def cmake_reached(root: Path) -> Set[Path]:
 
 
 def registered(path: Path) -> bool:
-    """The FPP file is named, outside a comment or a turned-off branch, by the ``CMakeLists.txt`` beside it."""
+    """The FPP file is an argument of a top-level ``register_fprime_*`` command of the
+    ``CMakeLists.txt`` beside it, or of a top-level ``set(SOURCE_FILES ...)`` that such a
+    command follows."""
     names = {path.name, f"./{path.name}"} | {
         f"${{{var}}}/{path.name}" for var in ("CMAKE_CURRENT_LIST_DIR", "CMAKE_CURRENT_SOURCE_DIR")
     }
-    return any(token in names for token in re.split(r"[\s\"'();]+", _cmake_text(path.parent)))
+    listed = False
+    for command, arguments in _cmake_text(path.parent):
+        named = any(argument in names for argument in arguments)
+        if command.startswith("register_fprime_"):
+            if named or listed:
+                return True
+        elif command == "set" and arguments[:1] == ["SOURCE_FILES"]:
+            listed = named
+    return False
 
 
 def _deployment_directory(top: Topology) -> Optional[Path]:
-    """The topology's directory, or the one above it, that registers a deployment with CMake."""
+    """The topology's directory, or the one above it, that registers a deployment with CMake
+    at the top level of its ``CMakeLists.txt``."""
     directory = top.path.resolve().parent
     for candidate in (directory, directory.parent):
-        if _DEPLOYMENT_CMAKE_RE.search(_cmake_text(candidate)):
+        if any(command == "register_fprime_deployment" for command, _ in _cmake_text(candidate)):
             return candidate
     return None
 
@@ -786,7 +841,8 @@ def _ci_built(root: Path, module: Path, deployments: bool) -> List[str]:
         lines.append(
             f"{kind} {name} ({top.path.resolve().relative_to(root).as_posix()}) instantiates "
             f"{chain[-1]}{via}; built by CI workflow {workflow} "
-            "(constant `if:` conditions are evaluated; shell control flow inside a step is not followed)"
+            "(counted: a step with no `continue-on-error`, whose script is only plain commands, "
+            "one per line; CMake commands at the top level of their file)"
         )
     return lines
 

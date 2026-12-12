@@ -429,19 +429,34 @@ expressions are evaluated (`false`, `${{ false && true }}`, `x && false`,
 case); a condition that depends on the run is taken as one that can hold.  A job does not count either when a job it `needs:`
 cannot run (whatever its own `if:` says), when its matrix has an empty axis
 and no `include`, or when the event is filtered by `branches-ignore: ['**']`
-with no `tags`, or by an empty `branches`, `paths` or `types` list.  A `run:`
-step counts only under `bash` or `sh` (the step's `shell:` or the job or
-workflow default).  Shell control flow inside a step (`if`, `for`,
-functions, subshells) is not followed: a build written there does not count,
-and a build after an `exit` still does.  The evidence line says so.  The topology's FPP file must
-be named, outside a comment, by the `CMakeLists.txt` beside it.  In a repository
+with no `tags`, or by an empty `branches`, `paths` or `types` list.  A step
+gives evidence only in a shape the reader knows in full; any other step gives
+none.  The shape: neither the step nor its job has `continue-on-error`; the
+`shell:` is absent or exactly `bash` or `sh`; the script is plain simple
+commands, one per line (`cd <literal directory of the repository>`,
+`fprime-util generate ...`, `fprime-util build ...`, other commands).  Anything
+else anywhere in the script refuses the whole step: `;`, `&&`, `||`, `&`, a
+pipe, a redirection or heredoc, a subshell or group, a substitution, a
+continued line, a trailing comment, `if`/`for`/`while`/`case`, a function,
+an assignment, `pushd`/`popd`, `source`, `eval`, `exec`, `exit`, `return`,
+`trap`, `alias`, `export`, and `set` with anything but `-e`, `-u`, `-x`,
+`-o pipefail`.  One pipe is read: `command 2>&1 | filter` (a filter with no
+arguments) under an explicit `shell: bash`, which GitHub runs with
+`pipefail`.  An event filtered by `paths-ignore: ['**']` does not count.
+Not weighed: whether an earlier step fails, and `branches` filters that match
+no branch.  The evidence line says what is counted.  The topology's FPP file must
+be an argument of a `register_fprime_*` command of the `CMakeLists.txt` beside
+it, or of a `set(SOURCE_FILES ...)` that such a command follows.  CMake
+commands count only at the top level of their file: one inside `if`,
+`foreach`, `while`, `function`, `macro` or `block`, or after `return()`, is
+not read, whatever the condition is.  In a repository
 that never writes `deployment topology`, a topology is a deployment when the
 `CMakeLists.txt` in its directory or the one above calls
 `register_fprime_deployment`.  The note names the deployment, the
 path through subtopologies and the workflow:
 
 ```
-C1 pass (deployment Ref.Ref (TestDeploymentsProject/Ref/Top/topology.fpp) instantiates FileHandling.fileDownlink through FileHandling.Subtopology; built by CI workflow build-test-rhel8.yml (constant `if:` conditions are evaluated; shell control flow inside a step is not followed) (+1 more); not built by this run)
+C1 pass (deployment Ref.Ref (TestDeploymentsProject/Ref/Top/topology.fpp) instantiates FileHandling.fileDownlink through FileHandling.Subtopology; built by CI workflow build-test-rhel8.yml (counted: a step with no `continue-on-error`, whose script is only plain commands, one per line; CMake commands at the top level of their file) (+1 more); not built by this run)
 ```
 
 With `--build --deployment D` the deployment is built as before when it

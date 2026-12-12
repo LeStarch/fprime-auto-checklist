@@ -227,7 +227,9 @@ def test_build_in_a_sibling_directory_of_the_same_project_does_not_count(tmp_pat
     (repo / "examples" / "Other").mkdir(parents=True)
     _old(repo, _REGISTERED)
     assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
-    _workflow(repo, "jobs:\n  b:\n    steps:\n      - run: cd examples/Old && fprime-util build -j4\n")
+    _workflow(
+        repo, "jobs:\n  b:\n    steps:\n      - run: |\n          cd examples/Old\n          fprime-util build -j4\n"
+    )
     assert _c1(repo, "Unused", tmp_path)["status"] == "pass"
 
 
@@ -244,7 +246,7 @@ def test_text_that_only_mentions_a_build_is_not_a_build(tmp_path):
         repo = _repo(tmp_path / str(abs(hash(step))), "jobs:\n  b:\n    steps:\n" + step)
         assert _topology.ci_projects(repo) == {}, step
     for step in (
-        "      - run: fprime-util generate && fprime-util build -j4 2>&1 | cat\n",
+        "      - shell: bash\n        run: |\n          fprime-util generate 2>&1 | cat\n          fprime-util build -j4 2>&1 | cat\n",
         "      - uses: nasa/fprime-actions/build@devel\n",
         "      - run: fprime-util build --all\n        working-directory: ${{ github.workspace }}\n",
     ):
@@ -293,6 +295,10 @@ def test_disabled_or_non_ci_build_is_not_a_build(tmp_path):
         "quoted": job + "      - run: echo 'x; fprime-util build'\n",
         "subshell-or": job + "      - run: true || (fprime-util build)\n",
         "not-yaml": "jobs: [\n      - run: fprime-util build\n",
+        "after-heredoc": job
+        + "      - run: |\n          cat > n.txt <<EOF\n          text\n          EOF\n          fprime-util build -j4\n",
+        "continued": job
+        + "      - run: |\n          fprime-util generate &&\n            fprime-util build --all --jobs \"$(nproc || printf '%s\\n' 1)\" 2>&1 | cat\n",
     }.items():
         repo = _repo(tmp_path / name, workflow)
         assert _topology.ci_projects(repo) == {}, name
@@ -302,10 +308,6 @@ def test_disabled_or_non_ci_build_is_not_a_build(tmp_path):
         "schedule": "on:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_dispatch:\n"
         + job
         + "      - run: fprime-util build\n",
-        "after-heredoc": job
-        + "      - run: |\n          cat > n.txt <<EOF\n          text\n          EOF\n          fprime-util build -j4\n",
-        "continued": job
-        + "      - run: |\n          fprime-util generate &&\n            fprime-util build --all --jobs \"$(nproc || printf '%s\\n' 1)\" 2>&1 | cat\n",
         "action-input": job
         + '      - uses: nasa/fprime-actions/build@devel\n        with:\n          working-directory: "."\n',
     }.items():
@@ -328,14 +330,28 @@ def test_registration_in_a_turned_off_branch_does_not_count(tmp_path):
         "if-0": "if(0)\n%s\nendif()\n",
         "else-of-true": "if (TRUE)\nelse()\n%s\nendif()\n",
         "nested": "if (OFF)\n  if (UNIX)\n%s\n  endif()\nendif()\n",
+        # Round 6: a registration counts only at the top level of its file.
+        "condition": "if (UNIX)\n%s\nendif()\n",
+        "if-true": "if (TRUE)\n%s\nendif()\n",
+        "else-of-false": "if (FALSE)\nelse()\n%s\nendif()\n",
+        "not-true": "if (NOT TRUE)\n%s\nendif()\n",
+        "zero-and": "if (0 AND FOO)\n%s\nendif()\n",
+        "function": "function(extra)\n%s\nendfunction()\n",
+        "macro": "macro(extra)\n%s\nendmacro()\n",
+        "after-return": "return()\n%s\n",
+        "empty-foreach": "foreach(d IN ITEMS)\n%s\nendforeach()\n",
+        "one-line-if": "if (FALSE) %s endif()\n",
+        "unused-set": 'set(UNUSED "topology.fpp")\n%.0s',
+        "bracket-comment": '#[[ register_fprime_module(AUTOCODER_INPUTS\n"topology.fpp") ]]\n%.0s',
+        "unclosed": "%s\nregister_fprime_module(\n",
     }.items():
         repo = _repo(tmp_path / name, _BUILD_ROOT)
         _old(repo, cmake % _REGISTERED)
         assert _c1(repo, "Unused", tmp_path)["status"] == "fail", name
     for name, cmake in {
-        "condition": "if (UNIX)\n%s\nendif()\n",
-        "else-of-false": "if (FALSE)\nelse()\n%s\nendif()\n",
         "after": "if (FALSE)\nendif()\n%s\n",
+        "old-style": 'set(SOURCE_FILES\n  "${CMAKE_CURRENT_LIST_DIR}/topology.fpp"\n)\nregister_fprime_module()\n%.0s',
+        "bracket-comment-before": "#[[ if (FALSE)\n]]\n%s\n",
     }.items():
         repo = _repo(tmp_path / name, _BUILD_ROOT)
         _old(repo, cmake % _REGISTERED)
@@ -470,9 +486,9 @@ def test_a_condition_that_can_hold_keeps_the_build(tmp_path, condition):
     assert list(_topology.ci_projects(repo)) == [repo.resolve()]
 
 
-def test_the_evidence_says_shell_control_flow_is_not_followed(tmp_path):
+def test_the_evidence_says_what_is_counted(tmp_path):
     repo = _repo(tmp_path)
-    assert "shell control flow" in " ".join(_topology.ci_built_uses(repo, repo / "Svc" / "Thing"))
+    assert "only plain commands" in " ".join(_topology.ci_built_uses(repo, repo / "Svc" / "Thing"))
 
 
 # Review round 5, row 10: only options known to leave it a whole-directory build are accepted.
@@ -501,12 +517,9 @@ def test_a_build_with_an_option_that_is_not_understood_is_not_a_build(tmp_path, 
     [
         "fprime-util build",
         "fprime-util build --all",
-        "fprime-util build -j4 2>&1 | cat",
         "fprime-util build -j 4",
-        "fprime-util build --all --jobs \"$(nproc || printf '%s\\n' 1)\" 2>&1 | cat",
         "fprime-util build --jobs=8 -v",
-        "fprime-util build aarch64-linux > build.log",
-        "fprime-util build -j8 ${VERBOSE_FLAG} ${TARGET_PLATFORM} 2>&1 | cat",
+        "fprime-util build aarch64-linux",
         "fprime-util build -r build-artifacts --verbose",
     ],
 )
@@ -560,7 +573,6 @@ def test_a_job_that_cannot_run_or_a_step_no_shell_reads_builds_nothing(tmp_path,
         "jobs:\n  b:\n    strategy: {matrix: {x: [], include: [{x: 1}]}}\n" + _BUILD_JOB,
         "jobs:\n  b:\n    strategy: {matrix: {x: '${{ fromJSON(needs.a.outputs.m) }}'}}\n" + _BUILD_JOB,
         "jobs:\n  b:\n    steps:\n      - shell: bash\n        run: fprime-util build\n",
-        "jobs:\n  b:\n    steps:\n      - shell: bash -l {0}\n        run: fprime-util build\n",
         "defaults: {run: {shell: python}}\njobs:\n  b:\n    steps:\n      - shell: sh\n        run: fprime-util build\n",
         "defaults: {run: {shell: python}}\njobs:\n  b:\n    steps:\n      - uses: nasa/fprime-actions/build@devel\n",
     ],
@@ -568,3 +580,111 @@ def test_a_job_that_cannot_run_or_a_step_no_shell_reads_builds_nothing(tmp_path,
 def test_a_job_that_can_run_still_builds(tmp_path, workflow):
     repo = _repo(tmp_path, workflow)
     assert list(_topology.ci_projects(repo)) == [repo.resolve()]
+
+
+# Review round 6, rows 1, 2 and 5: a step gives evidence only when its script is plain simple
+# commands, one per line, and nothing lets the workflow pass when the build fails.
+_R6_JOB = "jobs:\n  b:\n    steps:\n"
+
+
+def _script(*lines: str, under: str = "") -> str:
+    head = f"      - shell: {under}\n        run: |\n" if under else "      - run: |\n"
+    return _R6_JOB + head + "".join(f"          {line}\n" for line in lines)
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _R6_JOB + "      - continue-on-error: true\n        run: fprime-util build\n",
+        _R6_JOB + "      - continue-on-error: ${{ matrix.experimental }}\n        run: fprime-util build\n",
+        _R6_JOB + "      - continue-on-error: true\n        uses: nasa/fprime-actions/build@devel\n",
+        "jobs:\n  b:\n    continue-on-error: true\n    steps:\n      - run: fprime-util build\n",
+        _script("fprime-util build || true"),
+        _script("fprime-util build &"),
+        _script("fprime-util build; true"),
+        _script("fprime-util build && echo done", "echo after"),
+        _script("fprime-util generate && fprime-util build"),
+        _script("fprime-util build | cat"),
+        _script("fprime-util build 2>&1 | cat"),  # no pipefail under the default shell
+        _script("fprime-util build 2>&1 | cat", under="sh"),
+        _script("fprime-util build 2>&1 | tee build.log", under="bash"),
+        _script("fprime-util build 2>&1 | cat | cat", under="bash"),
+        _script("fprime-util build 2>&1 | cat || true", under="bash"),
+        _script("fprime-util build > build.log"),
+        _script("fprime-util build", under="bash {0}"),
+        _script("fprime-util build", under="bash -l {0}"),
+        _script("pushd Deployments", "fprime-util build", "popd"),
+        _script("fprime-util build", "popd"),
+        _script("cd -", "fprime-util build"),
+        _script("cd ~", "fprime-util build"),
+        _script("cd $WHERE", "fprime-util build"),
+        _script("cd nowhere", "fprime-util build"),
+        _script("cd ..", "fprime-util build"),
+        _script("source env.sh", "fprime-util build"),
+        _script(". env.sh", "fprime-util build"),
+        _script("if false; then", "  fprime-util build", "fi"),
+        _script("if false", "then", "  fprime-util build", "fi"),
+        _script("for d in Ref", "do", "  fprime-util build", "done"),
+        _script("while false", "do", "  fprime-util build", "done"),
+        _script("case x in", "y) fprime-util build", "esac"),
+        _script("exit 0", "fprime-util build"),
+        _script("fprime-util build", "exit 0"),
+        _script("return", "fprime-util build"),
+        _script("build_all() {", "  fprime-util build", "}"),
+        _script("function build_all", "{", "fprime-util build", "}"),
+        _script("(fprime-util build)"),
+        _script("{ fprime-util build; }"),
+        _script("eval fprime-util build"),
+        _script("exec true", "fprime-util build"),
+        _script("echo $(fprime-util build)"),
+        _script("echo `fprime-util build`"),
+        _script("! fprime-util build"),
+        _script("time fprime-util build"),
+        _script("X=1 fprime-util build"),
+        _script("PATH=/nowhere", "fprime-util build"),
+        _script("alias fprime-util=true", "fprime-util build"),
+        _script("export PATH=/nowhere", "fprime-util build"),
+        _script("set +e", "fprime-util build", "true"),
+        _script("trap 'exit 0' ERR", "fprime-util build"),
+        _script("fprime-util build \\", "  --ut"),
+        _script("fprime-util build # --all"),
+        _script("cat > n.txt <<EOF", "text", "EOF", "fprime-util build"),
+        _script("fprime-util build ${FLAGS}"),
+        _script("fprime-util build *"),
+        "on:\n  push:\n    paths-ignore: ['**']\n" + _script("fprime-util build"),
+    ],
+)
+def test_a_step_outside_the_recognised_shape_gives_no_evidence(tmp_path, workflow):
+    repo = _repo(tmp_path, workflow)
+    assert _topology.ci_projects(repo) == {}
+    assert _c1(repo, "Thing", tmp_path)["status"] == "fail"
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _script("fprime-util build"),
+        _script(
+            "# setup", "", "set -e", "set -euo pipefail", "pip install -r requirements.txt", "fprime-util build -j4"
+        ),
+        _script(
+            "fprime-util generate 2>&1 | output-cleaner", "fprime-util build -j4 2>&1 | output-cleaner", under="bash"
+        ),
+        _R6_JOB + "      - continue-on-error: false\n        run: fprime-util build\n",
+        "jobs:\n  b:\n    continue-on-error: false\n    steps:\n      - run: fprime-util build\n",
+        "defaults: {run: {shell: bash}}\n" + _script("fprime-util build 2>&1 | cat"),
+    ],
+)
+def test_a_step_in_the_recognised_shape_is_a_build(tmp_path, workflow):
+    repo = _repo(tmp_path, workflow)
+    assert list(_topology.ci_projects(repo)) == [repo.resolve()]
+
+
+def test_pushd_does_not_move_the_build_to_another_deployment(tmp_path):
+    """Round 6, row 1: `pushd Deployments` built there; the root project's deployment got the credit."""
+    repo = _repo(tmp_path, _script("pushd Deployments", "fprime-util generate", "fprime-util build", "popd"))
+    _old(repo, _REGISTERED)
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
+    _workflow(repo, _script("cd Deployments", "fprime-util build"))
+    assert _c1(repo, "Unused", tmp_path)["status"] == "fail"
+    assert _c1(repo, "Thing", tmp_path)["status"] == "pass"
