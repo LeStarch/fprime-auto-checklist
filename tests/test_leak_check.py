@@ -171,6 +171,8 @@ class Project:
             self.nodes.append({"file": 3, "parent": len(self.nodes) - 1})
             self.targets.setdefault(here, [])
             self.targets[here].append(self.executable(name))
+        if here is True:
+            self.targets[self.module].append(self.executable(name))
         test = {
             "name": name,
             "command": [str(exe)],
@@ -339,7 +341,7 @@ def test_every_test_of_the_module_is_run_whatever_it_is_called(project):
     project.add("Other_ut_exe", LEAK, here=False, cwd=project.root)  # another module's test is not this row's
     code, record = project.run()
     assert code == 1 and record["failures"] and all(f.startswith("CompTestError: ") for f in record["failures"])
-    project.tests[1]["command"] = project.tests[0]["command"]
+    _script(project.cache / "bin" / "Linux" / "CompTestError", CLEAN + "# __asan_init\n")
     code, record = project.run()
     assert code == 0 and "2 unit test executable(s)" in record["detail"]
     assert "CompTestError, CompTestNominal" in record["detail"]
@@ -383,7 +385,8 @@ def test_an_executable_outside_the_build_cache_is_unchecked(project, tmp_path):
     project.tests[-1]["command"] = [str(_script(tmp_path / "elsewhere" / "exe", LEAK + "# __asan_init\n"))]
     code, record = project.run()
     assert record["status"] == "skip" and "not in the unit-test build cache" in record["detail"]
-    assert not (project.root / "targets.txt").exists()
+    # Only the file in the cache's bin/ is built and run: what the listed test runs is not that file.
+    assert (project.root / "targets.txt").read_text().split() == ["bin/Linux/Lib_Comp_ut_exe"]
 
 
 def test_no_cmake_is_unchecked(project, monkeypatch):
@@ -571,8 +574,8 @@ def test_a_test_below_that_cannot_be_rebuilt_is_unchecked(project):
     assert project.run()[1]["status"] == "skip"
 
 
-def test_a_library_built_beside_the_tests_makes_the_directory_keep_its_tests(project):
-    """Anything built there that is not a unit test stops ownership; the leak still counts for the module above."""
+def test_a_test_beside_a_library_below_the_module_is_not_the_modules_own(project):
+    """The leak still counts for the module above."""
     extra = project.module / "test" / "extra"
     project.targets[extra] = [["add_library"], ["add_custom_target"]]
     project.add("Lib_Comp_extra", here=extra)
@@ -583,10 +586,54 @@ def test_a_library_built_beside_the_tests_makes_the_directory_keep_its_tests(pro
     assert project.run()[1]["status"] == "fail"
 
 
-def test_a_custom_target_does_not_make_a_test_directory_keep_its_tests(project):
+@pytest.mark.parametrize("beside", [[], [["add_custom_target"]], [["add_library"]]])
+def test_a_test_registered_below_the_module_directory_is_run_but_never_the_modules_own(project, beside):
+    """No reasoning about what the directory below is: only the module directory's own tests count."""
     extra = project.module / "test" / "extra"
-    project.targets[extra] = [["add_custom_target"]]
+    project.targets[extra] = list(beside)
     project.add("Lib_Comp_extra", here=extra)
+    code, record = project.run()
+    assert record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
+    assert "1 test(s) ran clean" in record["detail"]
+    shutil.rmtree(project.root / "reply")
+    project.add("Lib_Comp_leaky", LEAK, here=extra)
+    assert project.run()[1]["status"] == "fail"
+
+
+def test_a_library_beside_the_test_directory_below_leaves_the_module_unchecked(project):
+    """The reviewer's Lib/A2: no test in the module; below it C/src builds a library and C/test a clean test."""
+    project.targets[project.module / "C" / "src"] = [["add_library", "register_fprime_library"]]
+    project.add("Lib_Comp_C_test", here=project.module / "C" / "test")
+    code, record = project.run()
+    assert record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
+
+
+def test_a_test_in_the_module_directory_that_register_fprime_ut_did_not_create_is_not_its_own(project):
+    """A raw add_test running a tool built there: run, a leak counts, but it is not the module's unit test."""
+    hide(project, "Tool", command="register_fprime_executable")
+    project.add("Tool")
+    del project.targets[project.module][-1]
+    code, record = project.run()
+    assert record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
+    _script(project.cache / "bin" / "Linux" / "Tool", LEAK + "# __asan_init\n")
+    assert project.run()[1]["status"] == "fail"
+
+
+@pytest.mark.parametrize("body, status", [(LEAK, "fail"), (CLEAN, "pass")])
+def test_a_listed_test_with_the_name_but_another_executable_does_not_stand_for_the_file(project, body, status):
+    """The reviewer's Lib/A1: add_test(NAME Lib_Comp_ut_exe COMMAND A1_clean); the file in bin/ is run as well."""
+    project.add("A1_clean")
+    project.tests[-1]["name"] = "Lib_Comp_ut_exe"
+    hide(project, "Lib_Comp_ut_exe", body, command="register_fprime_executable")
+    code, record = project.run()
+    assert record["status"] == status
+    assert (project.root / "targets.txt").read_text().split() == ["bin/Linux/A1_clean", "bin/Linux/Lib_Comp_ut_exe"]
+
+
+def test_a_listed_test_named_after_the_module_that_runs_another_file_elsewhere_is_not_selected(project):
+    project.add("Lib_Comp_unit")
+    project.add("Elsewhere", LEAK, here=project.root / "Lib" / "CompTests")
+    project.tests[-1]["name"] = "Lib_Comp_ut_exe"
     assert project.run()[1]["status"] == "pass"
 
 
@@ -599,7 +646,7 @@ def test_a_custom_target_does_not_make_a_test_directory_keep_its_tests(project):
         ["add_library", "fprime_add_config_build_target", "register_fprime_config"],
     ],
 )
-def test_a_directory_below_that_builds_anything_but_unit_tests_keeps_its_tests(project, stack):
+def test_a_test_in_a_directory_below_that_builds_something_else_is_not_the_modules_own(project, stack):
     """The reviewer's M2/Child and M3/Tool: the module has no test, the directory below is not a test directory."""
     below = project.module / "Child"
     project.targets[below] = [stack]
@@ -612,9 +659,9 @@ def test_a_directory_the_build_cannot_place_gives_the_module_no_test_of_its_own(
     """A target with no record of what created it: module or not is not known, so its test is nobody's own."""
     extra = project.module / "test" / "extra"
     project.targets[extra] = [[]]
-    project.add("Lib_Comp_ut_exe", here=extra)
+    project.add("Lib_Comp_extra", here=extra)
     code, record = project.run()
-    assert record["status"] == "skip" and "does not say whether" in record["detail"]
+    assert record["status"] == "skip" and "no unit test of this module's own" in record["detail"]
     project.add("Lib_Comp_leaky", LEAK, here=extra)
     shutil.rmtree(project.root / "reply")
     assert project.run()[1]["status"] == "fail"
@@ -704,10 +751,11 @@ def test_a_test_outside_the_module_that_cannot_be_rebuilt_is_unchecked(project):
     project.add("Lib_Comp_unit")
     project.add("Lib_Comp_ut_exe", here=project.root / "Lib" / "CompTests", instrumented=False)
     assert project.run()[1]["status"] == "skip"
-    project.tests[-1]["command"] = None
-    project.tests[-1] = {k: v for k, v in project.tests[-1].items() if v is not None}
+    _script(project.cache / "bin" / "Linux" / "Lib_Comp_ut_exe", CLEAN + "# __asan_init\n")
+    assert project.run()[1]["status"] == "pass"
+    (project.root / "cmake-exit.txt").write_text("1")
     code, record = project.run()
-    assert record["status"] == "skip" and "Lib_Comp_ut_exe has no command" in record["detail"]
+    assert record["status"] == "skip" and "Lib_Comp_ut_exe could not be brought up to date" in record["detail"]
 
 
 def test_the_test_of_a_sibling_with_a_longer_name_is_never_this_modules(project):

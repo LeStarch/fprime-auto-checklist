@@ -189,42 +189,38 @@ literal in a `case` label or a `static_assert` is still reported.
 
 `U4` (leak check, `--build`) builds the module's unit tests with
 `fprime-util build --ut` and takes the tests from
-`ctest --show-only=json-v1` in the unit-test build cache.  One selection
-rule, in two parts.  *What is run*: (1) every test registered in the module
-directory or anywhere below it, those of modules nested below included;
-(2) every test registered anywhere else in the build whose name or
-executable is `<module path with underscores>_ut_exe`; (3) the earlier
-check's own lookup, every executable of that name in the cache's `bin/*/`,
-and every executable of that name the build records, whether CTest lists it
-or not (so one hidden by `CTEST_CUSTOM_TESTS_IGNORE`, or made by
-`register_fprime_executable`, is run); (4) every `register_fprime_ut`
-executable of the module directory or below that CTest does not list.  The
-run set is therefore a superset of what the earlier name lookup ran.  All of
-them are rebuilt and run in this run; a leak or failure in any is NO, and
-one that cannot be rebuilt or run is UNCHECKED.  *Whether a clean run
-counts*: two conditions, each of which can only turn a YES into UNCHECKED.
-First, CTest's list must be whole: a `CTestCustom.cmake` or
-`CTestCustom.ctest` in the build cache or in the directory holding it, or
+`ctest --show-only=json-v1` in the unit-test build cache.  An executable
+is identified by its resolved file path, never by a name.  *What is run*,
+each file once: (a) every test CTest lists as registered in the module
+directory or anywhere below it; (b) every executable
+`<module path with underscores>_ut_exe` in the cache's `bin/*/` (the earlier
+check's own lookup), whether it is there already or a target of the build
+puts it there, and whether or not it is a registered test; (c) every listed
+test, wherever it is registered, whose command runs one of the files of (b);
+(d) every `register_fprime_ut` executable created in the module directory or
+below that CTest does not list.  A listed test that only has the name of
+another executable does not stand for it.  The run set is therefore a
+superset of what the earlier lookup ran.  All of them are rebuilt and run in
+this run; a leak or failure in any is NO, and one that cannot be rebuilt or
+run (its command is not an executable this cache builds) is UNCHECKED.
+*Whether a clean run counts*: two conditions, each of which can only turn a
+YES into UNCHECKED.  First, CTest's list must be whole: a `CTestCustom.cmake`
+or `CTestCustom.ctest` in the build cache or in the directory holding it, or
 any `register_fprime_ut` executable in the build's record that CTest does
-not list, makes the module UNCHECKED.  Second, at least one test must be the
-module's own, that is, registered in the module directory or in a directory
-below it with no directory on the way down in which anything but unit tests
-is built (any target not created by `register_fprime_ut`: a module, library,
-implementation, executable, deployment, configuration; a custom target that
-builds nothing itself does not count); an executable run under the module's
-`_ut_exe` name is the module's own too.  Without a test of its own the
-module is UNCHECKED, however many tests below it ran clean.  So neither
-condition can turn a NO into YES, and a test added anywhere below, or under
-the module's `_ut_exe` name anywhere, can only turn a YES into NO.
+not list, makes the module UNCHECKED.  Second, the module must have a test
+of its own: a `register_fprime_ut` target created in the module directory
+itself (the target's directory in the build's record is exactly the module
+directory), or a file of (b).  Nothing else counts: tests registered in
+directories below are run and can give NO, but whatever those directories
+are they never make a clean run count, so no reasoning about the directory
+tree is involved.  A test added anywhere can only turn a YES into NO.
 The tested module a unit test declares (`TESTED_MODULE`) is
 not used: F Prime keeps it as a target property that neither CTest nor the
-CMake file API reports.  What each directory builds
-is read from the build, not from the text of a `CMakeLists.txt`: the
+CMake file API reports.  Which targets `register_fprime_ut` created, and
+where, is read from the build, not from the text of a `CMakeLists.txt`: the
 check runs `cmake <cache>` with a CMake file API query and reads, for every
-target, the directory and the commands that created it.  If that record
-cannot be read the row is UNCHECKED; a directory with a target that has no
-such record is treated as not known to be the module's, so its tests are
-run but are not the module's own.  Before a test is run its executable is
+executable target, its directory and the commands that created it.  If that
+record cannot be read the row is UNCHECKED.  Before a test is run its executable is
 brought up to date in this run: `cmake --build <cache> --target <executable
 path>` (a test not built yet has no command; the target of its name is built
 first and the tests are listed again).  An executable left by an earlier

@@ -4,25 +4,22 @@
 Builds the component's unit tests with ``fprime-util build --ut`` and asks CTest which tests
 CMake registered (``ctest --show-only=json-v1`` in the unit-test build cache).
 
-What is run: every test registered in the module directory or anywhere below it, those of
-modules nested below included; every test registered anywhere else that is the executable
-named after the module (``<module path with underscores>_ut_exe``); every executable of that
-name in the cache's ``bin/*/`` or built by a target of the build, whether CTest lists it or
-not (the lookup this check did before it used CTest, so nothing that lookup ran is left out);
-and every ``register_fprime_ut`` executable of the module directory or below that CTest does
-not list.  A test left out can never give a pass.
+An executable is identified by its resolved file path, never by a name.  What is run, each
+file once: (a) every test CTest lists as registered in the module directory or anywhere below
+it; (b) every executable ``<module path with underscores>_ut_exe`` in the cache's ``bin/*/``,
+there now or put there by a target of the build, registered test or not (the lookup this
+check did before it used CTest, so nothing that lookup ran is left out); (c) every listed
+test, wherever registered, that runs one of those files; (d) every ``register_fprime_ut``
+executable created in the module directory or below that CTest does not list.  A test left
+out can never give a pass.
 
 When a clean run counts: the listing must be whole and the module must have a test of its
 own.  The listing is not known to be whole when a ``CTestCustom.cmake`` or
 ``CTestCustom.ctest`` lies in the cache or beside it, or when the build's own record (the
-CMake file API) holds a ``register_fprime_ut`` executable that CTest does not list.  A test is
-the module's own when it is registered in the module directory, or in a directory below with
-no directory on the way down in which anything but unit tests is built (a module, library,
-implementation, executable, deployment or any other target not created by
-``register_fprime_ut``; a custom target that builds nothing does not count), or when it is
-named after the module.  What each directory builds is read from the file API's record of the
-command that created each target, not from the text of a ``CMakeLists.txt``; when the build
-does not say, nothing is checked.
+CMake file API) holds a ``register_fprime_ut`` executable that CTest does not list.  The
+module has a test of its own when ``register_fprime_ut`` created a target in the module
+directory itself, or when there is a file of (b); tests registered below are run and can
+fail the module but never make a clean run count.
 
 Each selected executable is brought up to date by building it as a target in the cache
 (``cmake --build <cache> --target <executable>``) and only then run, directly, in the working
@@ -37,8 +34,7 @@ through the environment and a leaking test exits with a code of its own.  The re
 separates three outcomes: a leak or memory error (fail), a unit test that fails without one
 (fail, reported as a test failure), and a run that could not have detected a leak -- a
 build cache that is not this checkout's or that CMake cannot configure, a listing that is not
-known to be whole, no test of the module's own, a directory below of which the build does not
-say what it builds, a test that is disabled or has no command, a command with arguments (they
+known to be whole, no test of the module's own, a test that is disabled or has no command, a command with arguments (they
 can select tests), no working directory, an executable that could not be rebuilt in this run,
 or one that is not a sanitizer build -- which is skipped (not checked), never passed.
 """
@@ -95,8 +91,6 @@ def leak_environment(base=None) -> dict:
     return env
 
 
-#: A target created through one of these is an F Prime module; its directory owns its tests.
-_MODULE_COMMANDS = {"register_fprime_module", "register_fprime_library", "register_fprime_implementation"}
 _UT_COMMAND = "register_fprime_ut"
 #: Files CTest reads to leave registered tests out of its listing.
 _LIST_FILTERS = ("CTestCustom.cmake", "CTestCustom.ctest")
@@ -137,17 +131,15 @@ def configure(cache: Path) -> Optional[str]:
     return None
 
 
-def module_directories(cache: Path) -> Tuple[Optional[set], set, dict, str]:
-    """(directories that own their tests, directories where that is not known, the executables, "") or
-    (None, ..., why not).
+def built_executables(cache: Path) -> Tuple[Optional[dict], str]:
+    """({executable file in the cache: (target name, directory that created the target, created by
+    ``register_fprime_ut``)}, "") or (None, why not).
 
-    Read from the CMake file API reply written by ``configure``.  A directory owns the tests in and below it
-    when a target defined there, other than a custom target that builds nothing itself, was not created
-    by ``register_fprime_ut`` -- a module, a library, an implementation, an executable, a deployment,
-    whatever called the command -- or was created through a module registration.  The executables are
-    ``{file in the cache: (target name, directory, created by register_fprime_ut)}``."""
+    Read from the CMake file API reply written by ``configure``: the build's own record of each target
+    and of the commands that created it, not the text of a ``CMakeLists.txt``.  A target whose record
+    does not say how it was created is not taken to be a unit test."""
     reply = cache / ".cmake" / "api" / "v1" / "reply"
-    modules, unknown, executables = set(), set(), {}
+    executables = {}
     try:
         index = json.loads(sorted(reply.glob("index-*.json"))[-1].read_text())
         name = next(o["jsonFile"] for o in index["objects"] if o["kind"] == "codemodel")
@@ -158,10 +150,9 @@ def module_directories(cache: Path) -> Tuple[Optional[set], set, dict, str]:
             for entry in configuration["targets"]:
                 where = directories[entry["directoryIndex"]]
                 target = json.loads((reply / entry["jsonFile"]).read_text())
-                graph, index_ = target.get("backtraceGraph"), target.get("backtrace")
-                if not isinstance(index_, int):
-                    unknown.add(where)
+                if target.get("type") != "EXECUTABLE":
                     continue
+                graph, index_ = target.get("backtraceGraph"), target.get("backtrace")
                 seen, commands = set(), set()
                 while isinstance(index_, int) and index_ not in seen:
                     seen.add(index_)
@@ -169,15 +160,15 @@ def module_directories(cache: Path) -> Tuple[Optional[set], set, dict, str]:
                     if "command" in node:
                         commands.add(graph["commands"][node["command"]])
                     index_ = node.get("parent")
-                unit_test = _UT_COMMAND in commands
-                if commands & _MODULE_COMMANDS or (target.get("type") != "UTILITY" and not unit_test):
-                    modules.add(where)
-                if target.get("type") == "EXECUTABLE":
-                    for artifact in target.get("artifacts") or []:
-                        executables[(cache / artifact["path"]).resolve()] = (str(target.get("name")), where, unit_test)
+                for artifact in target.get("artifacts") or []:
+                    executables[(cache / artifact["path"]).resolve()] = (
+                        str(target.get("name")),
+                        where,
+                        _UT_COMMAND in commands,
+                    )
     except (OSError, ValueError, LookupError, TypeError, AttributeError, StopIteration) as error:
-        return None, set(), {}, f"CMake's record of the targets in {cache.name} could not be read ({error!r})"
-    return modules, unknown - modules, executables, ""
+        return None, f"CMake's record of the targets in {cache.name} could not be read ({error!r})"
+    return executables, ""
 
 
 def _registering_directory(test: dict, graph: dict) -> Optional[Path]:
@@ -200,13 +191,6 @@ def _property(test: dict, name: str):
     return None
 
 
-def _named_after(test: dict, named: str) -> bool:
-    """Whether the test is, or runs, the executable ``<module path with underscores>_ut_exe``."""
-    command = test.get("command")
-    runs = Path(command[0]).name if isinstance(command, list) and command and isinstance(command[0], str) else None
-    return named in (test.get("name"), runs)
-
-
 def _executable(test: dict) -> Optional[Path]:
     command = test.get("command")
     if isinstance(command, list) and command and isinstance(command[0], str):
@@ -222,19 +206,18 @@ def _found(exe: Path, name: str, where: Path) -> dict:
 def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
     """(the tests to run, why a clean run of them does not count) or (None, why not).
 
-    What is run: every test CTest lists as registered in the module directory or anywhere below it, those
-    of nested modules included; every listed test registered anywhere else that is the executable named
-    after the module (``<module path with underscores>_ut_exe``); every executable of that name in the
-    cache's ``bin/*/`` or built by a target of the build, listed or not (the lookup the check used to do);
-    and every ``register_fprime_ut`` executable of the module directory or below that CTest does not
-    list.  So leaving a test out can never give YES.
+    What is run, each executable file once (a file is the same when its resolved path is, never when
+    only a name is): (a) every test CTest lists as registered in the module directory or anywhere below
+    it; (b) every executable ``<module path with underscores>_ut_exe`` in the cache's ``bin/*/``, there
+    now or built there by a target of the build -- the lookup the check used to do; (c) every listed
+    test, wherever registered, that runs one of those files; (d) every ``register_fprime_ut``
+    executable created in the module directory or below that CTest does not list.
 
     A clean run counts (the second value is "") only when the listing is whole -- no ``CTestCustom``
-    file, every ``register_fprime_ut`` executable of the build listed -- and at least one test is the
-    module's *own*: one in the tree with no directory on the way down to it that owns its tests (see
-    ``module_directories``), or one named after the module."""
-    modules, unknown, executables, why = module_directories(cache)
-    if modules is None:
+    file, every ``register_fprime_ut`` executable of the build listed -- and the module has a test of
+    its own: a ``register_fprime_ut`` target created in the module directory itself, or a file of (b)."""
+    executables, why = built_executables(cache)
+    if executables is None:
         return None, why
     ctest = shutil.which("ctest")
     if ctest is None:
@@ -257,49 +240,33 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
     tests = [test for test in listing["tests"] if isinstance(test, dict)]
     if len(tests) != len(listing["tests"]):
         return None, f"'ctest --show-only=json-v1' in {cache.name} gave a test list that is not understood"
-    here, selected, own, undecided = module.resolve(), [], False, set()
+    here, bin_ = module.resolve(), cache.resolve() / "bin"
     try:
         named = here.relative_to(cache.resolve().parent).as_posix().replace("/", "_") + "_ut_exe"
     except ValueError:
         return None, f"{cache.name} is not the build cache of the checkout that holds the module"
+    by_name = {exe.resolve() for exe in cache.glob(f"bin/*/{named}")} | {
+        exe for exe in executables if exe.name == named and exe.parent.parent == bin_
+    }
+    selected = []
     for test in tests:
         where = _registering_directory(test, graph)
         if where is None:
             return None, f"test {test.get('name')} in {cache.name} does not say which directory registered it"
-        if where != here and here not in where.parents:
-            # Registered elsewhere: run when it is the executable named after the module, wherever it is.
-            if _named_after(test, named):
-                selected.append(test)
-                own = True
-            continue
-        below = [d for d in [where, *where.parents] if here in d.parents]
-        selected.append(test)
-        if any(d in modules for d in below):
-            continue
-        if any(d in unknown for d in below):
-            undecided.update(str(d) for d in below if d in unknown)
-        else:
-            own = True
-    # What CTest does not list.  Its listing can be filtered, so it is checked against the build's own record.
-    listed = {_executable(test) for test in tests} | {
-        exe for exe, (name, _, _) in executables.items() if any(name == test.get("name") for test in tests)
-    }
+        if where == here or here in where.parents or _executable(test) in by_name:
+            selected.append(test)
     running = {_executable(test) for test in selected}
-    hidden = sorted(name for exe, (name, _, unit_test) in executables.items() if unit_test and exe not in listed)
+    listed = {_executable(test) for test in tests}
+    # A test not built yet is listed without a command; ``judge`` builds the target of its name and lists again.
+    unbuilt = {str(test.get("name")) for test in tests if _executable(test) is None}
+    hidden = sorted(
+        name for exe, (name, _, unit_test) in executables.items() if unit_test and exe not in listed and name not in unbuilt
+    )
+    for exe in sorted(by_name - running):
+        selected.append(_found(exe, named, executables[exe][1] if exe in executables else exe.parent))
     for exe, (name, where, unit_test) in sorted(executables.items()):
-        if exe in running or any(name == test.get("name") for test in selected):
-            continue
-        if named in (exe.name, name):
-            own = True
-        elif not unit_test or exe in listed or (where != here and here not in where.parents):
-            continue
-        selected.append(_found(exe, name, where))
-        running.add(exe)
-    for exe in sorted(cache.glob(f"bin/*/{named}")):
-        if exe.resolve() not in running and not any(named == test.get("name") for test in selected):
-            selected.append(_found(exe.resolve(), named, exe.parent))
-            running.add(exe.resolve())
-            own = True
+        if unit_test and exe not in listed | by_name and (where == here or here in where.parents):
+            selected.append(_found(exe, name, where))
     filters = sorted(
         str(file)
         for directory in dict.fromkeys((cache, cache.resolve().parent))
@@ -307,22 +274,19 @@ def module_tests(cache: Path, module: Path) -> Tuple[Optional[List[dict]], str]:
         if file.exists()
     )
     if filters:
-        return selected, f"{', '.join(filters)} can leave registered tests out of CTest's list, so the list is not known to be whole"
+        return selected, (
+            f"{', '.join(filters)} can leave registered tests out of CTest's list, so the list is not known to be whole"
+        )
     if hidden:
         return selected, (
             f"CTest in {cache.name} does not list {', '.join(hidden)}, which register_fprime_ut created, so its "
             "list is not known to be whole"
         )
-    if own:
+    if by_name or any(unit_test and where == here for _, where, unit_test in executables.values()):
         return selected, ""
-    if undecided:
-        return selected, (
-            f"the build does not say whether {', '.join(sorted(undecided))} is a module of its own, so no unit "
-            f"test in {cache.name} is known to be this module's"
-        )
     return selected, (
-        f"no unit test of this module's own is registered in {cache.name} (in the module directory, or in a "
-        f"directory below it in which nothing but unit tests is built on the way down, or as {named})"
+        f"no unit test of this module's own is in {cache.name} (a register_fprime_ut target created in the "
+        f"module directory itself, or an executable {named})"
     )
 
 
