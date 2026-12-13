@@ -132,3 +132,11 @@ def test_units_rule_accepts_ticks_and_assumes_sizes_are_bytes():
     # ...while a physical quantity still must carry one, and so must a size not in bytes.
     assert "must encode its unit in the name" in rule and "timeoutMs" in rule
     assert "not in bytes (words, bits, records) must say so" in rule
+
+
+def test_a_not_done_skip_is_unchecked_whatever_its_text_holds():
+    """Round 22: a path named 'declares no' in a C1 'not done yet' reason is not N/A."""
+    item = next(i for i in ITEMS if any(e.ref == "C1" for e in i.evidence))
+    ev = results.CodeqlEvidence(ran=False, reason="x")
+    detail = "not done yet: component 'Ghost' is not instantiated; not read: no checkout below fx/declares no"
+    assert results.judge_item(item, {"C1": _rec("C1", "skip", detail=detail)}, ev).status == results.UNCHECKED

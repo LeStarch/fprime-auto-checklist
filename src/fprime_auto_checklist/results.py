@@ -87,7 +87,7 @@ def _check_outcome(ev: Evidence, records: Dict[str, dict]) -> tuple:
         reason = str(record.get("detail") or "skipped")
         if _SKIP_IS_FAILURE.search(reason):
             return NO, [f"{ev.ref}: {reason}"]
-        if _NOT_APPLICABLE.search(reason):
+        if not reason.startswith("not done yet:") and _NOT_APPLICABLE.search(reason):
             return NA, [f"{ev.ref}: {reason}"]
         return UNCHECKED, [f"{ev.ref} not run: {reason}"]
     if status == "review":

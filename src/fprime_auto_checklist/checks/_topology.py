@@ -241,16 +241,16 @@ def _site_packages(directory: Path) -> bool:
     if directory.name != "site-packages" or directory.is_symlink():
         return False
     python, environment = directory.parent, directory.parent.parent.parent
-    if not python.name.startswith("python") or python.parent.name != "lib":
+    if not re.fullmatch(r"python\d+(\.\d+)?", python.name) or python.parent.name != "lib":
         return False
     config = environment / "pyvenv.cfg"
-    if config.is_symlink() or not config.is_file() or not (environment / "bin" / "python").exists():
+    if config.is_symlink() or not config.is_file() or not (environment / "bin" / "python").is_file():
         return False
     try:
         text = config.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return re.search(r"^home\s*=\s*\S", text, re.MULTILINE) is not None
+    return re.search(r"^home[ \t]*=[ \t]*\S", text, re.MULTILINE) is not None
 
 
 def _tracked(directory: Path) -> bool:

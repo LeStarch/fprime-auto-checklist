@@ -1422,3 +1422,22 @@ def test_c1_build_failure_is_no_even_when_a_listed_deployment_was_not_read(tree,
     )
     record = json.loads(out.read_text().splitlines()[-1])
     assert code == 1 and record["status"] == "fail" and "topology build failed" in record["failures"][0]
+
+
+@pytest.mark.parametrize(
+    "config, python, lib, expected",
+    [
+        ("home = /usr/bin\n", "file", "python3.12", True),
+        ("home =\nversion = 3.12\n", "file", "python3.12", False),
+        ("home = /usr/bin\n", "dir", "python3.12", False),
+        ("home = /usr/bin\n", "file", "pythonlibs", False),
+    ],
+)
+def test_site_packages_is_recognised_only_in_a_whole_virtual_environment(tmp_path, config, python, lib, expected):
+    """Round 22: an empty home, bin/python as a directory and lib/pythonlibs are not an environment."""
+    (tmp_path / "pyvenv.cfg").write_text(config)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "python").mkdir() if python == "dir" else (tmp_path / "bin" / "python").write_text("")
+    packages = tmp_path / "lib" / lib / "site-packages"
+    packages.mkdir(parents=True)
+    assert _topology._site_packages(packages) is expected
