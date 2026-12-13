@@ -216,8 +216,8 @@ class Unreadable(Exception):
 
 def _fpp_files(root: Path) -> List[Path]:
     """``.fpp`` files of one checkout, its library submodules and hidden directories included.
-    Skipped: ``.git``, a directory named as ``fprime-util`` names its build output or holding a
-    Python virtual environment (``pyvenv.cfg``) in which git tracks no file, and a copy of F Prime below the root (a directory holding
+    Skipped: ``.git``, a directory named as ``fprime-util`` names its build output or that is
+    the ``site-packages`` of a Python virtual environment, in which git tracks no file, and a copy of F Prime below the root (a directory holding
     ``cmake/FPrime.cmake`` and ``Fw/Types``): the framework is read from the module's checkout.
     ``Unreadable`` when git cannot say whether such a directory is build output."""
     found: List[Path] = []
@@ -227,13 +227,30 @@ def _fpp_files(root: Path) -> List[Path]:
             n
             for n in names
             if n != ".git"
-            and not (
-                (_BUILD_DIR_RE.match(n) or (here / n / "pyvenv.cfg").is_file()) and not _tracked(here / n)
-            )
+            and not ((_BUILD_DIR_RE.match(n) or _site_packages(here / n)) and not _tracked(here / n))
             and not _has_framework_files(here / n)
         )
         found.extend(here / f for f in sorted(files) if f.endswith(".fpp"))
     return found
+
+
+def _site_packages(directory: Path) -> bool:
+    """Whether ``directory`` is ``<environment>/lib/python*/site-packages`` of a Python virtual
+    environment: ``pyvenv.cfg`` there is a regular file with a ``home =`` line and ``bin/python``
+    exists.  What ``pip`` installed there is not a source of the project."""
+    if directory.name != "site-packages" or directory.is_symlink():
+        return False
+    python, environment = directory.parent, directory.parent.parent.parent
+    if not python.name.startswith("python") or python.parent.name != "lib":
+        return False
+    config = environment / "pyvenv.cfg"
+    if config.is_symlink() or not config.is_file() or not (environment / "bin" / "python").exists():
+        return False
+    try:
+        text = config.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return re.search(r"^home\s*=\s*\S", text, re.MULTILINE) is not None
 
 
 def _tracked(directory: Path) -> bool:

@@ -111,6 +111,8 @@ def main(argv=None) -> int:
                         + ((proc.stdout or "") + (proc.stderr or ""))[-4000:]
                     )
 
+    if failures:
+        skipped_reason = None  # a build that failed is decided, whatever else was not read
     detail = f"{built} deployment(s) built"
     if ci_uses:
         more = f" (+{len(ci_uses) - 1} more)" if len(ci_uses) > 1 else ""

@@ -1,6 +1,7 @@
 """C1 (5.2) and C2 (5.3): CI evidence comes from the checked-in list of CI-built deployments."""
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -1313,23 +1314,46 @@ def test_sf1_included_link_to_an_fpp_is_undecided(tree):
 
 
 @needs_fpp
-def test_untracked_virtual_environment_is_skipped_and_a_tracked_one_is_read(tree):
+def test_untracked_site_packages_of_a_virtual_environment_is_skipped(tree):
     """fprime-venv holds template .fpp files that do not parse; they are not build sources."""
     fprime, _ = tree
     run = _ref_top(tree, _FOO_TOP)
     (fprime / ".git").rmdir()
     _git(fprime, "init", "-q")
     venv = fprime / "fprime-venv"
-    template = venv / "lib" / "templates" / "{{name}}.fpp"
+    template = venv / "lib" / "python3.12" / "site-packages" / "templates" / "{{name}}.fpp"
     template.parent.mkdir(parents=True)
     template.write_text("module {{name}} {\n}\n")
     assert run("Svc/Other").built == [] and "does not parse" in run("Svc/Other").unavailable[0]
+    (venv / "pyvenv.cfg").write_text("")
+    (venv / "bin").mkdir()
+    (venv / "bin" / "python").write_text("")
+    assert run("Svc/Other").built == []  # pyvenv.cfg without a home line: not an environment
     (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
     evidence = run("Svc/Other")
-    assert len(evidence.built) == 1 and evidence.unavailable == []  # untracked environment: skipped
+    assert len(evidence.built) == 1 and evidence.unavailable == []  # untracked site-packages: skipped
     _git(fprime, "add", str(template))
     evidence = run("Svc/Other")
     assert evidence.built == [] and "does not parse" in evidence.unavailable[0]  # tracked: read
+
+
+@needs_fpp
+@pytest.mark.parametrize("where", ["gen", "fprime-venv", "fprime-venv/lib/python3.12"])
+def test_fpp_beside_pyvenv_cfg_outside_site_packages_is_read(tree, where):
+    """Round 21: a shadowing Ref.foo in an untracked directory that holds pyvenv.cfg is still read."""
+    fprime, _ = tree
+    run = _ref_top(tree, _FOO_TOP)
+    (fprime / ".git").rmdir()
+    _git(fprime, "init", "-q")
+    venv = fprime / "Ref" / "Top" / where.split("/")[0]
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("")
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    shadow = fprime / "Ref" / "Top" / where / "s.fpp"
+    shadow.parent.mkdir(parents=True, exist_ok=True)
+    shadow.write_text(_SHADOW)
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and evidence.unavailable == []  # read: Ref.foo shadows
 
 
 @needs_fpp
@@ -1364,3 +1388,37 @@ def test_c1_with_a_deployment_is_not_decided_when_a_listed_deployment_was_not_re
     assert code == 0 and record["status"] == "skip" and "no checkout of acme/board" in record["detail"]
     code, record = check("Svc/Unused", directory)
     assert code == 1 and record["status"] == "fail"  # every listed deployment read: decided NO
+
+
+def test_c1_build_failure_is_no_even_when_a_listed_deployment_was_not_read(tree, monkeypatch, tmp_path):
+    """Round 21: two --deployment values, the build of the one holding the component fails."""
+    fprime, _ = tree
+    monkeypatch.setattr(_topology, "load_catalog", lambda: CATALOG)
+    script = tmp_path / "bin" / "fprime-util"
+    script.parent.mkdir()
+    script.write_text("#!/bin/sh\necho boom\nexit 1\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{script.parent}:{os.environ['PATH']}")
+    mine, other = tmp_path / "Mine", tmp_path / "Empty"
+    mine.mkdir()
+    other.mkdir()
+    (mine / "top.fpp").write_text("instance unused: Svc.Unused base id 1\n")
+    out = tmp_path / "records.jsonl"
+    code = check_topology_build.main(
+        [
+            "--module",
+            str(fprime / "Svc" / "Unused"),
+            "--component",
+            "Unused",
+            "--deployment",
+            str(mine),
+            "--deployment",
+            str(other),
+            "--ci-projects",
+            str(fprime / "nowhere"),
+            "--json-output",
+            str(out),
+        ]
+    )
+    record = json.loads(out.read_text().splitlines()[-1])
+    assert code == 1 and record["status"] == "fail" and "topology build failed" in record["failures"][0]

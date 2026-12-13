@@ -479,8 +479,9 @@ none does, no credit, decided; some do, undecided, never a credit.
 Every `.fpp` file below a checkout is read, hidden directories included,
 whether or not the build uses it; a file the build takes from outside the
 checkouts is not.  Only `.git`, the directories `fprime-util` generates
-(`build-fprime-*`, `build-artifacts`) and a Python virtual environment (a
-directory holding `pyvenv.cfg`, such as `fprime-venv`) are skipped, and those only when git
+(`build-fprime-*`, `build-artifacts`) and the `lib/python*/site-packages` of a
+Python virtual environment (`pyvenv.cfg` with a `home =` line and `bin/python`
+beside `lib`, such as `fprime-venv`) are skipped, and those only when git
 tracks no file in them (`git ls-files` in the repository or submodule that
 holds the directory is empty): what is in them is then build output, produced
 from the sources already read, and reading the copies would define every name
