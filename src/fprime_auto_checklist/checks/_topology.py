@@ -216,8 +216,8 @@ class Unreadable(Exception):
 
 def _fpp_files(root: Path) -> List[Path]:
     """``.fpp`` files of one checkout, its library submodules and hidden directories included.
-    Skipped: ``.git``, a directory named as ``fprime-util`` names its build output in which git
-    tracks no file, and a copy of F Prime below the root (a directory holding
+    Skipped: ``.git``, a directory named as ``fprime-util`` names its build output or holding a
+    Python virtual environment (``pyvenv.cfg``) in which git tracks no file, and a copy of F Prime below the root (a directory holding
     ``cmake/FPrime.cmake`` and ``Fw/Types``): the framework is read from the module's checkout.
     ``Unreadable`` when git cannot say whether such a directory is build output."""
     found: List[Path] = []
@@ -227,7 +227,9 @@ def _fpp_files(root: Path) -> List[Path]:
             n
             for n in names
             if n != ".git"
-            and not (_BUILD_DIR_RE.match(n) and not _tracked(here / n))
+            and not (
+                (_BUILD_DIR_RE.match(n) or (here / n / "pyvenv.cfg").is_file()) and not _tracked(here / n)
+            )
             and not _has_framework_files(here / n)
         )
         found.extend(here / f for f in sorted(files) if f.endswith(".fpp"))

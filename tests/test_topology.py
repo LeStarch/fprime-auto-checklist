@@ -1307,3 +1307,60 @@ def test_sf1_included_link_to_an_fpp_is_undecided(tree):
     (top / "link.fppi").symlink_to(top / "real.fpp")
     evidence = run("Svc/Other")
     assert evidence.built == [] and "real.fpp, which is not a .fppi file" in evidence.unavailable[0]
+
+
+# --- after round 20: a virtual environment in the checkout, --deployment with an undecided list ---
+
+
+@needs_fpp
+def test_untracked_virtual_environment_is_skipped_and_a_tracked_one_is_read(tree):
+    """fprime-venv holds template .fpp files that do not parse; they are not build sources."""
+    fprime, _ = tree
+    run = _ref_top(tree, _FOO_TOP)
+    (fprime / ".git").rmdir()
+    _git(fprime, "init", "-q")
+    venv = fprime / "fprime-venv"
+    template = venv / "lib" / "templates" / "{{name}}.fpp"
+    template.parent.mkdir(parents=True)
+    template.write_text("module {{name}} {\n}\n")
+    assert run("Svc/Other").built == [] and "does not parse" in run("Svc/Other").unavailable[0]
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    evidence = run("Svc/Other")
+    assert len(evidence.built) == 1 and evidence.unavailable == []  # untracked environment: skipped
+    _git(fprime, "add", str(template))
+    evidence = run("Svc/Other")
+    assert evidence.built == [] and "does not parse" in evidence.unavailable[0]  # tracked: read
+
+
+@needs_fpp
+def test_c1_with_a_deployment_is_not_decided_when_a_listed_deployment_was_not_read(tree, monkeypatch, tmp_path):
+    """--deployment given, the component is not in it and a listed project has no checkout: not NO."""
+    fprime, directory = tree
+    monkeypatch.setattr(_topology, "load_catalog", lambda: CATALOG)
+    which = check_topology_build.shutil.which
+    monkeypatch.setattr(
+        check_topology_build.shutil,
+        "which",
+        lambda name, *a, **k: "/usr/bin/true" if name == "fprime-util" else which(name, *a, **k),
+    )
+    out = tmp_path / "records.jsonl"
+
+    def check(module, projects):
+        code = check_topology_build.main(
+            [
+                "--module",
+                str(fprime / module),
+                "--deployment",
+                str(fprime / "Ref"),
+                "--ci-projects",
+                str(projects),
+                "--json-output",
+                str(out),
+            ]
+        )
+        return code, json.loads(out.read_text().splitlines()[-1])
+
+    code, record = check("Drv/Flash", fprime / "nowhere")
+    assert code == 0 and record["status"] == "skip" and "no checkout of acme/board" in record["detail"]
+    code, record = check("Svc/Unused", directory)
+    assert code == 1 and record["status"] == "fail"  # every listed deployment read: decided NO

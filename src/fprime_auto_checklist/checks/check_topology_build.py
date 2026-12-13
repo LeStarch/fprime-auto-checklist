@@ -88,6 +88,9 @@ def main(argv=None) -> int:
             if not instantiated_in(component, topology_text):
                 if ci_uses:
                     continue
+                if evidence.unavailable:
+                    skipped_reason = f"not done yet: {nowhere} that could be read{unread}"
+                    continue
                 failures.append(
                     f"component '{component}' is not instantiated in any topology FPP "
                     f"under {deployment}, nor in any deployment in the list of CI-built deployments{unread}"
