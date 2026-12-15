@@ -283,6 +283,20 @@ def test_unused_suppression_is_reported_unless_findings_are_incomplete(tmp_path)
     assert _apply(module, [("fprime-magic-numbers", 2)], report_unused=False)[2] == []
 
 
+def test_basic_int_suppression_on_a_basic_int_line_is_never_unused(tmp_path):
+    """The check exempts an int it infers an external API dictates; the stated reason stays."""
+    module = _module(
+        tmp_path,
+        "// NOLINTNEXTLINE(fprime-basic-int-types): API compliance, POSIX defines file descriptors as int\n"
+        "int m_fd;\n"
+        "// NOLINTNEXTLINE(fprime-basic-int-types): stale, the member below was changed to U32\n"
+        "U32 m_count;  // was int\n",
+    )
+    standing, suppressed, issues = ct.apply_suppressions([], module, [ct.BASIC_INT_CHECK])
+    assert standing == [] and suppressed == []
+    assert [d.line for d in issues] == [3]
+
+
 def test_stock_check_needs_its_exact_name(tmp_path):
     module = _module(
         tmp_path,

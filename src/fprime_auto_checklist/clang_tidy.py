@@ -651,6 +651,8 @@ def apply_suppressions(
             for number, checks in sorted(lines.items()):
                 for name in sorted(checks):
                     if (file, number, name) not in used:
+                        if name == BASIC_INT_CHECK and _declares_basic_int(Path(file), number + 1):
+                            continue
                         issue(
                             Path(file),
                             number,
@@ -659,6 +661,26 @@ def apply_suppressions(
                             f"but {name} reports nothing on the next line; remove it.",
                         )
     return standing, suppressed, issues
+
+
+BASIC_INT_CHECK = "fprime-basic-int-types"
+_BASIC_INT = re.compile(r"\b(int|long|short|unsigned|signed|char)\b")
+
+
+def _declares_basic_int(path: Path, number: int) -> bool:
+    """True when line ``number`` names a basic integral type.
+
+    fprime-basic-int-types does not report a basic int it infers an external API dictates (a
+    descriptor assigned from ``::open``).  A suppression on such a line states that reason in the
+    source and is kept, not reported as unused.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    if not 1 <= number <= len(lines):
+        return False
+    return _BASIC_INT.search(lines[number - 1].split("//")[0]) is not None
 
 
 def _some(checks: Sequence[str]) -> str:
