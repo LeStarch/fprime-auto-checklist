@@ -34,6 +34,15 @@ def instantiated_in(component: str, topology_text: str) -> bool:
     return pattern.search(strip_comments(topology_text)) is not None
 
 
+def _declares_component(module: Path) -> bool:
+    """Whether an FPP file of the module directory defines a component."""
+    for fpp in sorted(module.glob("*.fpp")) + sorted(module.glob("*.fppi")):
+        text = strip_comments(fpp.read_text(encoding="utf-8", errors="replace"))
+        if re.search(r"\b(active|passive|queued)\s+component\s+\w+", text):
+            return True
+    return False
+
+
 def main(argv=None) -> int:
     parser = make_parser(__doc__)
     parser.add_argument(
@@ -81,7 +90,10 @@ def main(argv=None) -> int:
     nowhere = f"component '{component}' is not instantiated in any deployment in the list of CI-built deployments"
 
     if not args.deployment:
-        if args.no_ci_list:
+        if args.no_ci_list and not _declares_component(args.module):
+            # a library, type or port module is not instantiated: the item does not apply
+            skipped_reason = "declares no component: nothing to instantiate in a deployment"
+        elif args.no_ci_list:
             skipped_reason = "not done yet: no CI evidence of a deployment build that instantiates the component"
         elif not ci_uses and evidence.unavailable:
             skipped_reason = f"not done yet: {nowhere} that could be read{unread}"

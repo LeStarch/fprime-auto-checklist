@@ -528,3 +528,17 @@ def test_expected_deployments_decide_built_into_a_deployment():
     records = {"C1": skip("C1")}
     ev.apply(records, [ref, examples], "Svc/Bar", expected=["Ref", "Examples"])
     assert status_of(records, "5.2") == YES
+
+
+def test_a_module_without_a_component_is_not_asked_for_a_deployment(tmp_path):
+    from fprime_auto_checklist.checks import check_topology_build as ctb
+    from fprime_auto_checklist.results import NA
+
+    (tmp_path / "Types.fpp").write_text("module Fw { enum E { A } }  # passive component X\n", encoding="utf-8")
+    assert not ctb._declares_component(tmp_path)
+    (tmp_path / "C.fpp").write_text("module Svc {\n  @ doc\n  active component C { }\n}\n", encoding="utf-8")
+    assert ctb._declares_component(tmp_path)
+    ref = rec(ev.DEPLOYMENT, module="", deployment="Ref", platform="Linux", modules=["Svc/Bar"])
+    records = {"C1": skip("C1", "declares no component: nothing to instantiate in a deployment")}
+    ev.apply(records, [ref], "Fw/Types", complete=True)
+    assert status_of(records, "5.2") == NA

@@ -301,7 +301,8 @@ def apply(
         if local is not None and not isinstance(local, dict):
             local = None
         if not found:
-            if check_id == "C1" and deployments and (local is None or local.get("status") == "skip"):
+            applies = local is None or not str(local.get("detail") or "").startswith("declares no")
+            if check_id == "C1" and deployments and applies and (local is None or local.get("status") == "skip"):
                 name, category = _NAMES[check_id]
                 records[check_id] = {
                     "id": check_id,
@@ -315,7 +316,7 @@ def apply(
                     ],
                     "detail": "",
                 }
-            elif check_id == "C1" and missing and isinstance(local, dict) and local.get("status") == "skip":
+            elif check_id == "C1" and missing and applies and local is not None and local.get("status") == "skip":
                 local["detail"] = (
                     f"not done yet: no deployment CI built instantiates the component, but {len(missing)} expected "
                     f"deployment build(s) did not report: {', '.join(missing)}"

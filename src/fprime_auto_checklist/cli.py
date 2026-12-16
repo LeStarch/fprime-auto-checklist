@@ -610,13 +610,15 @@ def cmd_evidence(args: argparse.Namespace) -> int:
     try:
         if not sha:
             raise emit.EmitError("the commit is not known: pass --sha with the full commit id the job ran")
-        if args.what in ("build", "deployment", "hardware") and not args.status:
+        if args.what in ("build", "autocode", "deployment", "hardware") and not args.status:
             raise emit.EmitError("--status is required: pass the outcome of the step being recorded")
         if args.what == "hardware" and not args.platform:
             raise emit.EmitError("--platform is required for a hardware run")
         if args.what == "build":
             records = emit.build_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
             records += emit.autocode_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
+        elif args.what == "autocode":
+            records = emit.autocode_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
         elif args.what == "unit-tests":
             records = emit.unit_test_records(project, args.build_cache.resolve(), args.junit, sha, source)
         elif args.what == "coverage":
@@ -786,7 +788,8 @@ def build_parser() -> argparse.ArgumentParser:
     evidence = sub.add_parser("evidence", help="Write CI evidence records for what the calling job produced")
     kinds = evidence.add_subparsers(dest="what", required=True)
     for name, text in (
-        ("build", "a build: every directory compiled with -Werror (I2)"),
+        ("build", "a build: every directory compiled with -Werror (I2), and its generated auto-code (D6)"),
+        ("autocode", "a build of another project (a deployment, a test project): its generated auto-code only (D6)"),
         ("unit-tests", "a unit-test run: results and the leak check per module (U1, U4)"),
         ("coverage", "the <module>/coverage/summary.json files of a coverage run (U5)"),
         ("deployment", "a deployment build: every component the topology instantiates (C1)"),
@@ -795,7 +798,7 @@ def build_parser() -> argparse.ArgumentParser:
         kind = kinds.add_parser(name, help=text)
         kind.add_argument("--project", type=Path, default=Path("."), help="F Prime checkout (default: .)")
         _source_arguments(kind)
-        if name in ("build", "unit-tests"):
+        if name in ("build", "autocode", "unit-tests"):
             kind.add_argument("--build-cache", type=Path, required=True, help="The build cache the job built")
         if name == "unit-tests":
             kind.add_argument("--junit", type=Path, required=True, help="Report written by ctest --output-junit")

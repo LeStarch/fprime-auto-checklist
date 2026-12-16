@@ -104,13 +104,16 @@ def autocode_records(project: Path, cache: Path, status: str, sha: str, source: 
         return []
     project, cache = project.resolve(), cache.resolve()
     generated: Dict[str, int] = {}
+    # The cache mirrors the source tree: the framework below one directory (F-Prime/Svc/X), the
+    # project that owns the cache (its parent directory) directly or below one of its own.
+    roots = [project, cache.parent]
     for path in sorted(cache.rglob("*Ac.cpp")):
         parts = path.parent.relative_to(cache).parts
-        # The cache mirrors the source tree below one directory per project (e.g. F-Prime/Svc/X).
-        for start in (1, 0):
-            rel = Path(*parts[start:]) if len(parts) > start else None
-            if rel is not None and _rel(project / rel, project) and any((project / rel).glob("*.fpp")):
-                generated[rel.as_posix()] = generated.get(rel.as_posix(), 0) + 1
+        candidates = [root.joinpath(*parts[start:]) for start in (1, 0) for root in roots if len(parts) > start]
+        for directory in candidates:
+            rel = _rel(directory, project)
+            if rel is not None and any(directory.glob("*.fpp")):
+                generated[rel] = generated.get(rel, 0) + 1
                 break
     return [
         Record(AUTOCODE, "pass", d, f"{n} auto-coded source file(s) generated and built in {cache.name}", sha, source)
