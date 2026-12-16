@@ -88,8 +88,9 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         metavar="NAME",
-        help="A deployment the run-for-record must have a build record of (repeatable).  When every one named "
-        "has reported, 5.2 is decided as with --evidence-complete; while one is missing it stays UNCHECKED",
+        help="A deployment the run-for-record must have a build record of (repeatable).  When one named "
+        "did not report, the 5.2 NO of a component no deployment instantiates says so; 2.17 is NO for an FPP model "
+        "no build reported auto-code for",
     )
     build.add_argument("--jobs", "-j", type=int, default=None, help="Parallel build jobs")
     build.add_argument("--coverage-threshold", type=float, default=None, help="Line coverage percent required by U5")

@@ -511,6 +511,13 @@ def test_autocode_records_decide_fpp_generation(tmp_path):
         ev.apply(records, found, module)
         assert status_of(records, "2.17") == UNCHECKED
     assert status_of({"D6": skip("D6", "declares no FPP model")}, "2.17") == NA
+    # the run-for-record: an FPP model no build reported auto-code for is NO; no model stays N/A
+    records = {"D6": skip("D6", no_cache)}
+    ev.apply(records, found, "Svc/Bar", expected=["Ref"])
+    assert status_of(records, "2.17") == NO
+    records = {"D6": skip("D6", "declares no FPP model")}
+    ev.apply(records, found, "Svc/Bar", complete=True)
+    assert status_of(records, "2.17") == NA
     # a local fpp-check failure is not cured by the CI build
     records = {"D6": {"id": "D6", "status": "fail", "failures": ["fpp-check failed"], "detail": ""}}
     ev.apply(records, found, "Svc/Foo")
@@ -521,7 +528,12 @@ def test_expected_deployments_decide_built_into_a_deployment():
     ref = rec(ev.DEPLOYMENT, module="", deployment="Ref", platform="Linux", modules=["Svc/Bar"])
     records = {"C1": skip("C1")}
     ev.apply(records, [ref], "Svc/Foo", expected=["Ref", "Examples"])
-    assert status_of(records, "5.2") == UNCHECKED and "Examples" in records["C1"]["detail"]
+    # the run-for-record ran its builds: one that did not report is a NO that names it
+    assert status_of(records, "5.2") == NO and "Examples" in records["C1"]["failures"][0]
+    records = {"C1": skip("C1")}
+    ev.apply(records, [ref], "Svc/Foo")  # a pull request: the other builds may not have run
+    assert status_of(records, "5.2") == UNCHECKED
+    records = {"C1": skip("C1")}
     examples = rec(ev.DEPLOYMENT, "fail", module="", deployment="Examples", modules=["Svc/Baz"])
     ev.apply(records, [ref, examples], "Svc/Foo", expected=["Ref", "Examples"])
     assert status_of(records, "5.2") == NO

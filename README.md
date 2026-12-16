@@ -562,10 +562,11 @@ never speaks for its parent.
 
 - A check with no record stays UNCHECKED. Missing evidence is never a YES.
 - Only records of exactly that commit are used.
-- 5.2 turns NO for a component no deployment instantiates only with `--evidence-complete` (the
-  run-for-record, when every deployment job has reported); until then it stays UNCHECKED.
-  `--evidence-deployment NAME` (repeatable) is the safer form: 5.2 is decided only when every
-  named deployment has reported, and a missing one is named in the row.
+- In the run-for-record (`--evidence-complete`, or `--evidence-deployment NAME` for each
+  deployment build it must have) the builds have run, so what none reported is NO: 5.2 for a
+  component no deployment instantiates (a named deployment that did not report is named in the
+  row), and 2.17 for an FPP model no build reported auto-code for.  Without either flag (a pull
+  request, a local run) both stay UNCHECKED.
 - Human evidence is kept. `docs/hardware-run.md`, `decide` decisions, overrides and audits
   (`--previous`) work as without `--evidence`. When a local result and CI disagree the row is NO
   and quotes both.

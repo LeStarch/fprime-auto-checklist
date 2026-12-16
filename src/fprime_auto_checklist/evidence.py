@@ -283,10 +283,11 @@ def apply(
     pass.  A local result is never overwritten by a different CI answer: a local pass with a CI
     failure fails, and a local failure stands with the CI pass quoted beside it.  The one local
     failure CI answers is C2's "nothing recorded".  With deployment evidence present, a module no
-    built deployment instantiates fails C1 only when ``complete`` says every deployment job has
-    reported (the run-for-record); until then it stays undecided.  ``expected`` names the
-    deployments the run-for-record must have: all reported means ``complete``, and one missing
-    leaves C1 undecided, naming it."""
+    built deployment instantiates fails C1 only in the run-for-record (``complete``, or ``expected``
+    naming the deployments it must have); until then it stays undecided.  In the run-for-record the
+    builds have run, so what none of them reported is a failure, not an unrun check: C1 fails even
+    when an expected deployment did not report (it is named), and D6 fails for a module with an FPP
+    model no build reported auto-code for."""
     used: List[Record] = []
     matched = _matching(evidence, module, is_module)
     threshold = DEFAULT_COVERAGE_THRESHOLD if coverage_threshold is None else coverage_threshold
@@ -294,7 +295,7 @@ def apply(
         matched["U5"] = _coverage(matched["U5"], threshold)
     reported = sorted({r.deployment for r in evidence if r.kind == DEPLOYMENT and r.modules})
     missing = sorted(set(expected) - set(reported))
-    deployments = reported if (complete or expected) and not missing else []
+    record_run = bool(complete or expected)  # the builds have run: what none reported is a NO
     for check_id in KINDS.values():
         found = matched.get(check_id, [])
         local = records.get(check_id)
@@ -302,7 +303,18 @@ def apply(
             local = None
         if not found:
             applies = local is None or not str(local.get("detail") or "").startswith("declares no")
-            if check_id == "C1" and deployments and applies and (local is None or local.get("status") == "skip"):
+            undecided = local is None or local.get("status") == "skip"
+            failure = None
+            if check_id == "C1" and record_run and (reported or expected) and applies and undecided:
+                failure = (
+                    f"not instantiated in any deployment CI built ({len(reported)} read: "
+                    f"{', '.join(reported[:6])}{' ...' if len(reported) > 6 else ''})"
+                )
+                if missing:
+                    failure += f"; {len(missing)} expected deployment build(s) did not report: {', '.join(missing)}"
+            elif check_id == "D6" and record_run and applies and local is not None and local.get("status") == "skip":
+                failure = "no CI build reported auto-code generated from the FPP of this directory"
+            if failure is not None:
                 name, category = _NAMES[check_id]
                 records[check_id] = {
                     "id": check_id,
@@ -310,17 +322,9 @@ def apply(
                     "category": category,
                     "module": module,
                     "status": "fail",
-                    "failures": [
-                        f"not instantiated in any deployment CI built ({len(deployments)} read: "
-                        f"{', '.join(deployments[:6])}{' ...' if len(deployments) > 6 else ''})"
-                    ],
+                    "failures": [failure],
                     "detail": "",
                 }
-            elif check_id == "C1" and missing and applies and local is not None and local.get("status") == "skip":
-                local["detail"] = (
-                    f"not done yet: no deployment CI built instantiates the component, but {len(missing)} expected "
-                    f"deployment build(s) did not report: {', '.join(missing)}"
-                )
             continue
         used.extend(found)
         failed = [r for r in found if r.status == "fail"]
