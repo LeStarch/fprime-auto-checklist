@@ -191,6 +191,35 @@ def _ci_runs(tmp_path, runs):
     return path
 
 
+def test_ci_status_leaves_out_workflow_run_checks_about_other_commits(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    build = {
+        "name": "build",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/o/r/actions/runs/7/job/1",
+    }
+    summary = {"name": "Post summary", "status": "queued", "details_url": "https://github.com/o/r/actions/runs/8/job/2"}
+    soak = {
+        "name": "Soak",
+        "status": "completed",
+        "conclusion": "failure",
+        "html_url": "https://github.com/o/r/actions/runs/9/job/3",
+    }
+    events = [{"id": 7, "event": "push"}, {"id": 8, "event": "workflow_run"}, {"id": 9, "event": "schedule"}]
+    base = ["--module", str(tmp_path), "--repo", "o/r", "--sha", "abcdef1", "--json-output", str(tmp_path / "o.json")]
+
+    def run(checks, workflow_runs):
+        path = tmp_path / "runs.json"
+        path.write_text(json.dumps({"check_runs": checks, "workflow_runs": workflow_runs}), encoding="utf-8")
+        return check_ci_status.main(base + ["--check-runs-json", str(path)])
+
+    assert run([build, summary], []) != 0  # unknown event: counted
+    assert run([build, summary], events) == 0
+    assert run([build, summary, soak], events) != 0  # a scheduled run of the commit still counts
+    assert run([summary], events) != 0  # nothing left is no evidence
+
+
 def test_ci_status_ignores_the_checking_run(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
     own = {

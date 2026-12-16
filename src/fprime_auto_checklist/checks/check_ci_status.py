@@ -5,7 +5,9 @@ Queries the GitHub check-runs API for ``--sha`` in ``--repo`` (``owner/name``)
 and fails if any check run is incomplete or concluded with failure,
 cancelled, timed_out, or action_required.  The check runs of the workflow
 run doing the checking (``--ignore-run``, default ``$GITHUB_RUN_ID``) are
-left out: its own job is still in progress while it checks.  Requires ``GITHUB_TOKEN`` (or
+left out: its own job is still in progress while it checks.  So are the check
+runs of ``workflow_run`` workflows: GitHub files those under the head of the
+default branch, but they report on another commit (a pull request's).  Requires ``GITHUB_TOKEN`` (or
 ``GH_TOKEN``); skips with a reason when offline.  ``--check-runs-json``
 reads a saved API response instead (for tests and air-gapped use).
 """
@@ -23,15 +25,43 @@ from ._report import finish, make_parser
 BAD = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
 
 
-def fetch_check_runs(repo: str, sha: str, token: str) -> list:
-    url = f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs?per_page=100"
-    req = urllib.request.Request(url, headers={
+def _get(url: str, token: str) -> dict:
+    headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "User-Agent": "fprime-component-checks",
-    })
+    }
+    req = urllib.request.Request(url, headers=headers)  # noqa: S310 -- fixed https://api.github.com URL
     with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 -- fixed https://api.github.com URL
-        return json.load(resp).get("check_runs", [])
+        return json.load(resp)
+
+
+def _pages(url: str, key: str, token: str) -> list:
+    found: list = []
+    for page in range(1, 51):
+        doc = _get(f"{url}{'&' if '?' in url else '?'}per_page=100&page={page}", token)
+        items = doc.get(key, [])
+        found.extend(items)
+        if not items or len(found) >= int(doc.get("total_count", 0)):
+            break
+    return found
+
+
+def fetch_check_runs(repo: str, sha: str, token: str) -> list:
+    return _pages(f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs", "check_runs", token)
+
+
+def fetch_workflow_runs(repo: str, sha: str, token: str) -> list:
+    return _pages(f"https://api.github.com/repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs", token)
+
+
+def about_other_commits(workflow_runs: list) -> set:
+    """Ids of the workflow runs GitHub files under the commit that do not test it.
+
+    A ``workflow_run`` workflow runs on the head of the default branch whatever commit
+    the workflow that triggered it ran on (a pull request's, usually).
+    """
+    return {str(run.get("id")) for run in workflow_runs if run.get("event") == "workflow_run"}
 
 
 def _in_run(run: dict, run_id: str) -> bool:
@@ -74,8 +104,11 @@ def main(argv=None) -> int:
     failures = []
     skipped_reason = None
     check_runs = None
+    workflow_runs: list = []
     if args.check_runs_json is not None:
-        check_runs = json.loads(args.check_runs_json.read_text(encoding="utf-8")).get("check_runs", [])
+        saved = json.loads(args.check_runs_json.read_text(encoding="utf-8"))
+        check_runs = saved.get("check_runs", [])
+        workflow_runs = saved.get("workflow_runs", [])
     elif not args.repo or not args.sha:
         skipped_reason = "no --repo/--sha (or GITHUB_REPOSITORY/GITHUB_SHA)"
     else:
@@ -85,11 +118,15 @@ def main(argv=None) -> int:
         else:
             try:
                 check_runs = fetch_check_runs(args.repo, args.sha, token)
+                workflow_runs = fetch_workflow_runs(args.repo, args.sha, token)
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 skipped_reason = f"GitHub API unavailable: {exc}"
     if check_runs is not None:
         ignore = set(args.ignore)
-        others = [run for run in check_runs if not (args.ignore_run and _in_run(run, args.ignore_run))]
+        left_out = about_other_commits(workflow_runs)
+        if args.ignore_run:
+            left_out.add(args.ignore_run)
+        others = [run for run in check_runs if not any(_in_run(run, run_id) for run_id in left_out)]
         if not others:
             failures.append(f"no check runs reported for {args.sha}")
         failures.extend(evaluate(others, ignore))
