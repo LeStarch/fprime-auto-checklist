@@ -131,7 +131,7 @@ def decide(check_runs: list, workflow_runs: list, args, events: list, wanted: li
     latest, absent = deciding_runs(workflow_runs, events, wanted, args.ignore_run)
     deciding = {str(run.get("id")): run for run in latest.values()}
     known = {str(run.get("id")) for run in workflow_runs}
-    counted = []
+    jobs: dict = {}
     posted: dict = {}
     for run in check_runs:
         run_id = _run_id(run, args.repo or "")
@@ -141,8 +141,11 @@ def decide(check_runs: list, workflow_runs: list, args, events: list, wanted: li
                 posted[run.get("name")] = run
         # A job of a workflow run not in the list read is counted, not passed over
         elif run_id != args.ignore_run and (run_id in deciding or run_id not in known):
-            counted.append(run)
-    counted.extend(posted.values())
+            # A re-run leaves the checks of its earlier attempts: the latest of a name decides
+            seen = jobs.get((run_id, run.get("name")))
+            if seen is None or (run.get("id") or 0) > (seen.get("id") or 0):
+                jobs[(run_id, run.get("name"))] = run
+    counted = [*jobs.values(), *posted.values()]
     ignore = set(args.ignore)
     failures = [f"workflow '{name}' has no run for the commit" for name in absent]
     failed_jobs = {_run_id(run, args.repo or "") for run in counted if evaluate([run], ignore)}

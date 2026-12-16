@@ -229,7 +229,7 @@ def test_ci_status_leaves_out_workflow_run_checks_about_other_commits(tmp_path, 
     # A project names the events that start its CI: a workflow on its own schedule is not part of it.
     monkeypatch.setenv("FPRIME_CHECKLIST_CI_EVENTS", "push, workflow_dispatch")
     assert run([build, summary, soak], events) == 0
-    assert run([build, dict(build, conclusion="failure")], events) != 0
+    assert run([build, dict(build, name="test", conclusion="failure")], events) != 0
     assert run([soak], events[1:]) != 0  # nothing left is no evidence
     with pytest.raises(SystemExit):
         run([build], events, "--events", "push,workflow-dispatch")
@@ -319,3 +319,14 @@ def test_ci_status_ignores_the_checking_run(tmp_path, monkeypatch):
     assert check_ci_status.main(base + ["--check-runs-json", str(_ci_runs(tmp_path, [own, other]))]) == 0
     with pytest.raises(SystemExit):
         check_ci_status.main(base + ["--ignore-run", "../x"])
+
+
+def test_ci_status_latest_attempt_of_a_job_decides(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    url = "https://github.com/o/r/actions/runs/77/job/"
+    first = {"id": 1, "name": "build", "status": "completed", "conclusion": "failure", "html_url": url + "1"}
+    again = {"id": 2, "name": "build", "status": "completed", "conclusion": "success", "html_url": url + "2"}
+    base = ["--module", str(tmp_path), "--repo", "o/r", "--sha", "abcdef1", "--json-output", str(tmp_path / "o.json")]
+    assert check_ci_status.main(base + ["--check-runs-json", str(_ci_runs(tmp_path, [first, again]))]) == 0
+    worse = dict(first, id=3)
+    assert check_ci_status.main(base + ["--check-runs-json", str(_ci_runs(tmp_path, [again, worse]))]) != 0
