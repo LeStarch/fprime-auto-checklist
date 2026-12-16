@@ -11,7 +11,8 @@ default branch, but they report on another commit (a pull request's).
 ``--events`` (default ``$FPRIME_CHECKLIST_CI_EVENTS``) names the triggering
 events that count, e.g. ``push,workflow_dispatch`` for a project whose CI is
 started by pushes and one dispatcher: workflows on their own schedule (a soak
-test) and checks from outside Actions are then not part of the commit's CI.
+test) are then not part of the commit's CI.  A check posted through the API
+(the result of a run in another repository) always counts.
 Requires ``GITHUB_TOKEN`` (or
 ``GH_TOKEN``); skips with a reason when offline.  ``--check-runs-json``
 reads a saved API response instead (for tests and air-gapped use).
@@ -75,10 +76,15 @@ def counted_runs(workflow_runs: list, events: list) -> set:
     }
 
 
-def _run_id(run: dict) -> str:
-    """The id of the workflow run a check run belongs to ('' when it is not from Actions)."""
+def _run_id(run: dict, repo: str = "") -> str:
+    """The id of the workflow run of ``repo`` a check run is a job of.
+
+    '' for a check posted through the API: its link, if any, leads elsewhere (a run in
+    another repository that was started for this commit).
+    """
+    owner = rf"github\.com/{re.escape(repo)}" if repo else ""
     for url in (str(run.get("html_url") or ""), str(run.get("details_url") or "")):
-        found = re.search(r"/actions/runs/([0-9]+)(?:/|$)", url)
+        found = re.search(rf"{owner}/actions/runs/([0-9]+)(?:/|$)", url, flags=re.IGNORECASE)
         if found:
             return found.group(1)
     return ""
@@ -148,12 +154,12 @@ def main(argv=None) -> int:
         known = {str(run.get("id")) for run in workflow_runs}
         others = []
         for run in check_runs:
-            run_id = _run_id(run)
+            run_id = _run_id(run, args.repo or "")
             if run_id and run_id == args.ignore_run:
                 continue
-            # With --events a check counts only as part of a counted workflow run;
-            # without, any check does unless its workflow run is known and left out.
-            if run_id in counted or (not events and run_id not in known):
+            # A job of a workflow run counts when its run does; with --events a run not in
+            # the list read does not.  A check posted through the API always counts.
+            if not run_id or run_id in counted or (not events and run_id not in known):
                 others.append(run)
         if not others:
             failures.append(f"no check runs reported for {args.sha}")

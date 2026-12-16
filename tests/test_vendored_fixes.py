@@ -225,8 +225,11 @@ def test_ci_status_leaves_out_workflow_run_checks_about_other_commits(tmp_path, 
     assert run([build, summary, soak], events) == 0
     assert run([build, dict(build, conclusion="failure")], events) != 0
     assert run([soak], events) != 0  # nothing left is no evidence
-    outside = {"name": "app", "status": "completed", "conclusion": "failure", "html_url": "https://x.test/1"}
-    assert run([build, outside], events) == 0
+    # A check posted through the API (a run in another repository) always counts.
+    there = "https://github.com/else/where/actions/runs/9/job/1"
+    outside = {"name": "External CI: x", "status": "completed", "conclusion": "failure", "details_url": there}
+    assert run([build, outside], events) != 0
+    assert run([build, dict(outside, conclusion="neutral")], events) == 0
     monkeypatch.delenv("FPRIME_CHECKLIST_CI_EVENTS")
     assert run([build, outside], events) != 0
 
