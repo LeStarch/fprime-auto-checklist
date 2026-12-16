@@ -1,5 +1,6 @@
 """Local fixes applied to the vendored component-checks scripts (see VENDORED.md)."""
 
+import json
 import subprocess
 
 import pytest
@@ -182,3 +183,49 @@ def test_d9_external_references_table(tmp_path):
     assert check_sdd_sections.external_references_table(load_sdd(tmp_path)) == []
     (tmp_path / "docs" / "sdd.md").write_text("# X\n\nNo tables here.\n")
     assert check_sdd_sections.external_references_table(load_sdd(tmp_path)) is None
+
+
+def _ci_runs(tmp_path, runs):
+    path = tmp_path / "runs.json"
+    path.write_text(json.dumps({"check_runs": runs}), encoding="utf-8")
+    return path
+
+
+def test_ci_status_ignores_the_checking_run(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    own = {
+        "name": "Component Checks",
+        "status": "in_progress",
+        "html_url": "https://github.com/o/r/actions/runs/123/job/9",
+    }
+    other = {
+        "name": "build",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/o/r/actions/runs/1234/job/1",
+    }
+    out = tmp_path / "out.json"
+    base = ["--module", str(tmp_path), "--repo", "o/r", "--sha", "abcdef1", "--json-output", str(out)]
+    # Without the run id, the unfinished job fails the check.
+    assert check_ci_status.main(base + ["--check-runs-json", str(_ci_runs(tmp_path, [own, other]))]) != 0
+    # With it, only that run's checks are left out (123 is not a prefix match of 1234).
+    assert (
+        check_ci_status.main(base + ["--ignore-run", "123", "--check-runs-json", str(_ci_runs(tmp_path, [own, other]))])
+        == 0
+    )
+    unfinished = dict(other, status="queued")
+    assert (
+        check_ci_status.main(
+            base + ["--ignore-run", "123", "--check-runs-json", str(_ci_runs(tmp_path, [own, unfinished]))]
+        )
+        != 0
+    )
+    # The checking run alone is no evidence that CI passes.
+    assert (
+        check_ci_status.main(base + ["--ignore-run", "123", "--check-runs-json", str(_ci_runs(tmp_path, [own]))]) != 0
+    )
+    # The default comes from the environment.
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    assert check_ci_status.main(base + ["--check-runs-json", str(_ci_runs(tmp_path, [own, other]))]) == 0
+    with pytest.raises(SystemExit):
+        check_ci_status.main(base + ["--ignore-run", "../x"])

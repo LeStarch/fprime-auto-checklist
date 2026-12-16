@@ -3,7 +3,9 @@
 
 Queries the GitHub check-runs API for ``--sha`` in ``--repo`` (``owner/name``)
 and fails if any check run is incomplete or concluded with failure,
-cancelled, timed_out, or action_required.  Requires ``GITHUB_TOKEN`` (or
+cancelled, timed_out, or action_required.  The check runs of the workflow
+run doing the checking (``--ignore-run``, default ``$GITHUB_RUN_ID``) are
+left out: its own job is still in progress while it checks.  Requires ``GITHUB_TOKEN`` (or
 ``GH_TOKEN``); skips with a reason when offline.  ``--check-runs-json``
 reads a saved API response instead (for tests and air-gapped use).
 """
@@ -32,6 +34,12 @@ def fetch_check_runs(repo: str, sha: str, token: str) -> list:
         return json.load(resp).get("check_runs", [])
 
 
+def _in_run(run: dict, run_id: str) -> bool:
+    """Whether a check run belongs to the workflow run ``run_id``."""
+    urls = (str(run.get("html_url") or ""), str(run.get("details_url") or ""))
+    return any(re.search(rf"/actions/runs/{re.escape(run_id)}(?:/|$)", url) for url in urls)
+
+
 def evaluate(check_runs: list, ignore: set) -> list:
     failures = []
     for run in check_runs:
@@ -50,10 +58,17 @@ def main(argv=None) -> int:
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name")
     parser.add_argument("--sha", default=os.environ.get("GITHUB_SHA"), help="commit to inspect")
     parser.add_argument("--ignore", action="append", default=[], help="check-run name to ignore (repeatable)")
+    parser.add_argument(
+        "--ignore-run",
+        default=os.environ.get("GITHUB_RUN_ID", ""),
+        help="workflow run id whose own check runs are ignored (default: $GITHUB_RUN_ID)",
+    )
     parser.add_argument("--check-runs-json", type=Path, default=None, help="saved check-runs API response")
     args = parser.parse_args(argv)
     if args.repo and not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*", args.repo):
         parser.error(f"--repo must be owner/name, got {args.repo!r}")
+    if args.ignore_run and not re.fullmatch(r"[0-9]+", args.ignore_run):
+        parser.error(f"--ignore-run must be a numeric run id, got {args.ignore_run!r}")
     if args.sha and not re.fullmatch(r"[0-9a-fA-F]{7,40}", args.sha):
         parser.error(f"--sha must be a 7-40 digit hex commit id, got {args.sha!r}")
     failures = []
@@ -74,9 +89,10 @@ def main(argv=None) -> int:
                 skipped_reason = f"GitHub API unavailable: {exc}"
     if check_runs is not None:
         ignore = set(args.ignore)
-        if not check_runs:
+        others = [run for run in check_runs if not (args.ignore_run and _in_run(run, args.ignore_run))]
+        if not others:
             failures.append(f"no check runs reported for {args.sha}")
-        failures.extend(evaluate(check_runs, ignore))
+        failures.extend(evaluate(others, ignore))
     return finish(
         check_id="C3",
         name="CI passes on commit",
