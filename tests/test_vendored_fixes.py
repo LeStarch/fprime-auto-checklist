@@ -192,46 +192,93 @@ def _ci_runs(tmp_path, runs):
 
 
 def test_ci_status_leaves_out_workflow_run_checks_about_other_commits(tmp_path, monkeypatch):
-    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
-    build = {
-        "name": "build",
-        "status": "completed",
-        "conclusion": "success",
-        "html_url": "https://github.com/o/r/actions/runs/7/job/1",
-    }
-    summary = {"name": "Post summary", "status": "queued", "details_url": "https://github.com/o/r/actions/runs/8/job/2"}
-    soak = {
-        "name": "Soak",
-        "status": "completed",
-        "conclusion": "failure",
-        "html_url": "https://github.com/o/r/actions/runs/9/job/3",
-    }
-    events = [{"id": 7, "event": "push"}, {"id": 8, "event": "workflow_run"}, {"id": 9, "event": "schedule"}]
+    for name in ("GITHUB_RUN_ID", "FPRIME_CHECKLIST_CI_EVENTS", "FPRIME_CHECKLIST_CI_WORKFLOWS"):
+        monkeypatch.delenv(name, raising=False)
+    url = "https://github.com/o/r/actions/runs"
+    build = {"name": "build", "status": "completed", "conclusion": "success", "html_url": f"{url}/7/job/1"}
+    summary = {"name": "Post summary", "status": "queued", "details_url": f"{url}/8/job/2"}
+    soak = {"name": "Soak", "status": "completed", "conclusion": "failure", "html_url": f"{url}/9/job/3"}
+
+    def wf(run_id, name, event, conclusion="success", status="completed", created="2026-01-02T21:00:00Z"):
+        return {
+            "id": run_id,
+            "name": name,
+            "event": event,
+            "status": status,
+            "conclusion": conclusion if status == "completed" else None,
+            "created_at": created,
+        }
+
+    events = [
+        wf(7, "Framework", "push"),
+        wf(8, "Summary", "workflow_run", status="queued"),
+        wf(9, "Soak", "schedule", "failure"),
+    ]
     base = ["--module", str(tmp_path), "--repo", "o/r", "--sha", "abcdef1", "--json-output", str(tmp_path / "o.json")]
 
-    monkeypatch.delenv("FPRIME_CHECKLIST_CI_EVENTS", raising=False)
-
-    def run(checks, workflow_runs):
+    def run(checks, workflow_runs, *more):
         path = tmp_path / "runs.json"
         path.write_text(json.dumps({"check_runs": checks, "workflow_runs": workflow_runs}), encoding="utf-8")
-        return check_ci_status.main(base + ["--check-runs-json", str(path)])
+        return check_ci_status.main(base + ["--check-runs-json", str(path), *more])
 
-    assert run([build, summary], []) != 0  # unknown event: counted
-    assert run([build, summary], events) == 0
-    assert run([build, summary, soak], events) != 0  # a scheduled run of the commit still counts
-    assert run([summary], events) != 0  # nothing left is no evidence
+    assert run([build, summary], []) != 0  # a job of a run not in the list read is counted
+    assert run([build, summary], events[:2]) == 0
+    assert run([build, summary, soak], events) != 0  # a failing scheduled check still counts
+    assert run([build, summary], events) != 0  # as does its workflow run alone
+    assert run([summary], [events[1]]) != 0  # nothing left is no evidence
     # A project names the events that start its CI: a workflow on its own schedule is not part of it.
     monkeypatch.setenv("FPRIME_CHECKLIST_CI_EVENTS", "push, workflow_dispatch")
     assert run([build, summary, soak], events) == 0
     assert run([build, dict(build, conclusion="failure")], events) != 0
-    assert run([soak], events) != 0  # nothing left is no evidence
-    # A check posted through the API (a run in another repository) always counts.
+    assert run([soak], events[1:]) != 0  # nothing left is no evidence
+    with pytest.raises(SystemExit):
+        run([build], events, "--events", "push,workflow-dispatch")
+    # A workflow run decides even with no job: waiting, or ended before one started.
+    assert run([build], [*events, wf(10, "Ref", "workflow_dispatch", status="pending")]) != 0
+    assert run([build], [*events, wf(10, "Ref", "workflow_dispatch", "startup_failure")]) != 0
+    assert run([build], [*events, wf(10, "Ref", "workflow_dispatch", "cancelled")]) != 0
+    # The latest run of a workflow decides: a re-dispatch clears an earlier failure.
+    old = wf(6, "Framework", "workflow_dispatch", "failure", created="2026-01-01T21:00:00Z")
+    old_job = dict(build, conclusion="failure", html_url=f"{url}/6/job/9")
+    assert run([build, old_job], [*events, old]) == 0
+    assert run([build, old_job], [events[1], dict(old, created_at="2026-01-03T21:00:00Z"), events[0]]) != 0
+    # Named workflows are the commit's CI: each needs a run, and no other counts.
+    assert run([build], events, "--workflow", "Framework") == 0
+    assert run([build], events, "--workflow", "Framework", "--workflow", "Ref") != 0
+    monkeypatch.setenv("FPRIME_CHECKLIST_CI_WORKFLOWS", "Framework\n  Ref\n")
+    assert run([build], events) != 0
+    assert run([build], [*events, wf(10, "Ref", "workflow_dispatch")]) == 0
+    assert run([build], [*events, wf(10, "Ref", "workflow_dispatch"), wf(11, "Lint", "push", "failure")]) == 0
+    monkeypatch.delenv("FPRIME_CHECKLIST_CI_WORKFLOWS")
+    assert run([build], [*events, wf(11, "Lint", "push", "failure")]) != 0
+    # A check posted through the API (a run in another repository) always counts, the latest of a name.
     there = "https://github.com/else/where/actions/runs/9/job/1"
-    outside = {"name": "External CI: x", "status": "completed", "conclusion": "failure", "details_url": there}
+    outside = {"id": 1, "name": "External CI: x", "status": "completed", "conclusion": "failure", "details_url": there}
     assert run([build, outside], events) != 0
     assert run([build, dict(outside, conclusion="neutral")], events) == 0
-    monkeypatch.delenv("FPRIME_CHECKLIST_CI_EVENTS")
-    assert run([build, outside], events) != 0
+    assert run([build, outside, dict(outside, id=2, conclusion="success")], events) == 0
+    # The workflow doing the checking is left out, with its earlier runs.
+    mine = [
+        wf(20, "Checks", "workflow_dispatch", status="in_progress"),
+        wf(19, "Checks", "workflow_dispatch", "failure"),
+    ]
+    assert run([build], [*events, *mine]) != 0
+    assert run([build], [*events, *mine], "--ignore-run", "20") == 0
+
+
+def test_ci_status_reads_the_commit_once_per_job(tmp_path, monkeypatch):
+    calls = []
+
+    def pages(url, key, token):
+        calls.append(key)
+        return []
+
+    monkeypatch.setattr(check_ci_status, "_pages", pages)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    first = check_ci_status.fetch("o/r", "abcdef1", "t")
+    assert check_ci_status.fetch("o/r", "abcdef1", "t") == first == {"check_runs": [], "workflow_runs": []}
+    assert calls == ["check_runs", "workflow_runs"]
+    assert [p.name for p in tmp_path.iterdir()] == ["fprime-checklist-ci-o_r-abcdef1.json"]
 
 
 def test_ci_status_ignores_the_checking_run(tmp_path, monkeypatch):
