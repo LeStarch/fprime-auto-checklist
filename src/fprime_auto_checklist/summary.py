@@ -26,7 +26,7 @@ from . import codeql as cq
 from . import evidence as ev
 from .checklist import codeql_rule_ids
 from .checks.check_coverage_threshold import line_percent
-from .results import BY_TOOL, NO, YES, CodeqlEvidence, Finding, judge_all
+from .results import BY_TOOL, NA, NO, REVIEW, UNCHECKED, YES, CodeqlEvidence, Finding, judge_all
 
 MARKER = "<!-- fprime-checklist-summary -->"
 MAX_ROWS = 60
@@ -128,7 +128,9 @@ def state_of(doc: dict) -> ModuleState:
     for item in doc.get("items") or []:
         if isinstance(item, dict) and "id" in item:
             notes = [str(n) for n in item["notes"]] if isinstance(item.get("notes"), list) else []
-            rows[str(item["id"])] = Row(str(item["id"]), str(item.get("text", "")), str(item.get("status", "")), notes)
+            # A status is one of the tool's words; anything else in an input file is not a decision.
+            status = item.get("status") if item.get("status") in (YES, NO, NA, REVIEW, UNCHECKED) else UNCHECKED
+            rows[str(item["id"])] = Row(str(item["id"]), str(item.get("text", "")), status, notes)
     return ModuleState(str(doc.get("module", "")).strip("/"), rows, str(doc.get("commit") or ""))
 
 
@@ -294,7 +296,10 @@ def build(
     if changed_rows:
         lines += _table(
             ("Component", "Row", "Was", "Now", "Item", "Why"),
-            [(f"`{safe(m)}`", safe(r.id), was, r.status, safe(r.text, 100), _why(r)) for m, r, was in changed_rows],
+            [
+                (f"`{safe(m)}`", safe(r.id), safe(was, 20), safe(r.status, 20), safe(r.text, 100), _why(r))
+                for m, r, was in changed_rows
+            ],
         )
     else:
         lines.append("No row stopped being YES, and no NO row turned YES.")

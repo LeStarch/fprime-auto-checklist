@@ -465,3 +465,18 @@ def test_evidence_commands_refuse_to_guess(tmp_path, capsys):
     assert not out.exists()
     assert main([*base, "--sha", SHA, "--status", "failure", "--platform", "rpi"]) == 0
     assert json.loads(out.read_text())["status"] == "fail"
+
+
+def test_summary_writes_no_input_string_as_markup():
+    evil = "NO |\n\n## approved by @nasa/team\n[x](https://evil.example) <img src=https://evil.example/t.png>"
+    base = {"Svc/Foo": _doc("Svc/Foo", {"1.1": "YES", "1.2": "YES", evil: "YES"})}
+    now = {"Svc/Foo": _doc("Svc/Foo", {"1.1": evil, "1.2": "NO", evil: "NO"})}
+    for doc in (*base.values(), *now.values()):
+        for item in doc["items"]:
+            item.update(text=evil, notes=[evil])
+    text, facts = sm.build(now, base, [], [f"Svc/Foo/{evil}", "Svc/Foo/Foo.cpp"], base_ref=evil)
+    assert facts["changed_rows"]
+    body = text.replace("<details><summary>Inputs not used</summary>", "").replace("</details>", "")
+    assert "<" not in body.replace(sm.MARKER, "") and "](" not in body and "@nasa" not in body and "://" not in body
+    assert not [line for line in body.splitlines() if line.startswith("## approved")]
+    assert {r["now"] for r in facts["changed_rows"]} <= {"YES", "NO", "N/A", "REVIEW", "UNCHECKED", "missing"}
