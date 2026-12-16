@@ -6,6 +6,7 @@ import argparse
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -74,7 +75,13 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="CI evidence: a JSON-Lines file written by the 'evidence' commands, or a directory of them "
         "(repeatable).  Decides I2, U1, U4, U5, C1 and C2 from jobs that already ran; the built-in list of "
-        "CI-built deployments is then not consulted.  Records of another commit than --sha are not used",
+        "CI-built deployments is then not consulted.  Only records of the commit --sha (default: HEAD) are used",
+    )
+    build.add_argument(
+        "--evidence-complete",
+        action="store_true",
+        help="Every deployment job of the commit has reported (the run-for-record): a component that no "
+        "deployment in --evidence instantiates is then NO for 5.2 instead of UNCHECKED",
     )
     build.add_argument("--jobs", "-j", type=int, default=None, help="Parallel build jobs")
     build.add_argument("--coverage-threshold", type=float, default=None, help="Line coverage percent required by U5")
@@ -298,8 +305,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     used_evidence: List[ev.Record] = []
     if args.evidence is not None:
         problems: List[str] = []
-        found = ev.for_commit(ev.load(args.evidence, problems), args.sha, problems)
-        used_evidence = ev.apply(records, found, module_rel, coverage_threshold=args.coverage_threshold)
+        found = ev.for_commit(ev.load(args.evidence, problems), args.sha or _git_head(project), problems)
+        used_evidence = ev.apply(
+            records,
+            found,
+            module_rel,
+            coverage_threshold=args.coverage_threshold,
+            is_module=lambda path: _registers_module(project / path),
+            complete=args.evidence_complete,
+        )
         log.write(f"evidence: {len(found)} record(s) read, {len(used_evidence)} concern {module_rel}\n")
         for problem in problems:
             log.write(f"evidence: {problem}\n")
@@ -558,8 +572,23 @@ def _source_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _status(value: str) -> str:
-    """``pass``/``fail``, or a GitHub job/step result (``success`` passes, anything else fails)."""
-    return "pass" if value.strip().lower() in ("pass", "success", "true") else "fail"
+    """``pass``/``fail``, or a GitHub job/step result (``success`` passes; ``failure``, ``cancelled``
+    and ``skipped`` fail).  Any other word is refused: a typo must not read as a result."""
+    word = value.strip().lower()
+    if word in ("pass", "success"):
+        return "pass"
+    if word in ("fail", "failure", "cancelled", "skipped", "timed_out"):
+        return "fail"
+    raise emit.EmitError(f"--status {value!r} is not pass, fail, or a GitHub step outcome")
+
+
+def _registers_module(directory: Path) -> bool:
+    """Whether ``directory`` is an F Prime module of its own (its CMakeLists.txt registers one)."""
+    try:
+        text = (directory / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return re.search(r"\bregister_fprime_(module|library|deployment|executable|config)\s*\(", text) is not None
 
 
 def cmd_evidence(args: argparse.Namespace) -> int:
@@ -568,8 +597,14 @@ def cmd_evidence(args: argparse.Namespace) -> int:
     source = ev.github_source()
     if args.job_name:
         source["job"] = args.job_name
-    sha = args.sha or _git_head(project) or ""
+    sha = ev.full_sha(args.sha or _git_head(project))
     try:
+        if not sha:
+            raise emit.EmitError("the commit is not known: pass --sha with the full commit id the job ran")
+        if args.what in ("build", "deployment", "hardware") and not args.status:
+            raise emit.EmitError("--status is required: pass the outcome of the step being recorded")
+        if args.what == "hardware" and not args.platform:
+            raise emit.EmitError("--platform is required for a hardware run")
         if args.what == "build":
             records = emit.build_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
         elif args.what == "unit-tests":
@@ -634,7 +669,12 @@ def _feed_in(sarif: dict, files: Optional[List[Path]], rules: Optional[List[str]
     for path in files or []:
         paths = sorted(path.rglob("*.sarif")) if path.is_dir() else [path]
         for file in paths:
-            for rule, c in scan.merge(sarif, cq.load_sarif(file), wanted).items():
+            try:
+                merged = scan.merge(sarif, cq.load_sarif(file), wanted)
+            except (OSError, ValueError, cq.CodeqlError) as exc:
+                print(f"warning: {file} not fed in: {str(exc)[:200]}", file=sys.stderr)
+                continue
+            for rule, c in merged.items():
                 total = counts.setdefault(rule, {scan.BOTH: 0, scan.BASE_ONLY: 0, scan.EXTRA_ONLY: 0})
                 total[scan.BOTH] += c[scan.BOTH]
                 total[scan.EXTRA_ONLY] += c[scan.EXTRA_ONLY]
@@ -664,7 +704,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
         print(f"error: no checklist JSON under {args.checklists}", file=sys.stderr)
         return EXIT_USAGE
     problems: List[str] = []
-    found = ev.for_commit(ev.load(args.evidence or [], problems), args.sha, problems)
+    found = ev.load(args.evidence or [], problems)
     changed: List[str] = []
     if args.changed_files is not None:
         try:
@@ -674,7 +714,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
     sarif = None
     if args.sarif is not None:
         try:
-            sarif = cq.load_sarif(args.sarif)
+            sarif = scan.well_formed(cq.load_sarif(args.sarif))
         except (OSError, ValueError, cq.CodeqlError) as exc:
             problems.append(f"static analysis results not read: {str(exc)[:200]}")
     text, facts = sm.build(
@@ -687,6 +727,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
         coverage_drop=args.coverage_drop,
         coverage_threshold=args.coverage_threshold,
         base_ref=args.base_ref,
+        sha=ev.full_sha(args.sha),
         problems=problems,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -760,7 +801,7 @@ def build_parser() -> argparse.ArgumentParser:
             kind.add_argument("--topology", required=True, help="Qualified topology name, e.g. Ref.Ref")
             kind.add_argument("--topology-file", type=Path, action="append", default=[], help="File defining it")
         if name != "coverage" and name != "unit-tests":
-            kind.add_argument("--status", default="pass", help="pass/fail, or a GitHub step outcome")
+            kind.add_argument("--status", default="", help="pass/fail, or a GitHub step outcome (required)")
         kind.set_defaults(func=cmd_evidence)
 
     def feed(parser: argparse.ArgumentParser) -> None:
@@ -802,7 +843,9 @@ def build_parser() -> argparse.ArgumentParser:
     summ.add_argument(
         "--changed-files", type=Path, default=None, help="File listing the paths the pull request changes"
     )
-    summ.add_argument("--sha", default=None, help="Commit the evidence must be of")
+    summ.add_argument(
+        "--sha", default=None, help="Commit of a checklist that does not record its own; evidence must be of it"
+    )
     summ.add_argument("--base-ref", default="")
     summ.add_argument("--coverage-drop", type=float, default=1.0, help="Report drops larger than this many points")
     summ.add_argument("--coverage-threshold", type=float, default=None)

@@ -168,7 +168,20 @@ def analyze(
 
 def load_sarif(path: Path) -> dict:
     with path.open(encoding="utf-8") as fh:
-        return json.load(fh)
+        doc = json.load(fh)
+    if not isinstance(doc, dict):
+        raise CodeqlError(f"{path} is not a SARIF document")
+    return doc
+
+
+def analysed_units(sarif: dict) -> Optional[List[str]]:
+    """The translation units the scan says it analysed, or None when the file does not say."""
+    units: Optional[List[str]] = None
+    for run in sarif.get("runs") or []:
+        listed = (run.get("properties") or {}).get("analysedUnits") if isinstance(run, dict) else None
+        if isinstance(listed, list):
+            units = (units or []) + [str(u).lstrip("/") for u in listed]
+    return units
 
 
 def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str = "CodeQL") -> CodeqlEvidence:
@@ -204,6 +217,15 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
                         findings.setdefault(rule, []).append(Finding(rule, uri, line, text))
                 break
     from .scan import failed_units  # the scan's record of what it could not analyse
+
+    units = analysed_units(sarif)
+    if units is not None and not any(u.startswith(module_prefix) and not _BUILD_DIR.search(u) for u in units):
+        return CodeqlEvidence(
+            ran=False,
+            tool=tool,
+            reason=f"the scan analysed no translation unit of {module_rel}; build the module first",
+            rules_run=sorted(set(rules_run)),
+        )
 
     # Autocode is set aside from the findings, so an autocoded unit that did not parse loses nothing.
     unread = [u for u in failed_units(sarif) if u.startswith(module_prefix) and not _BUILD_DIR.search(u)]

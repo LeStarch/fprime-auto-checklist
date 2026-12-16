@@ -530,31 +530,39 @@ the code each write small **evidence records**, and the checklist is decided fro
 **1. Jobs write evidence** (JSON Lines, one record per fact, appended to `--output`):
 
 ```bash
-fprime-auto-checklist evidence build      --build-cache build-fprime-automatic-native -o ev/build.jsonl
+fprime-auto-checklist evidence build      --build-cache build-fprime-automatic-native --status success -o ev/build.jsonl
 fprime-auto-checklist evidence unit-tests --build-cache build-fprime-automatic-native-ut \
                                           --junit ctest-results.xml -o ev/ut.jsonl
 fprime-auto-checklist evidence coverage   -o ev/coverage.jsonl
-fprime-auto-checklist evidence deployment --name Ref --topology Ref.Ref \
+fprime-auto-checklist evidence deployment --name Ref --platform Linux --status success --topology Ref.Ref \
                                           --topology-file TestDeploymentsProject/Ref/Top/topology.fpp -o ev/ref.jsonl
 fprime-auto-checklist evidence hardware   --name LedBlinker --platform raspberrypi --status success -o ev/hw.jsonl
 ```
 
 | Record | Decides | Passes when |
 |---|---|---|
-| `build` | 3.2 (I2) | the directory was compiled with `-Werror` and the build succeeded |
+| `build` | 3.2 (I2) | every unit of the directory was compiled with warnings on (`-Wall`/`-Wextra`) and `-Werror`, with no `-w` or `-Wno-error`, and the build succeeded |
 | `unit-test` | 4.1 (U1) | every test the directory registered ran and is in the job's CTest report |
-| `leak` | 4.4 (U4) | those tests passed, built with AddressSanitizer, on Linux, with leak detection on |
+| `leak` | 4.4 (U4) | those tests passed, built with AddressSanitizer, on Linux, registered without arguments or result-changing CTest properties, with no `ASAN_OPTIONS`/`LSAN_OPTIONS` set in the job; a LeakSanitizer report in any test's output fails it |
 | `coverage` | 4.5 (U5) | line coverage meets `--coverage-threshold` (the job only measures) |
 | `deployment` | 5.2 (C1) | a built topology instantiates the component, directly or through subtopologies |
-| `hardware` | 5.3 (C2) | a deployment of that name that instantiates the component ran on hardware |
+| `hardware` | 5.3 (C2) | a deployment of that name and platform that instantiates the component was built (no failed build of the pair) and ran on hardware |
 
-Each record carries the commit and the workflow, job and run that wrote it; the checklist row
-quotes them.
+Each record carries the full commit id and the workflow, job and run that wrote it; the checklist
+row quotes them. `--status` takes `pass`/`fail` or a GitHub step outcome and has no default: pass
+`${{ steps.<id>.outcome }}`. Run `evidence unit-tests` in the job that ran the tests, with the same
+`env`: the sanitizer options it checks are those of its own environment.
 
-**2. The checklist reads them:** `run --evidence ev/ --sha <commit>`.
+A record speaks about the module whose directory it names. A `test/` directory below a module
+counts for that module's unit-test, leak and coverage rows, never for its build; a nested module
+never speaks for its parent.
+
+**2. The checklist reads them:** `run --evidence ev/ --sha <commit>` (default: `HEAD`).
 
 - A check with no record stays UNCHECKED. Missing evidence is never a YES.
-- Records of another commit are not used.
+- Only records of exactly that commit are used.
+- 5.2 turns NO for a component no deployment instantiates only with `--evidence-complete` (the
+  run-for-record, when every deployment job has reported); until then it stays UNCHECKED.
 - Human evidence is kept. `docs/hardware-run.md`, `decide` decisions, overrides and audits
   (`--previous`) work as without `--evidence`. When a local result and CI disagree the row is NO
   and quotes both.
@@ -563,8 +571,8 @@ quotes them.
 
 **3. Static analysis for the whole project:** `scan` runs the clang-tidy plugin once over every
 translation unit and writes one SARIF file, which `run --sarif` and `summary --sarif` scope to each
-module. A component with a translation unit the scan could not parse is UNCHECKED on the analysis
-rows, not YES.
+module. A component with a translation unit the scan could not parse, or with none in the scan at
+all, is UNCHECKED on the analysis rows, not YES.
 
 Where CodeQL also runs, its findings can be fed in for a named list of rules, those where it is
 known to see more than clang-tidy:
@@ -574,17 +582,21 @@ fprime-auto-checklist scan -o checklist.sarif --markdown scan.md \
     --feed-sarif codeql-results/ --feed-rule cpp/fprime/jpl-c/no-boolean-side-effects
 ```
 
-A finding both engines report appears once; each result of a fed rule is marked
+A finding both engines report appears once; a finding suppressed in source with a reason is not
+re-opened by the other engine; each result of a fed rule is marked
 `properties.engines`: `both`, `clang-tidy-only` or `codeql-only`. `merge-sarif` does the same for
 a scan that already ran.
 
 **4. Pull requests get a summary, the nightly gets the record.** `summary` reads the checklist
 JSON of every module plus the evidence and writes a Markdown report with only:
 
-- rows that turned YES to NO or NO to YES against the published checklists of the base branch
-  (`--baseline`; not for a component that has none);
+- rows that stopped being YES (to NO, UNCHECKED, REVIEW, or gone) or turned NO to YES against the
+  published checklists of the base branch (`--baseline`; not for a component that has none);
 - NO rows of the components whose files the pull request changes (`--changed-files`);
-- components whose line coverage dropped by more than `--coverage-drop` points (default 1).
+- components whose line coverage dropped by more than `--coverage-drop` points (default 1), in any
+  component, since a drop is a change the pull request made.
+
+Evidence is used for a checklist only when it is of the commit that checklist was filled at.
 
 `summary` executes nothing from the pull request: it only reads JSON, so it can run in the
 privileged job that posts the comment. The nightly run-for-record runs `run --previous

@@ -13,8 +13,26 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .checks import _topology
 from .checks.check_coverage_threshold import line_percent, line_percent_txt
-from .checks.check_leaks import _executable, _registering_directory, is_asan_instrumented
+from .checks.check_leaks import (
+    _executable,
+    _property,
+    _registering_directory,
+    is_asan_instrumented,
+    leaks_in,
+    unrunnable,
+)
 from .evidence import BUILD, COVERAGE, DEPLOYMENT, HARDWARE, LEAK, UNIT_TEST, Record
+
+# CTest properties under which a passing test is not proof that the executable ran clean.
+_HIDES_LEAKS = (
+    "ENVIRONMENT",
+    "ENVIRONMENT_MODIFICATION",
+    "WILL_FAIL",
+    "PASS_REGULAR_EXPRESSION",
+    "FAIL_REGULAR_EXPRESSION",
+    "SKIP_REGULAR_EXPRESSION",
+    "SKIP_RETURN_CODE",
+)
 
 
 class EmitError(RuntimeError):
@@ -29,20 +47,51 @@ def _rel(path: Path, project: Path) -> Optional[str]:
     return None if rel in ("", ".") or rel.split("/")[0].startswith("build-") else rel
 
 
+def _warnings_are_errors(words: Sequence[str]) -> bool:
+    """Whether the command stops on every warning it enables: ``-Werror`` in force at the end, and
+    nothing that silences warnings (``-w``) or exempts one from being an error (``-Wno-error=x``)."""
+    strict = False
+    for word in words:
+        if word == "-Werror":
+            strict = True
+        elif word == "-w" or word.startswith("-Wno-error"):
+            return False
+    return strict and any(w in ("-Wall", "-Wextra") for w in words)
+
+
+def _compiled(entry: dict) -> bool:
+    """The entry's object file exists and is not older than its source (when the entry names one)."""
+    output = entry.get("output")
+    if not isinstance(output, str):
+        return True  # a CMake too old to say; the build step's outcome is all there is
+    directory = Path(str(entry.get("directory", ".")))
+    try:
+        return (directory / output).stat().st_mtime >= (directory / str(entry.get("file", ""))).stat().st_mtime
+    except OSError:
+        return False
+
+
 def build_records(project: Path, cache: Path, status: str, sha: str, source: Dict[str, str]) -> List[Record]:
-    """One record per source directory the build compiled with ``-Werror``: with it, a build that
-    succeeded compiled without warnings.  A directory compiled without it gets no record."""
+    """One record per source directory the build compiled with warnings on and ``-Werror``: with
+    them, a build that succeeded compiled without warnings.  A directory with a unit compiled
+    otherwise, or (in a passing build) with a unit that was not compiled, gets no record."""
     try:
         commands = json.loads((cache / "compile_commands.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise EmitError(f"no usable compile_commands.json in {cache}: {error}") from error
     strict: Dict[str, bool] = {}
+    if not isinstance(commands, list):
+        raise EmitError(f"compile_commands.json in {cache} is not a list")
     for entry in commands:
-        directory = _rel(Path(entry.get("directory", "."), entry.get("file", "")).parent, project)
+        if not isinstance(entry, dict) or not isinstance(entry.get("file"), str):
+            continue
+        directory = _rel(Path(str(entry.get("directory", ".")), entry["file"]).parent, project)
         if directory is None:
             continue
-        words = entry.get("arguments") or str(entry.get("command", "")).split()
-        strict[directory] = strict.get(directory, True) and "-Werror" in words
+        arguments = entry.get("arguments")
+        words = [str(a) for a in arguments] if isinstance(arguments, list) else str(entry.get("command", "")).split()
+        ok = _warnings_are_errors(words) and (status != "pass" or _compiled(entry))
+        strict[directory] = strict.get(directory, True) and ok
     detail = f"built with -Werror in {cache.name}" if status == "pass" else f"build of {cache.name} failed"
     return [Record(BUILD, status, d, detail, sha, source) for d, ok in sorted(strict.items()) if ok]
 
@@ -58,7 +107,12 @@ def _junit(report: Path) -> Dict[str, Tuple[bool, str]]:
         name = case.get("name")
         if not name:
             continue
-        ran = case.get("status") == "run" and case.find("failure") is None and case.find("error") is None
+        ran = (
+            case.get("status") == "run"
+            and case.find("failure") is None
+            and case.find("error") is None
+            and case.find("skipped") is None
+        )
         results[name] = (ran, "".join(case.itertext()))
     return results
 
@@ -70,10 +124,14 @@ def unit_test_records(
     published report) and a ``leak`` record.
 
     The leak record passes only when every test of the directory passed, each test executable is
-    built with AddressSanitizer, the job ran on Linux (LeakSanitizer does not run on macOS) and
-    nothing in the environment switched leak detection off.  It fails when a test's output holds
-    a LeakSanitizer report.  Otherwise none is written: a test that failed for another reason says
-    nothing about leaks."""
+    built with AddressSanitizer and registered plainly (no arguments, and no ``ENVIRONMENT``,
+    ``WILL_FAIL``, ``DISABLED`` or similar property that could hide a leak), the job ran on Linux
+    (LeakSanitizer does not run on macOS) and the job's environment sets no sanitizer option.  It
+    fails when any test's output holds a LeakSanitizer report, whether or not the test passed.
+    Otherwise none is written: a test that failed for another reason says nothing about leaks.
+
+    The environment read is that of this command, so it must run in the job that ran the tests,
+    with the same ``env``."""
     env = dict(os.environ) if env is None else env
     results = _junit(report)
     ctest = shutil.which("ctest")
@@ -91,8 +149,9 @@ def unit_test_records(
         directory = _rel(where, project) if where is not None else None
         if directory is not None:
             by_dir.setdefault(directory, []).append(test)
-    options = ":".join(env.get(name, "") for name in ("ASAN_OPTIONS", "LSAN_OPTIONS")).replace(" ", "")
-    leaks_on = _platform.system() == "Linux" and "detect_leaks=0" not in options
+    # Any inherited sanitizer option can switch the check off or silence it (detect_leaks, exitcode,
+    # log_path, suppressions ...): only the defaults are accepted as proof.
+    leaks_on = _platform.system() == "Linux" and not any(env.get(n) for n in ("ASAN_OPTIONS", "LSAN_OPTIONS"))
     records: List[Record] = []
     for directory, listed in sorted(by_dir.items()):
         names = [str(t.get("name")) for t in listed]
@@ -111,14 +170,15 @@ def unit_test_records(
                 source,
             )
         )
-        leaking = [n for n in failed if "LeakSanitizer" in results[n][1]]
+        leaking = [n for n in names if "LeakSanitizer" in results[n][1] or leaks_in(results[n][1])]
         exes = [_executable(t) for t in listed]
         sanitized = all(e is not None and is_asan_instrumented(e) for e in exes)
+        plain = all(unrunnable(t) is None and not any(_property(t, p) for p in _HIDES_LEAKS) for t in listed)
         if leaking:
             records.append(
                 Record(LEAK, "fail", directory, f"LeakSanitizer reported leaks in {', '.join(leaking)}", sha, source)
             )
-        elif not failed and sanitized and leaks_on:
+        elif not failed and sanitized and plain and leaks_on:
             records.append(
                 Record(
                     LEAK, "pass", directory, f"{count} passed under AddressSanitizer with leak detection", sha, source

@@ -18,10 +18,12 @@ disagree the check fails and both are quoted.
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 SCHEMA = 1
 BUILD, UNIT_TEST, LEAK, COVERAGE, DEPLOYMENT, HARDWARE = (
@@ -81,10 +83,30 @@ class Record:
         return f"{name} ({url})" if url else name
 
 
+_SHA = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+MAX_TEXT = 2000
+
+
+def full_sha(text: object) -> str:
+    """``text`` as a full, lower-case commit id, or "" when it is not one."""
+    value = str(text or "").strip().lower()
+    return value if _SHA.fullmatch(value) else ""
+
+
+def _path(text: str) -> str:
+    """A project-relative directory, or EvidenceError: nothing may point outside or be respelled."""
+    value = text.strip("/")
+    if value and any(part in ("", ".", "..") for part in value.split("/")):
+        raise EvidenceError(f"path {text[:80]!r} is not a plain project-relative path")
+    return value
+
+
 def _text(doc: dict, key: str) -> str:
     value = doc.get(key, "")
     if not isinstance(value, str):
         raise EvidenceError(f"{key} must be a string")
+    if len(value) > MAX_TEXT:
+        raise EvidenceError(f"{key} is longer than {MAX_TEXT} characters")
     return value
 
 
@@ -94,7 +116,7 @@ def parse_record(doc: object) -> Record:
     if doc.get("schema") != SCHEMA:
         raise EvidenceError(f"schema {doc.get('schema')!r} is not {SCHEMA}")
     kind, status = doc.get("kind"), doc.get("status")
-    if kind not in KINDS:
+    if not isinstance(kind, str) or kind not in KINDS:
         raise EvidenceError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
     if status not in ("pass", "fail"):
         raise EvidenceError(f"status {status!r} is not pass or fail")
@@ -107,14 +129,19 @@ def parse_record(doc: object) -> Record:
     percent = doc.get("percent")
     if percent is not None and (isinstance(percent, bool) or not isinstance(percent, (int, float))):
         raise EvidenceError("percent must be a number")
+    if percent is not None and not (math.isfinite(percent) and 0.0 <= percent <= 100.0):
+        raise EvidenceError("percent must be between 0 and 100")
+    sha = _text(doc, "sha")
+    if not full_sha(sha):
+        raise EvidenceError("sha must be a full commit id")
     record = Record(
         kind=kind,
         status=status,
-        module=_text(doc, "module").strip("/"),
+        module=_path(_text(doc, "module")),
         detail=_text(doc, "detail"),
-        sha=_text(doc, "sha"),
+        sha=full_sha(sha),
         source=dict(source),
-        modules=[m.strip("/") for m in modules],
+        modules=[_path(m) for m in modules if len(m) <= MAX_TEXT],
         deployment=_text(doc, "deployment"),
         platform=_text(doc, "platform"),
         percent=None if percent is None else float(percent),
@@ -122,6 +149,8 @@ def parse_record(doc: object) -> Record:
     if kind in (DEPLOYMENT, HARDWARE):
         if not record.deployment:
             raise EvidenceError(f"a {kind} record names its deployment")
+        if kind == HARDWARE and not record.platform:
+            raise EvidenceError("a hardware record names its platform")
     elif not record.module:
         raise EvidenceError(f"a {kind} record names its module")
     if kind == COVERAGE and record.percent is None and status == "pass":
@@ -139,7 +168,7 @@ def load(paths: Iterable[Path], problems: Optional[List[str]] = None) -> List[Re
     records: List[Record] = []
     for file in files:
         try:
-            lines = file.read_text(encoding="utf-8").splitlines()
+            lines = file.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError as error:
             if problems is not None:
                 problems.append(f"{file}: {error}")
@@ -149,39 +178,65 @@ def load(paths: Iterable[Path], problems: Optional[List[str]] = None) -> List[Re
                 continue
             try:
                 records.append(parse_record(json.loads(line)))
-            except (ValueError, RecursionError) as error:
+            except (ValueError, TypeError, RecursionError) as error:
                 if problems is not None:
                     problems.append(f"{file}:{number}: {str(error)[:200]}")
     return records
 
 
 def for_commit(records: Sequence[Record], sha: Optional[str], problems: Optional[List[str]] = None) -> List[Record]:
-    """The records made at ``sha``.  A record of another commit, or of none, says nothing about this one."""
-    if not sha:
-        return list(records)
-    kept = [r for r in records if r.sha and (r.sha.startswith(sha) or sha.startswith(r.sha)) and len(r.sha) >= 7]
+    """The records made at ``sha``.  A record of another commit says nothing about this one, and
+    without a full commit id to compare with, no record is used."""
+    wanted = full_sha(sha)
+    kept = [r for r in records if wanted and r.sha == wanted]
     if problems is not None and len(kept) != len(records):
-        problems.append(f"{len(records) - len(kept)} evidence record(s) are not of commit {sha[:12]}; not used")
+        which = f"of commit {wanted[:12]}" if wanted else "usable: the commit being checked is not known"
+        problems.append(f"{len(records) - len(kept)} evidence record(s) are not {which}; not used")
     return kept
 
 
-def _covers(path: str, module: str) -> bool:
-    return path == module or path.startswith(module + "/")
+def owner(path: str, module: str, kind: str, is_module: Optional[Callable[[str], bool]] = None) -> bool:
+    """Whether a record about directory ``path`` speaks about ``module``.
+
+    The module's own directory always does.  A directory below it does when it is the module's
+    test directory (``test/...``; not for a build: compiling the tests proves nothing about the
+    component's sources) or, for a build, one of its source directories -- and no directory in
+    between is a module of its own."""
+    if path == module:
+        return True
+    if not path.startswith(module + "/"):
+        return False
+    below = path[len(module) + 1 :].split("/")
+    if kind in (BUILD, DEPLOYMENT):
+        if kind == DEPLOYMENT or "test" in below:
+            return False
+    elif below[0] != "test":
+        return False
+    if is_module is None:
+        return kind != BUILD  # without the module list a source directory cannot be told from a nested module
+    return not any(is_module("/".join([module, *below[: n + 1]])) for n in range(len(below)))
 
 
-def _matching(records: Sequence[Record], module: str) -> Dict[str, List[Record]]:
+def _matching(
+    records: Sequence[Record], module: str, is_module: Optional[Callable[[str], bool]] = None
+) -> Dict[str, List[Record]]:
     """check id -> the records that speak about ``module``."""
     out: Dict[str, List[Record]] = {}
     hardware = [r for r in records if r.kind == HARDWARE]
+    # A hardware run is of one build: same deployment, same platform, and that build did not fail.
+    broken = {(r.deployment, r.platform) for r in records if r.kind == DEPLOYMENT and r.status == "fail"}
     for record in records:
         if record.kind == DEPLOYMENT:
-            if not any(_covers(m, module) for m in record.modules):
+            if not any(owner(m, module, DEPLOYMENT) for m in record.modules):
                 continue
             out.setdefault("C1", []).append(record)
+            pair = (record.deployment, record.platform)
+            if record.status != "pass" or not record.platform or pair in broken:
+                continue
             for run in hardware:
-                if run.deployment == record.deployment and record.status == "pass":
+                if (run.deployment, run.platform) == pair and run not in out.get("C2", []):
                     out.setdefault("C2", []).append(run)
-        elif record.kind != HARDWARE and _covers(record.module, module):
+        elif record.kind != HARDWARE and owner(record.module, module, record.kind, is_module):
             out.setdefault(KINDS[record.kind], []).append(record)
     return out
 
@@ -199,7 +254,7 @@ def _coverage(records: List[Record], threshold: float) -> List[Record]:
     """Coverage records judged against the threshold (the emitting job only measures)."""
     out = []
     for r in records:
-        if r.percent is None:
+        if r.percent is None or r.status == "fail":  # a failed coverage job stays a failure
             out.append(r)
             continue
         ok = r.percent >= threshold
@@ -216,6 +271,8 @@ def apply(
     module: str,
     *,
     coverage_threshold: Optional[float] = None,
+    is_module: Optional[Callable[[str], bool]] = None,
+    complete: bool = False,
 ) -> List[Record]:
     """Decide the build-level checks of ``module`` in ``records`` (in place) from ``evidence``.
 
@@ -223,16 +280,19 @@ def apply(
     pass.  A local result is never overwritten by a different CI answer: a local pass with a CI
     failure fails, and a local failure stands with the CI pass quoted beside it.  The one local
     failure CI answers is C2's "nothing recorded".  With deployment evidence present, a module no
-    built deployment instantiates fails C1, as it does against the built-in list."""
+    built deployment instantiates fails C1 only when ``complete`` says every deployment job has
+    reported (the run-for-record); until then it stays undecided."""
     used: List[Record] = []
-    matched = _matching(evidence, module)
+    matched = _matching(evidence, module, is_module)
     threshold = DEFAULT_COVERAGE_THRESHOLD if coverage_threshold is None else coverage_threshold
     if "U5" in matched:
         matched["U5"] = _coverage(matched["U5"], threshold)
-    deployments = sorted({r.deployment for r in evidence if r.kind == DEPLOYMENT})
+    deployments = sorted({r.deployment for r in evidence if r.kind == DEPLOYMENT and r.modules}) if complete else []
     for check_id in KINDS.values():
         found = matched.get(check_id, [])
         local = records.get(check_id)
+        if local is not None and not isinstance(local, dict):
+            local = None
         if not found:
             if check_id == "C1" and deployments and (local is None or local.get("status") == "skip"):
                 name, category = _NAMES[check_id]
@@ -255,8 +315,15 @@ def apply(
         name, category = _NAMES[check_id]
         new = {"id": check_id, "name": name, "category": category, "module": module, "failures": [], "detail": ""}
         local_status = (local or {}).get("status", "skip")
-        local_failures = [str(f) for f in (local or {}).get("failures") or []]
-        if check_id == "C2" and local_status == "fail" and all(f.startswith(_NO_RECORD) for f in local_failures):
+        raw = (local or {}).get("failures")
+        local_failures = [str(f) for f in raw] if isinstance(raw, list) else []
+        if local_status == "error":  # the local check crashed: that is not a pass, and it is said
+            local_status, local_failures = (
+                "fail",
+                [f"the local check did not complete: {(local or {}).get('detail', '')}"],
+            )
+        no_record = bool(local_failures) and all(f.startswith(_NO_RECORD) for f in local_failures)
+        if check_id == "C2" and local_status == "fail" and no_record:
             local_status, local_failures = "skip", []
         more = f" (+{len(passed) - MAX_QUOTED} more)" if len(passed) > MAX_QUOTED else ""
         quoted = "; ".join(_line(r) for r in passed[:MAX_QUOTED]) + more

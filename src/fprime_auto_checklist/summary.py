@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import copy
 import json
+import posixpath
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import codeql as cq
 from . import evidence as ev
@@ -29,14 +30,34 @@ from .results import BY_TOOL, NO, YES, CodeqlEvidence, Finding, judge_all
 
 MARKER = "<!-- fprime-checklist-summary -->"
 MAX_ROWS = 60
-_UNSAFE = re.compile(r"[<>|`\r\n\[\]]")
+MAX_LISTED = 20
+MAX_BYTES = 60000  # GitHub refuses a comment over 65536 characters
+MAX_MODULE = 200
+_UNSAFE = re.compile(r"[<>|`\r\n\[\]\\*_~$!&]")
+# What GitHub links by itself: #123, owner/repo#123, GH-123, a commit id, www. and scheme-less hosts.
+_LINKS = re.compile(r"(#|GH-|www\.|\b[0-9a-f]{7,64}\b)", re.IGNORECASE)
+_ZWSP = "\u200b"
+
+
+def _defuse(match: "re.Match[str]") -> str:
+    text = match.group(0)
+    return text[0] + _ZWSP + text[1:]
 
 
 def safe(text: object, limit: int = 240) -> str:
-    """Input text as inert table-cell text: no markup, links, mentions or cell breaks."""
-    out = _UNSAFE.sub(" ", str(text)).replace("@", "@\u200b").replace("](", "] (").replace("://", ":\u200b//")
+    """Input text as inert table-cell text: no markup, links, references, mentions or cell breaks."""
+    out = _UNSAFE.sub(" ", str(text)[: 4 * limit])
+    out = _LINKS.sub(_defuse, out).replace("@", "@" + _ZWSP).replace("://", ":" + _ZWSP + "//")
     out = " ".join(out.split())
     return out if len(out) <= limit else out[: limit - 1] + "\u2026"
+
+
+def _plain_path(text: str) -> Optional[str]:
+    """``text`` as a normalised project-relative path, or None when it points outside the project."""
+    if not text or text.startswith("/") or len(text) > 4 * MAX_MODULE:
+        return None
+    path = posixpath.normpath(text)
+    return None if path in (".", "..") or path.startswith("../") else path
 
 
 @dataclass
@@ -65,7 +86,9 @@ def load_documents(root: Optional[Path], name: str = "checklist.json") -> Dict[s
         except (OSError, ValueError, RecursionError):
             continue
         if isinstance(doc, dict) and isinstance(doc.get("module"), str) and isinstance(doc.get("items"), list):
-            docs[doc["module"].strip("/")] = doc
+            module = doc["module"].strip("/")
+            if _plain_path(module) == module and len(module) <= MAX_MODULE:
+                docs[module] = doc
     return docs
 
 
@@ -104,7 +127,7 @@ def state_of(doc: dict) -> ModuleState:
     rows = {}
     for item in doc.get("items") or []:
         if isinstance(item, dict) and "id" in item:
-            notes = [str(n) for n in item.get("notes") or []]
+            notes = [str(n) for n in item["notes"]] if isinstance(item.get("notes"), list) else []
             rows[str(item["id"])] = Row(str(item["id"]), str(item.get("text", "")), str(item.get("status", "")), notes)
     return ModuleState(str(doc.get("module", "")).strip("/"), rows, str(doc.get("commit") or ""))
 
@@ -115,6 +138,8 @@ def overlay(
     sarif: Optional[dict] = None,
     *,
     coverage_threshold: Optional[float] = None,
+    is_module: Optional[Callable[[str], bool]] = None,
+    fallback_sha: str = "",
 ) -> ModuleState:
     """The module's rows with the CI evidence laid over the recorded checks.
 
@@ -122,7 +147,10 @@ def overlay(
     recorded."""
     state = state_of(doc)
     records = copy.deepcopy(doc.get("checks")) if isinstance(doc.get("checks"), dict) else {}
-    ev.apply(records, evidence, state.module, coverage_threshold=coverage_threshold)
+    records = {k: v for k, v in records.items() if isinstance(v, dict)}
+    # Evidence of another commit than the one the checklist was filled at says nothing about it.
+    evidence = ev.for_commit(evidence, state.commit or fallback_sha)
+    ev.apply(records, evidence, state.module, coverage_threshold=coverage_threshold, is_module=is_module)
     if sarif is not None:
         codeql = cq.scope_findings(sarif, state.module, codeql_rule_ids(), tool="clang-tidy")
     else:
@@ -137,7 +165,7 @@ def overlay(
 
 
 def baseline_coverage(root: Optional[Path], module: str, subdirectory: str = "coverage") -> Optional[float]:
-    if root is None:
+    if root is None or _plain_path(module) != module:
         return None
     try:
         return line_percent(json.loads((root / module / subdirectory / "summary.json").read_text(encoding="utf-8")))
@@ -149,8 +177,10 @@ def touched_modules(changed: Iterable[str], modules: Iterable[str]) -> List[str]
     """The modules that own a changed file (the deepest module directory holding it)."""
     known = sorted(modules, key=len, reverse=True)
     out = set()
-    for path in changed:
-        path = path.strip().lstrip("./")
+    for line in changed:
+        path = _plain_path(line.strip())
+        if path is None:
+            continue
         for module in known:
             if path.startswith(module + "/"):
                 out.add(module)
@@ -160,6 +190,11 @@ def touched_modules(changed: Iterable[str], modules: Iterable[str]) -> List[str]
 
 def _why(row: Row) -> str:
     return safe("; ".join(row.notes[:2]) or "no note")
+
+
+def _listed(modules: Sequence[str]) -> str:
+    more = f" and {len(modules) - MAX_LISTED} more" if len(modules) > MAX_LISTED else ""
+    return ", ".join(f"`{safe(m)}`" for m in modules[:MAX_LISTED]) + more
 
 
 def _table(header: Sequence[str], rows: List[Sequence[str]]) -> List[str]:
@@ -181,10 +216,25 @@ def build(
     coverage_drop: float = 1.0,
     coverage_threshold: Optional[float] = None,
     base_ref: str = "",
+    sha: str = "",
     problems: Sequence[str] = (),
 ) -> Tuple[str, dict]:
     """(the Markdown summary, the same facts as a dict)."""
-    states = {m: overlay(doc, evidence, sarif, coverage_threshold=coverage_threshold) for m, doc in current.items()}
+    problems = list(problems)
+    states: Dict[str, ModuleState] = {}
+    for m, doc in current.items():
+        try:
+            states[m] = overlay(
+                doc,
+                evidence,
+                sarif,
+                coverage_threshold=coverage_threshold,
+                is_module=lambda p: p in current,
+                fallback_sha=sha,
+            )
+            states[m].commit = states[m].commit or sha
+        except (TypeError, ValueError, AttributeError, KeyError, RecursionError) as error:
+            problems.append(f"checklist of {m} not read: {type(error).__name__}")
     touched = touched_modules(changed_files, states)
     changed_rows, no_rows, drops, new = [], [], [], []
     for module, state in sorted(states.items()):
@@ -193,20 +243,41 @@ def build(
             new.append(module)
         for row_id, row in state.rows.items():
             before = base.rows.get(row_id) if base is not None else None
-            turned = before is not None and {before.status, row.status} == {YES, NO}
+            # Any row that stops being YES is a loss, whatever it became; a gain is NO turning YES.
+            turned = before is not None and before.status != row.status
+            turned = turned and (before.status == YES or (before.status == NO and row.status == YES))
             if turned:
                 changed_rows.append((module, row, before.status))
             elif row.status == NO and module in touched:
                 no_rows.append((module, row))
+        if base is not None:
+            for row_id, before in base.rows.items():
+                if before.status == YES and row_id not in state.rows:
+                    changed_rows.append((module, Row(row_id, before.text, "missing", ["row is no longer filled"]), YES))
     measured: Dict[str, float] = {}
     for record in evidence:
-        if record.kind == ev.COVERAGE and record.percent is not None:
-            measured[record.module] = record.percent
-    for module, percent in sorted(measured.items()):
+        if record.kind != ev.COVERAGE or record.percent is None:
+            continue
+        # The component a record speaks about, as when the rows are decided; the lowest figure counts.
+        for module, state in states.items():
+            if record.sha == state.commit and ev.owner(record.module, module, ev.COVERAGE, lambda p: p in current):
+                measured[module] = min(measured.get(module, record.percent), record.percent)
+    lost = []
+    for module in sorted(states):
         before = baseline_coverage(baseline_root, module)
-        if before is not None and before - percent > coverage_drop:
-            drops.append((module, before, percent))
+        if before is None:
+            continue
+        if module not in measured:
+            if any(r.kind == ev.COVERAGE for r in evidence) and module in touched:
+                lost.append(module)
+        elif before - measured[module] > coverage_drop:
+            drops.append((module, before, measured[module]))
 
+    commits = {ev.full_sha(state.commit) for state in states.values()}
+    unused = [r for r in evidence if r.sha not in commits]
+    if unused:
+        problems.append(f"{len(unused)} evidence record(s) are not of the commit the checklists were filled at")
+    evidence = [r for r in evidence if r.sha in commits]
     kinds = sorted({r.kind for r in evidence})
     waiting = [k for k in ev.KINDS if k not in kinds]
     lines = [MARKER, "## Component checklist summary", ""]
@@ -226,7 +297,7 @@ def build(
             [(f"`{safe(m)}`", safe(r.id), was, r.status, safe(r.text, 100), _why(r)) for m, r, was in changed_rows],
         )
     else:
-        lines.append("No row turned from YES to NO or from NO to YES.")
+        lines.append("No row stopped being YES, and no NO row turned YES.")
     lines += ["", "### NO rows in the components this pull request changes", ""]
     if no_rows:
         lines += _table(
@@ -247,12 +318,11 @@ def build(
         lines.append("None.")
     else:
         lines.append("Coverage has not been reported yet.")
+    if lost:
+        lines += ["", "Coverage is published for the base but was not measured here: " + _listed(lost) + "."]
     fresh = [m for m in new if m in touched]
     if fresh:
-        lines += [
-            "",
-            "No published checklist yet (rows not compared): " + ", ".join(f"`{safe(m)}`" for m in fresh) + ".",
-        ]
+        lines += ["", "No published checklist yet (rows not compared): " + _listed(fresh) + "."]
     if problems:
         lines += ["", "<details><summary>Inputs not used</summary>", ""]
         lines += [f"- {safe(p)}" for p in list(problems)[:20]] + ["", "</details>"]
@@ -264,4 +334,8 @@ def build(
         "coverage_drops": [{"module": m, "base": b, "now": p} for m, b, p in drops],
         "evidence_kinds": kinds,
     }
-    return "\n".join(lines) + "\n", facts
+    text = "\n".join(lines) + "\n"
+    if len(text.encode("utf-8")) > MAX_BYTES:
+        text = text.encode("utf-8")[:MAX_BYTES].decode("utf-8", errors="ignore").rsplit("\n", 1)[0]
+        text += "\n\nSummary cut short: it was too long to post.\n"
+    return text, facts

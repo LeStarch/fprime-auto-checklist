@@ -88,7 +88,9 @@ def test_hardware_run_joins_the_deployment_that_instantiates_the_module():
     ev.apply(records, [dep, other, run], "Svc/Bar")  # built, but its deployment never ran on hardware
     assert records["C1"]["status"] == "pass" and records["C2"]["status"] == "fail"
     records = {"C1": skip("C1"), "C2": dict(missing)}
-    ev.apply(records, [dep, other, run], "Svc/Baz")
+    ev.apply(records, [dep, other, run], "Svc/Baz")  # more deployment jobs may still report
+    assert records["C1"]["status"] == "skip"
+    ev.apply(records, [dep, other, run], "Svc/Baz", complete=True)
     assert records["C1"]["status"] == "fail" and "not instantiated" in records["C1"]["failures"][0]
 
 
@@ -116,9 +118,9 @@ def test_load_rejects_bad_lines_and_other_commits(tmp_path):
     (tmp_path / "a.jsonl").write_text("\n".join(lines) + "\n")
     problems = []
     records = ev.load([tmp_path], problems)
-    assert len(records) == 3 and len(problems) == 3
+    assert len(records) == 2 and len(problems) == 4  # a record without a full commit id is not one
     assert len(ev.for_commit(records, SHA, problems)) == 1
-    assert len(ev.for_commit(records, None)) == 3
+    assert ev.for_commit(records, None) == []
 
 
 @pytest.mark.parametrize("bad", [{"kind": "deployment", "module": ""}, {"kind": "coverage"}, {"modules": "Svc"}, []])
@@ -250,3 +252,216 @@ def test_summary_keeps_reviewer_rows_and_skips_components_without_baseline(tmp_p
 def test_summary_text_from_inputs_is_inert():
     assert "<" not in sm.safe("<img src=x> @nasa/team [a](http://x) | b\nc `d`")
     assert "@nasa" not in sm.safe("@nasa/team")
+
+
+# --- findings of the adversarial review of 0.3.0 -------------------------------------------------
+
+
+def test_without_a_known_commit_no_record_is_used():
+    problems = []
+    assert ev.for_commit([rec(ev.LEAK)], None, problems) == [] and "not known" in problems[0]
+    assert ev.for_commit([rec(ev.LEAK)], SHA[:7]) == []  # a prefix is not a commit
+    assert ev.for_commit([rec(ev.LEAK)], SHA.upper()) == [rec(ev.LEAK)]
+
+
+@pytest.mark.parametrize("sha", ["", "0123456", SHA + "-dirty", "z" * 40])
+def test_a_record_carries_a_full_commit_id(sha):
+    with pytest.raises(ev.EvidenceError):
+        ev.parse_record({**rec(ev.LEAK).to_json(), "sha": sha})
+
+
+@pytest.mark.parametrize("kind", [ev.LEAK, ev.BUILD, ev.UNIT_TEST, ev.COVERAGE])
+def test_a_nested_module_does_not_speak_for_its_parent(kind):
+    extra = {"percent": 99.0} if kind == ev.COVERAGE else {}
+    known = {"Svc/Foo", "Svc/Foo/Sub"}.__contains__
+    records = {}
+    assert ev.apply(records, [rec(kind, module="Svc/Foo/Sub", **extra)], "Svc/Foo", is_module=known) == []
+    assert ev.apply(records, [rec(kind, module="Svc/Foo/Sub/test/ut", **extra)], "Svc/Foo", is_module=known) == []
+    assert records == {}
+
+
+def test_test_directories_count_for_tests_but_not_for_the_build():
+    known = {"Svc/Foo"}.__contains__
+    assert ev.owner("Svc/Foo/test/ut", "Svc/Foo", ev.LEAK, known)
+    assert not ev.owner("Svc/Foo/test/ut", "Svc/Foo", ev.BUILD, known)
+    assert ev.owner("Svc/Foo/src", "Svc/Foo", ev.BUILD, known)
+    assert not ev.owner("Svc/Foo/src", "Svc/Foo", ev.BUILD)  # unknown whether src is a module
+    assert not ev.owner("Svc/Foo/Sub", "Svc/Foo", ev.DEPLOYMENT, known)
+    assert not ev.owner("Svc/FooBar", "Svc/Foo", ev.LEAK, known)
+
+
+@pytest.mark.parametrize("module", ["Svc/Foo/../Bar", "./Svc/Foo", "Svc//Foo", ".."])
+def test_respelled_paths_are_refused(module):
+    with pytest.raises(ev.EvidenceError):
+        ev.parse_record({**rec(ev.LEAK).to_json(), "module": module})
+
+
+def _led(platform, status="pass"):
+    return ev.Record(
+        ev.DEPLOYMENT, status, sha=SHA, source=SRC, modules=["Svc/Foo"], deployment="Led", platform=platform
+    )
+
+
+def test_hardware_run_counts_only_for_the_build_of_its_platform():
+    run = ev.Record(ev.HARDWARE, "pass", sha=SHA, source=SRC, deployment="Led", platform="rpi")
+    records = {}
+    ev.apply(records, [_led("native"), run], "Svc/Foo")
+    assert "C2" not in records
+    ev.apply(records, [_led("rpi", "fail"), _led("native"), run], "Svc/Foo")
+    assert "C2" not in records and records["C1"]["status"] == "fail"
+    ev.apply(records, [_led("rpi", "fail"), _led("rpi"), run], "Svc/Foo")  # a failed build of the pair blocks it
+    assert "C2" not in records
+    with pytest.raises(ev.EvidenceError):
+        ev.parse_record({**run.to_json(), "platform": ""})
+
+
+@pytest.mark.parametrize("percent", [1e999, float("nan"), 250, -5])
+def test_impossible_coverage_is_refused(percent):
+    with pytest.raises(ev.EvidenceError):
+        ev.parse_record(json.loads(json.dumps({**rec(ev.COVERAGE, percent=50.0).to_json(), "percent": percent})))
+
+
+def test_a_failed_coverage_job_stays_a_failure():
+    records = {}
+    ev.apply(records, [rec(ev.COVERAGE, "fail", percent=95.0)], "Svc/Foo")
+    assert records["U5"]["status"] == "fail"
+
+
+def test_a_local_failure_without_a_reason_is_not_replaced():
+    run = ev.Record(ev.HARDWARE, "pass", sha=SHA, source=SRC, deployment="Led", platform="rpi")
+    records = {"C2": {"id": "C2", "status": "fail", "failures": []}}
+    ev.apply(records, [_led("rpi"), run], "Svc/Foo")
+    assert records["C2"]["status"] == "fail"
+    records = {"U4": {"id": "U4", "status": "error", "failures": [], "detail": "crash"}}
+    ev.apply(records, [rec(ev.LEAK)], "Svc/Foo")
+    assert records["U4"]["status"] == "fail" and "crash" in records["U4"]["failures"][0]
+
+
+def test_load_survives_bytes_and_shapes_that_are_not_records(tmp_path):
+    (tmp_path / "a.jsonl").write_bytes(b"\xff\xfe\n" + json.dumps({**rec(ev.LEAK).to_json(), "kind": []}).encode())
+    problems = []
+    assert ev.load([tmp_path], problems) == [] and len(problems) == 2
+
+
+def _sarif(results, rules=("r",), **run):
+    driver = {"name": "t", "rules": [{"id": r} for r in rules]}
+    return {"runs": [{"tool": {"driver": driver}, "results": results, **run}]}
+
+
+def _result(rule="r", uri="Svc/Foo/a.cpp", line=3, column=1, text="m", **more):
+    region = {"startLine": line, "startColumn": column}
+    location = {"physicalLocation": {"artifactLocation": {"uri": uri}, "region": region}}
+    return {"ruleId": rule, "message": {"text": text}, "locations": [location], **more}
+
+
+def test_merge_keeps_distinct_findings_and_resolves_rule_indexes():
+    base = _sarif([])
+    by_index = _result(line=9)
+    del by_index["ruleId"]
+    by_index["ruleIndex"] = 0
+    extra = _sarif([_result(text="one"), _result(column=7, text="two"), by_index])
+    counts = scan.merge(base, extra, ["r"])
+    assert len(base["runs"][0]["results"]) == 3 and counts["r"][scan.EXTRA_ONLY] == 2
+    again = scan.merge(base, extra, ["r"])  # merging twice changes nothing
+    assert len(base["runs"][0]["results"]) == 3 and again == counts
+
+
+def test_merge_does_not_reopen_a_suppressed_finding_and_normalises_uris():
+    base = _sarif([_result(suppressions=[{"justification": "why"}]), _result(line=5)])
+    roots = {"originalUriBaseIds": {"%SRCROOT%": {"uri": "file:///work/proj/"}}}
+    extra = _sarif(
+        [_result(), _result(uri="file:///work/proj/Svc/Foo/a.cpp", line=5), _result(line=8, kind="pass")], **roots
+    )
+    counts = scan.merge(base, extra, ["r"])
+    assert len(base["runs"][0]["results"]) == 2
+    assert counts["r"] == {scan.BOTH: 1, scan.BASE_ONLY: 0, scan.EXTRA_ONLY: 0}
+
+
+@pytest.mark.parametrize("bad", [[], {"runs": "x"}, {"runs": [1]}, {"runs": [{"results": [1]}]}])
+def test_malformed_sarif_is_refused_not_crashed_on(bad):
+    with pytest.raises(ValueError):
+        scan.well_formed(bad)
+    line = _sarif([_result(line="x")])
+    with pytest.raises(ValueError):
+        scan.well_formed(line)
+
+
+def test_scan_report_is_inert_and_bounded():
+    nasty = "x` | <img src=x> @octocat [l](http://e.x) \n## H"
+    sarif = _sarif([_result(rule=f"{nasty}{n}") for n in range(500)], rules=())
+    text = scan.markdown(sarif, {})
+    assert "<img" not in text and "@octocat" not in text and "\n## H" not in text and len(text) < 40000
+
+
+def test_a_module_the_scan_never_analysed_has_no_verdict():
+    from fprime_auto_checklist import codeql as cq
+
+    sarif = _sarif([_result(uri="Svc/Other/a.cpp")], properties={"analysedUnits": ["Svc/Other/a.cpp"]})
+    assert cq.scope_findings(sarif, "Svc/Other", ["r"]).ran
+    never = cq.scope_findings(sarif, "Svc/NeverCompiled", ["r"])
+    assert not never.ran and "analysed no translation unit" in never.reason
+
+
+def test_summary_text_is_inert():
+    text = sm.safe("see nasa/fprime#1 and #2, GH-3, www.evil.example/x **b** _i_ $x$ end\\")
+    assert "#1" not in text and "#2" not in text and "GH-3" not in text and "www." not in text
+    assert not set("*_$\\") & set(text)
+    assert SHA not in sm.safe(f"commit {SHA}")
+
+
+def _doc(module, rows, commit=SHA):
+    items = [{"id": i, "text": f"row {i}", "status": s, "kind": "human"} for i, s in rows.items()]
+    return {"module": module, "commit": commit, "items": items, "checks": {}}
+
+
+def test_summary_reports_every_row_that_stops_being_yes():
+    base = {"Svc/Foo": _doc("Svc/Foo", {"1.1": "YES", "1.2": "YES", "1.3": "YES", "1.4": "NO", "1.5": "REVIEW"})}
+    now = {"Svc/Foo": _doc("Svc/Foo", {"1.1": "UNCHECKED", "1.2": "REVIEW", "1.4": "YES", "1.5": "NO"})}
+    _, facts = sm.build(now, base, [], [])
+    assert {(r["id"], r["now"]) for r in facts["changed_rows"]} == {
+        ("1.1", "UNCHECKED"),
+        ("1.2", "REVIEW"),
+        ("1.3", "missing"),
+        ("1.4", "YES"),
+    }
+
+
+def test_summary_survives_a_malformed_checklist_and_stays_postable():
+    docs = {f"Svc/{'M' * 150}{n}": _doc(f"Svc/{'M' * 150}{n}", {"1.1": "NO"}) for n in range(3000)}
+    docs["Svc/Bad"] = {"module": "Svc/Bad", "items": [{"id": "1.1", "notes": 5}], "checks": {"U4": "x"}, "codeql": 5}
+    docs["Svc/Worse"] = {**_doc("Svc/Worse", {}), "codeql": {"findings": {"r": [{"line": "x"}]}, "ran": True}}
+    text, facts = sm.build(docs, {}, [], [f"{m}/a.cpp" for m in docs])
+    assert len(text.encode()) < 65536 and facts["modules"] >= 3000
+
+
+def test_touched_modules_reads_paths_strictly():
+    known = ["Svc/Foo", "Svc/FooBar", ".hidden/Mod", "Drv/X"]
+    assert sm.touched_modules(["../Drv/X/a.cpp", "/abs/Svc/Foo/a.cpp"], known) == []
+    assert sm.touched_modules(["Svc/Foo/../FooBar/a.cpp"], known) == ["Svc/FooBar"]
+    assert sm.touched_modules([".hidden/Mod/a.cpp", "./Svc/Foo/a.cpp"], known) == [".hidden/Mod", "Svc/Foo"]
+
+
+def test_summary_coverage_takes_the_lowest_figure_of_the_component(tmp_path):
+    (tmp_path / "Svc/Foo/coverage").mkdir(parents=True)
+    summary = {"line_covered": 95, "line_total": 100, "line_percent": 95.0}
+    (tmp_path / "Svc/Foo/coverage/summary.json").write_text(json.dumps(summary))
+    now = {"Svc/Foo": _doc("Svc/Foo", {"1.1": "YES"})}
+    evidence = [rec(ev.COVERAGE, percent=50.0, module="Svc/Foo/test/ut"), rec(ev.COVERAGE, percent=95.0)]
+    _, facts = sm.build(now, {}, evidence, [], baseline_root=tmp_path)
+    assert facts["coverage_drops"] == [{"module": "Svc/Foo", "base": 95.0, "now": 50.0}]
+    other = [ev.Record(ev.COVERAGE, "pass", "Svc/Foo", sha="f" * 40, percent=10.0)]
+    _, facts = sm.build(now, {}, other, [], baseline_root=tmp_path)  # of another commit: not compared
+    assert facts["coverage_drops"] == []
+    assert sm.baseline_coverage(tmp_path, "../secret") is None
+
+
+def test_evidence_commands_refuse_to_guess(tmp_path, capsys):
+    out = tmp_path / "h.jsonl"
+    base = ["evidence", "hardware", "--project", str(tmp_path), "--name", "Led", "-o", str(out)]
+    assert main([*base, "--sha", SHA, "--platform", "rpi"]) == 2  # no --status
+    assert main([*base, "--sha", SHA, "--status", "success"]) == 2  # no --platform
+    assert main([*base, "--sha", "abc", "--status", "success", "--platform", "rpi"]) == 2  # not a commit
+    assert main([*base, "--sha", SHA, "--status", "ok", "--platform", "rpi"]) == 2  # not a known word
+    assert not out.exists()
+    assert main([*base, "--sha", SHA, "--status", "failure", "--platform", "rpi"]) == 0
+    assert json.loads(out.read_text())["status"] == "fail"

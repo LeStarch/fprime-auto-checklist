@@ -694,6 +694,7 @@ def to_sarif(
     tidy_version: str = "",
     failed_sources: Sequence[Path] = (),
     suppressed: Sequence[Suppressed] = (),
+    analysed: Optional[Sequence[Path]] = None,
 ) -> dict:
     """SARIF 2.1.0 with one result per unique diagnostic, CodeQL rule ids and partial fingerprints.
 
@@ -789,6 +790,12 @@ def to_sarif(
                     }
                 },
                 "automationDetails": {"id": "fprime-auto-checklist/clang-tidy/"},
+                # What was analysed: a directory with no unit here was not looked at, so it has no verdict.
+                **(
+                    {"properties": {"analysedUnits": sorted({_rel(Path(f), project) for f in analysed})}}
+                    if analysed is not None
+                    else {}
+                ),
                 "invocations": [
                     {
                         "executionSuccessful": True,
@@ -897,6 +904,7 @@ def analyze(
         tidy_version=tidy_version(tidy),
         failed_sources=failed,
         suppressed=suppressed,
+        analysed=sources,
     )
     out = work_dir / "checklist.sarif"
     out.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
