@@ -7,11 +7,14 @@ cancelled, timed_out, or action_required.  The check runs of the workflow
 run doing the checking (``--ignore-run``, default ``$GITHUB_RUN_ID``) are
 left out: its own job is still in progress while it checks.  So are the check
 runs of ``workflow_run`` workflows: GitHub files those under the head of the
-default branch, but they report on another commit (a pull request's).  Requires ``GITHUB_TOKEN`` (or
+default branch, but they report on another commit (a pull request's).  A
+project leaves out workflows it does not hold a commit to (``--ignore-workflow``
+name patterns, default the lines of ``$FPRIME_CHECKLIST_CI_IGNORE_WORKFLOWS``).  Requires ``GITHUB_TOKEN`` (or
 ``GH_TOKEN``); skips with a reason when offline.  ``--check-runs-json``
 reads a saved API response instead (for tests and air-gapped use).
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -22,6 +25,7 @@ from pathlib import Path
 
 from ._report import finish, make_parser
 
+IGNORE_WORKFLOWS_ENV = "FPRIME_CHECKLIST_CI_IGNORE_WORKFLOWS"
 BAD = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
 
 
@@ -55,13 +59,19 @@ def fetch_workflow_runs(repo: str, sha: str, token: str) -> list:
     return _pages(f"https://api.github.com/repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs", token)
 
 
-def about_other_commits(workflow_runs: list) -> set:
-    """Ids of the workflow runs GitHub files under the commit that do not test it.
+def left_out_runs(workflow_runs: list, patterns: list) -> set:
+    """Ids of the workflow runs of the commit that do not count toward "CI passes".
 
     A ``workflow_run`` workflow runs on the head of the default branch whatever commit
-    the workflow that triggered it ran on (a pull request's, usually).
+    the workflow that triggered it ran on (a pull request's, usually).  ``patterns``
+    are workflow names (shell wildcards) the project leaves out.
     """
-    return {str(run.get("id")) for run in workflow_runs if run.get("event") == "workflow_run"}
+    return {
+        str(run.get("id"))
+        for run in workflow_runs
+        if run.get("event") == "workflow_run"
+        or any(fnmatch.fnmatchcase(str(run.get("name") or ""), pattern) for pattern in patterns)
+    }
 
 
 def _in_run(run: dict, run_id: str) -> bool:
@@ -93,6 +103,14 @@ def main(argv=None) -> int:
         default=os.environ.get("GITHUB_RUN_ID", ""),
         help="workflow run id whose own check runs are ignored (default: $GITHUB_RUN_ID)",
     )
+    parser.add_argument(
+        "--ignore-workflow",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="workflow name (shell wildcards) whose check runs are ignored; repeatable "
+        "(default: the lines of $FPRIME_CHECKLIST_CI_IGNORE_WORKFLOWS)",
+    )
     parser.add_argument("--check-runs-json", type=Path, default=None, help="saved check-runs API response")
     args = parser.parse_args(argv)
     if args.repo and not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*", args.repo):
@@ -123,7 +141,10 @@ def main(argv=None) -> int:
                 skipped_reason = f"GitHub API unavailable: {exc}"
     if check_runs is not None:
         ignore = set(args.ignore)
-        left_out = about_other_commits(workflow_runs)
+        patterns = args.ignore_workflow
+        if patterns is None:
+            patterns = os.environ.get(IGNORE_WORKFLOWS_ENV, "").splitlines()
+        left_out = left_out_runs(workflow_runs, [p.strip() for p in patterns if p.strip()])
         if args.ignore_run:
             left_out.add(args.ignore_run)
         others = [run for run in check_runs if not any(_in_run(run, run_id) for run_id in left_out)]

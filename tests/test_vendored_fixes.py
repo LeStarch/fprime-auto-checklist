@@ -209,6 +209,8 @@ def test_ci_status_leaves_out_workflow_run_checks_about_other_commits(tmp_path, 
     events = [{"id": 7, "event": "push"}, {"id": 8, "event": "workflow_run"}, {"id": 9, "event": "schedule"}]
     base = ["--module", str(tmp_path), "--repo", "o/r", "--sha", "abcdef1", "--json-output", str(tmp_path / "o.json")]
 
+    monkeypatch.delenv("FPRIME_CHECKLIST_CI_IGNORE_WORKFLOWS", raising=False)
+
     def run(checks, workflow_runs):
         path = tmp_path / "runs.json"
         path.write_text(json.dumps({"check_runs": checks, "workflow_runs": workflow_runs}), encoding="utf-8")
@@ -218,6 +220,15 @@ def test_ci_status_leaves_out_workflow_run_checks_about_other_commits(tmp_path, 
     assert run([build, summary], events) == 0
     assert run([build, summary, soak], events) != 0  # a scheduled run of the commit still counts
     assert run([summary], events) != 0  # nothing left is no evidence
+    # A project leaves workflows out by name pattern: an option, or the environment.
+    named = [
+        dict(e, name=n) for e, n in zip(events, ("Framework", "Checklist Summary", "Soak Test: AArch64"), strict=True)
+    ]
+    assert run([build, summary, soak], named) != 0
+    monkeypatch.setenv("FPRIME_CHECKLIST_CI_IGNORE_WORKFLOWS", "Soak Setup: *\n  Soak Test: *\n\n")
+    assert run([build, summary, soak], named) == 0
+    monkeypatch.setenv("FPRIME_CHECKLIST_CI_IGNORE_WORKFLOWS", "Frame*")
+    assert run([build, summary, soak], named) != 0
 
 
 def test_ci_status_ignores_the_checking_run(tmp_path, monkeypatch):
