@@ -60,13 +60,20 @@ def main(argv=None) -> int:
         help="Directory holding checkouts of the external projects in the deployment list, one per "
         f"repository name (default: ${_topology.PROJECTS_ENV}, else the user cache directory)",
     )
+    parser.add_argument(
+        "--no-ci-list", action="store_true",
+        help="Do not consult the list of CI-built deployments: CI evidence records decide instead",
+    )
     args = parser.parse_args(argv)
 
     component = args.component or args.module.name
     skipped_reason = None
     failures = []
     built = 0
-    evidence = _topology.ci_evidence(args.repository, args.module, args.ci_projects)
+    if args.no_ci_list:
+        evidence = _topology.Evidence()
+    else:
+        evidence = _topology.ci_evidence(args.repository, args.module, args.ci_projects)
     ci_uses = evidence.built
     unread = (
         f"; not read: {'; '.join(evidence.unavailable)}" if evidence.unavailable else ""
@@ -74,7 +81,9 @@ def main(argv=None) -> int:
     nowhere = f"component '{component}' is not instantiated in any deployment in the list of CI-built deployments"
 
     if not args.deployment:
-        if not ci_uses and evidence.unavailable:
+        if args.no_ci_list:
+            skipped_reason = "not done yet: no CI evidence of a deployment build that instantiates the component"
+        elif not ci_uses and evidence.unavailable:
             skipped_reason = f"not done yet: {nowhere} that could be read{unread}"
         elif not ci_uses:
             failures.append(nowhere)

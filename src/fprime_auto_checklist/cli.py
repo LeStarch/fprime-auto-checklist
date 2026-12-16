@@ -12,9 +12,11 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import __version__
+from . import __version__, emit, scan
 from . import clang_tidy as ct
 from . import codeql as cq
+from . import evidence as ev
+from . import summary as sm
 from .carry import DROPPED, apply_previous, parse_previous, sources_changed
 from .checklist import ITEMS, codeql_rule_ids
 from .fingerprint import section_fingerprints
@@ -64,6 +66,15 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     )
     build.add_argument(
         "--target-platform", action="append", default=[], help="Extra toolchain/platform for I2/C1; repeatable"
+    )
+    build.add_argument(
+        "--evidence",
+        type=Path,
+        action="append",
+        default=None,
+        help="CI evidence: a JSON-Lines file written by the 'evidence' commands, or a directory of them "
+        "(repeatable).  Decides I2, U1, U4, U5, C1 and C2 from jobs that already ran; the built-in list of "
+        "CI-built deployments is then not consulted.  Records of another commit than --sha are not used",
     )
     build.add_argument("--jobs", "-j", type=int, default=None, help="Parallel build jobs")
     build.add_argument("--coverage-threshold", type=float, default=None, help="Line coverage percent required by U5")
@@ -281,8 +292,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         repo=args.repo,
         sha=args.sha,
         jobs=args.jobs,
+        ci_evidence=args.evidence is not None,
     )
     records = run_checks(opts, work_dir, log)
+    used_evidence: List[ev.Record] = []
+    if args.evidence is not None:
+        problems: List[str] = []
+        found = ev.for_commit(ev.load(args.evidence, problems), args.sha, problems)
+        used_evidence = ev.apply(records, found, module_rel, coverage_threshold=args.coverage_threshold)
+        log.write(f"evidence: {len(found)} record(s) read, {len(used_evidence)} concern {module_rel}\n")
+        for problem in problems:
+            log.write(f"evidence: {problem}\n")
     verdicts = judge_all(records, codeql_evidence)
     tool_verdicts = _tool_copy(verdicts)
 
@@ -362,6 +382,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 commit=commit,
                 fingerprints=fingerprints,
                 stage=args.stage,
+                **({"evidence": [r.to_json() for r in used_evidence]} if args.evidence is not None else {}),
             ),
             encoding="utf-8",
         )  # evidence only (work dir, or --json-output); the Markdown is the record
@@ -528,6 +549,157 @@ def cmd_license_check(args: argparse.Namespace) -> int:
     return 0 if decision.allowed else 1
 
 
+def _source_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--output", "-o", type=Path, required=True, help="JSON-Lines evidence file to append to")
+    parser.add_argument(
+        "--sha", default=os.environ.get("GITHUB_SHA", ""), help="Commit the job ran (default: $GITHUB_SHA)"
+    )
+    parser.add_argument("--job-name", default=None, help="Job name to record (default: $GITHUB_JOB)")
+
+
+def _status(value: str) -> str:
+    """``pass``/``fail``, or a GitHub job/step result (``success`` passes, anything else fails)."""
+    return "pass" if value.strip().lower() in ("pass", "success", "true") else "fail"
+
+
+def cmd_evidence(args: argparse.Namespace) -> int:
+    """Write CI evidence records for what the calling job produced.  Exit codes: 0 ok; 2 not readable."""
+    project = args.project.resolve()
+    source = ev.github_source()
+    if args.job_name:
+        source["job"] = args.job_name
+    sha = args.sha or _git_head(project) or ""
+    try:
+        if args.what == "build":
+            records = emit.build_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
+        elif args.what == "unit-tests":
+            records = emit.unit_test_records(project, args.build_cache.resolve(), args.junit, sha, source)
+        elif args.what == "coverage":
+            records = emit.coverage_records(project, sha, source, args.subdirectory)
+        elif args.what == "deployment":
+            root = (args.root or args.project).resolve()
+            files = [(f if f.is_absolute() else root / f) for f in args.topology_file]
+            modules = emit.deployment_modules(project, root, files, args.topology)
+            records = [emit.deployment_record(args.name, modules, _status(args.status), sha, source, args.platform)]
+        else:
+            records = [emit.hardware_record(args.name, _status(args.status), sha, source, args.platform)]
+    except emit.EmitError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    count = ev.write(records, args.output)
+    print(f"wrote {count} {args.what} evidence record(s) to {args.output}")
+    return EXIT_OK
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    """Run the clang-tidy plugin over the whole project and write one SARIF file, optionally with
+    another engine's findings for named rules fed in.  Exit codes: 0 ok; 3 the scan could not run."""
+    project = args.project.resolve()
+    work_dir = args.work_dir or args.output.with_name(args.output.name + ".work")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        sarif_path = ct.analyze(
+            project,
+            project,
+            work_dir,
+            clang_tidy=args.clang_tidy,
+            plugin=args.tidy_plugin,
+            compile_commands=args.compile_commands,
+            jobs=args.jobs,
+            tool_version=__version__,
+        )
+    except ct.ClangTidyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_CODEQL_UNAVAILABLE
+    sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
+    counts = _feed_in(sarif, args.feed_sarif, args.feed_rule)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
+    report = scan.markdown(sarif, counts)
+    if args.markdown is not None:
+        args.markdown.write_text(report, encoding="utf-8")
+    failed = scan.failed_units(sarif)
+    print(
+        f"wrote {args.output}: {sum(len(r.get('results') or []) for r in sarif['runs'])} result(s), "
+        f"{len(failed)} translation unit(s) not analysed"
+    )
+    return EXIT_OK
+
+
+def _feed_in(sarif: dict, files: Optional[List[Path]], rules: Optional[List[str]]) -> Dict[str, Dict[str, int]]:
+    wanted = [r for entry in rules or [] for r in entry.replace(",", " ").split()]
+    counts: Dict[str, Dict[str, int]] = {}
+    if not wanted:
+        return counts
+    for path in files or []:
+        paths = sorted(path.rglob("*.sarif")) if path.is_dir() else [path]
+        for file in paths:
+            for rule, c in scan.merge(sarif, cq.load_sarif(file), wanted).items():
+                total = counts.setdefault(rule, {scan.BOTH: 0, scan.BASE_ONLY: 0, scan.EXTRA_ONLY: 0})
+                total[scan.BOTH] += c[scan.BOTH]
+                total[scan.EXTRA_ONLY] += c[scan.EXTRA_ONLY]
+                total[scan.BASE_ONLY] = c[scan.BASE_ONLY]
+    return counts
+
+
+def cmd_merge_sarif(args: argparse.Namespace) -> int:
+    """Feed another engine's findings for named rules into a scan's SARIF file."""
+    sarif = cq.load_sarif(args.sarif)
+    counts = _feed_in(sarif, args.feed_sarif, args.feed_rule)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
+    if args.markdown is not None:
+        args.markdown.write_text(scan.markdown(sarif, counts), encoding="utf-8")
+    print(
+        f"wrote {args.output}: "
+        + (", ".join(f"{r} +{c[scan.EXTRA_ONLY]}" for r, c in counts.items()) or "nothing fed in")
+    )
+    return EXIT_OK
+
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    """Write the pull-request summary of the checklists.  Reads data only.  Exit codes: 0 ok; 2 no checklists."""
+    current = sm.load_documents(args.checklists)
+    if not current:
+        print(f"error: no checklist JSON under {args.checklists}", file=sys.stderr)
+        return EXIT_USAGE
+    problems: List[str] = []
+    found = ev.for_commit(ev.load(args.evidence or [], problems), args.sha, problems)
+    changed: List[str] = []
+    if args.changed_files is not None:
+        try:
+            changed = [line for line in args.changed_files.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except OSError as exc:
+            problems.append(f"changed files not read: {exc}")
+    sarif = None
+    if args.sarif is not None:
+        try:
+            sarif = cq.load_sarif(args.sarif)
+        except (OSError, ValueError, cq.CodeqlError) as exc:
+            problems.append(f"static analysis results not read: {str(exc)[:200]}")
+    text, facts = sm.build(
+        current,
+        sm.load_documents(args.baseline),
+        found,
+        changed,
+        sarif=sarif,
+        baseline_root=args.baseline,
+        coverage_drop=args.coverage_drop,
+        coverage_threshold=args.coverage_threshold,
+        base_ref=args.base_ref,
+        problems=problems,
+    )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(text, encoding="utf-8")
+    if args.json_output is not None:
+        args.json_output.write_text(json.dumps(facts, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"wrote {args.output}: {len(facts['changed_rows'])} changed row(s), {len(facts['no_rows'])} NO row(s), "
+        f"{len(facts['coverage_drops'])} coverage drop(s)"
+    )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fprime-auto-checklist", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -560,6 +732,83 @@ def build_parser() -> argparse.ArgumentParser:
     decide.set_defaults(func=cmd_decide)
     items = sub.add_parser("items", help="Print the checklist items and the evidence that decides each")
     items.set_defaults(func=cmd_items)
+    evidence = sub.add_parser("evidence", help="Write CI evidence records for what the calling job produced")
+    kinds = evidence.add_subparsers(dest="what", required=True)
+    for name, text in (
+        ("build", "a build: every directory compiled with -Werror (I2)"),
+        ("unit-tests", "a unit-test run: results and the leak check per module (U1, U4)"),
+        ("coverage", "the <module>/coverage/summary.json files of a coverage run (U5)"),
+        ("deployment", "a deployment build: every component the topology instantiates (C1)"),
+        ("hardware", "a run of a deployment on hardware (C2)"),
+    ):
+        kind = kinds.add_parser(name, help=text)
+        kind.add_argument("--project", type=Path, default=Path("."), help="F Prime checkout (default: .)")
+        _source_arguments(kind)
+        if name in ("build", "unit-tests"):
+            kind.add_argument("--build-cache", type=Path, required=True, help="The build cache the job built")
+        if name == "unit-tests":
+            kind.add_argument("--junit", type=Path, required=True, help="Report written by ctest --output-junit")
+        if name == "coverage":
+            kind.add_argument("--subdirectory", default="coverage")
+        if name in ("deployment", "hardware"):
+            kind.add_argument("--name", required=True, help="Deployment name; joins hardware runs to builds")
+            kind.add_argument("--platform", default="", help="Platform built for / run on")
+        if name == "deployment":
+            kind.add_argument(
+                "--root", type=Path, default=None, help="Project holding the topology (default: --project)"
+            )
+            kind.add_argument("--topology", required=True, help="Qualified topology name, e.g. Ref.Ref")
+            kind.add_argument("--topology-file", type=Path, action="append", default=[], help="File defining it")
+        if name != "coverage" and name != "unit-tests":
+            kind.add_argument("--status", default="pass", help="pass/fail, or a GitHub step outcome")
+        kind.set_defaults(func=cmd_evidence)
+
+    def feed(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument(
+            "--feed-sarif",
+            type=Path,
+            action="append",
+            default=None,
+            help="SARIF file (or directory of them) of another engine, e.g. CodeQL; repeatable",
+        )
+        parser.add_argument(
+            "--feed-rule",
+            action="append",
+            default=None,
+            help="Rule id whose findings are taken from --feed-sarif as well; repeatable",
+        )
+        parser.add_argument("--markdown", type=Path, default=None, help="Write a short report here")
+
+    scan_p = sub.add_parser("scan", help="Run the clang-tidy plugin over the whole project and write one SARIF file")
+    scan_p.add_argument("--project", type=Path, default=Path("."))
+    scan_p.add_argument("--output", "-o", type=Path, default=Path("checklist.sarif"))
+    scan_p.add_argument("--work-dir", type=Path, default=None)
+    scan_p.add_argument("--clang-tidy", default=None)
+    scan_p.add_argument("--tidy-plugin", default=None)
+    scan_p.add_argument("--compile-commands", type=Path, default=None)
+    scan_p.add_argument("--jobs", "-j", type=int, default=None)
+    feed(scan_p)
+    scan_p.set_defaults(func=cmd_scan)
+    merge = sub.add_parser("merge-sarif", help="Feed another engine's findings for named rules into a scan's SARIF")
+    merge.add_argument("--sarif", type=Path, required=True)
+    merge.add_argument("--output", "-o", type=Path, required=True)
+    feed(merge)
+    merge.set_defaults(func=cmd_merge_sarif)
+    summ = sub.add_parser("summary", help="Write the pull-request summary of the checklists from recorded data")
+    summ.add_argument("--checklists", type=Path, required=True, help="Directory of checklist JSON written by 'run'")
+    summ.add_argument("--baseline", type=Path, default=None, help="Checkout of the published record of the base branch")
+    summ.add_argument("--evidence", type=Path, action="append", default=None)
+    summ.add_argument("--sarif", type=Path, default=None, help="Whole-project scan results")
+    summ.add_argument(
+        "--changed-files", type=Path, default=None, help="File listing the paths the pull request changes"
+    )
+    summ.add_argument("--sha", default=None, help="Commit the evidence must be of")
+    summ.add_argument("--base-ref", default="")
+    summ.add_argument("--coverage-drop", type=float, default=1.0, help="Report drops larger than this many points")
+    summ.add_argument("--coverage-threshold", type=float, default=None)
+    summ.add_argument("--output", "-o", type=Path, required=True)
+    summ.add_argument("--json-output", type=Path, default=None)
+    summ.set_defaults(func=cmd_summary)
     lic = sub.add_parser("license-check", help="Report whether the CodeQL CLI terms permit analysing --project")
     lic.add_argument("--project", type=Path, default=Path("."))
     lic.add_argument("--codeql-license-ack", choices=("open-source", "ghas"), default=None)

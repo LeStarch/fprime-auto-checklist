@@ -100,6 +100,8 @@ class RunOptions:
     repo: Optional[str] = None
     sha: Optional[str] = None
     jobs: Optional[int] = None
+    #: CI evidence decides C1/C2: the built-in list of CI-built deployments is not consulted
+    ci_evidence: bool = False
 
 
 def _invoke(module, argv: List[str], records_file: Path, log: io.StringIO) -> None:
@@ -218,6 +220,8 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
     base = ["--module", module]
     jobs = ["--jobs", str(opts.jobs)] if opts.jobs else []
     projects = ["--ci-projects", str(opts.ci_projects)] if opts.ci_projects is not None else []
+    if opts.ci_evidence:
+        projects = ["--no-ci-list"]
 
     cache = _build_cache(opts.project)
     for check_id, mod in STATIC_CHECKS:

@@ -68,11 +68,15 @@ def main(argv=None) -> int:
         "--ci-projects", type=Path, default=None,
         help="Directory holding checkouts of the external projects in the list of CI-built deployments",
     )
+    parser.add_argument(
+        "--no-ci-list", action="store_true",
+        help="Do not consult the list of CI-built deployments: CI evidence records decide instead",
+    )
     args = parser.parse_args(argv)
     failures = []
     record = find_record(args.module)
     hardware, unread = [], ""
-    if record is None:
+    if record is None and not args.no_ci_list:
         # No record: a listed deployment that CI runs on hardware and that instantiates the component attests it.
         evidence = _topology.ci_evidence(None, args.module, args.ci_projects)
         hardware = evidence.hardware

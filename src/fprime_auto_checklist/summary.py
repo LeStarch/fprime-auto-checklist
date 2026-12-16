@@ -1,0 +1,267 @@
+"""The developer summary of a pull request's checklists.
+
+Reads the checklist JSON ``run`` wrote for each module at the pull request's commit, lays the CI
+evidence that has arrived over it, and reports only what the pull request should act on:
+
+1. rows that turned from YES to NO or NO to YES against the published checklist of the base branch
+   (not for a component with no published checklist);
+2. the NO rows of the components whose files the pull request changes;
+3. components whose line coverage dropped by more than the threshold.
+
+Everything read here is data: nothing from the pull request is executed, so the summary can be
+built where the comment is posted.  Text taken from the inputs is neutralised before it is written.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from . import codeql as cq
+from . import evidence as ev
+from .checklist import codeql_rule_ids
+from .checks.check_coverage_threshold import line_percent
+from .results import BY_TOOL, NO, YES, CodeqlEvidence, Finding, judge_all
+
+MARKER = "<!-- fprime-checklist-summary -->"
+MAX_ROWS = 60
+_UNSAFE = re.compile(r"[<>|`\r\n\[\]]")
+
+
+def safe(text: object, limit: int = 240) -> str:
+    """Input text as inert table-cell text: no markup, links, mentions or cell breaks."""
+    out = _UNSAFE.sub(" ", str(text)).replace("@", "@\u200b").replace("](", "] (").replace("://", ":\u200b//")
+    out = " ".join(out.split())
+    return out if len(out) <= limit else out[: limit - 1] + "\u2026"
+
+
+@dataclass
+class Row:
+    id: str
+    text: str
+    status: str
+    notes: List[str] = field(default_factory=list)
+
+
+@dataclass
+class ModuleState:
+    module: str
+    rows: Dict[str, Row]
+    commit: str = ""
+
+
+def load_documents(root: Optional[Path], name: str = "checklist.json") -> Dict[str, dict]:
+    """module path -> checklist JSON, for every ``name`` under ``root`` that ``run`` wrote."""
+    docs: Dict[str, dict] = {}
+    if root is None or not root.is_dir():
+        return docs
+    for path in sorted(root.rglob(name)):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("module"), str) and isinstance(doc.get("items"), list):
+            docs[doc["module"].strip("/")] = doc
+    return docs
+
+
+def _codeql_of(doc: dict) -> CodeqlEvidence:
+    raw = doc.get("codeql") if isinstance(doc.get("codeql"), dict) else {}
+
+    def findings(key: str) -> Dict[str, List[Finding]]:
+        out: Dict[str, List[Finding]] = {}
+        for rule, entries in (raw.get(key) or {}).items():
+            out[str(rule)] = [
+                Finding(
+                    str(rule),
+                    str(f.get("file", "")),
+                    int(f.get("line", 0) or 0),
+                    str(f.get("message", "")),
+                    f.get("reason"),
+                )
+                for f in entries
+                if isinstance(f, dict)
+            ]
+        return out
+
+    return CodeqlEvidence(
+        ran=bool(raw.get("ran")),
+        reason=str(raw.get("reason", "")),
+        tool=str(raw.get("tool", "CodeQL")),
+        findings=findings("findings"),
+        rules_run=[str(r) for r in raw.get("rules_run") or []],
+        autocode_findings=int(raw.get("autocode_findings", 0) or 0),
+        suppressed=findings("suppressed"),
+    )
+
+
+def state_of(doc: dict) -> ModuleState:
+    """The rows as recorded in a checklist JSON."""
+    rows = {}
+    for item in doc.get("items") or []:
+        if isinstance(item, dict) and "id" in item:
+            notes = [str(n) for n in item.get("notes") or []]
+            rows[str(item["id"])] = Row(str(item["id"]), str(item.get("text", "")), str(item.get("status", "")), notes)
+    return ModuleState(str(doc.get("module", "")).strip("/"), rows, str(doc.get("commit") or ""))
+
+
+def overlay(
+    doc: dict,
+    evidence: Sequence[ev.Record],
+    sarif: Optional[dict] = None,
+    *,
+    coverage_threshold: Optional[float] = None,
+) -> ModuleState:
+    """The module's rows with the CI evidence laid over the recorded checks.
+
+    Only rows the tool decided are re-judged; a row a reviewer decided or overrode stays as
+    recorded."""
+    state = state_of(doc)
+    records = copy.deepcopy(doc.get("checks")) if isinstance(doc.get("checks"), dict) else {}
+    ev.apply(records, evidence, state.module, coverage_threshold=coverage_threshold)
+    if sarif is not None:
+        codeql = cq.scope_findings(sarif, state.module, codeql_rule_ids(), tool="clang-tidy")
+    else:
+        codeql = _codeql_of(doc)
+    recorded = {str(i.get("id")): i for i in doc.get("items") or [] if isinstance(i, dict)}
+    for verdict in judge_all(records, codeql):
+        item = recorded.get(verdict.item.id)
+        if item is None or item.get("kind", BY_TOOL) != BY_TOOL or item.get("decision"):
+            continue
+        state.rows[verdict.item.id] = Row(verdict.item.id, verdict.item.text, verdict.status, list(verdict.notes))
+    return state
+
+
+def baseline_coverage(root: Optional[Path], module: str, subdirectory: str = "coverage") -> Optional[float]:
+    if root is None:
+        return None
+    try:
+        return line_percent(json.loads((root / module / subdirectory / "summary.json").read_text(encoding="utf-8")))
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def touched_modules(changed: Iterable[str], modules: Iterable[str]) -> List[str]:
+    """The modules that own a changed file (the deepest module directory holding it)."""
+    known = sorted(modules, key=len, reverse=True)
+    out = set()
+    for path in changed:
+        path = path.strip().lstrip("./")
+        for module in known:
+            if path.startswith(module + "/"):
+                out.add(module)
+                break
+    return sorted(out)
+
+
+def _why(row: Row) -> str:
+    return safe("; ".join(row.notes[:2]) or "no note")
+
+
+def _table(header: Sequence[str], rows: List[Sequence[str]]) -> List[str]:
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(r) + " |" for r in rows[:MAX_ROWS]]
+    if len(rows) > MAX_ROWS:
+        lines.append(f"\n{len(rows) - MAX_ROWS} more row(s) not shown.")
+    return lines
+
+
+def build(
+    current: Dict[str, dict],
+    baseline: Dict[str, dict],
+    evidence: Sequence[ev.Record],
+    changed_files: Sequence[str],
+    *,
+    sarif: Optional[dict] = None,
+    baseline_root: Optional[Path] = None,
+    coverage_drop: float = 1.0,
+    coverage_threshold: Optional[float] = None,
+    base_ref: str = "",
+    problems: Sequence[str] = (),
+) -> Tuple[str, dict]:
+    """(the Markdown summary, the same facts as a dict)."""
+    states = {m: overlay(doc, evidence, sarif, coverage_threshold=coverage_threshold) for m, doc in current.items()}
+    touched = touched_modules(changed_files, states)
+    changed_rows, no_rows, drops, new = [], [], [], []
+    for module, state in sorted(states.items()):
+        base = state_of(baseline[module]) if module in baseline else None
+        if base is None:
+            new.append(module)
+        for row_id, row in state.rows.items():
+            before = base.rows.get(row_id) if base is not None else None
+            turned = before is not None and {before.status, row.status} == {YES, NO}
+            if turned:
+                changed_rows.append((module, row, before.status))
+            elif row.status == NO and module in touched:
+                no_rows.append((module, row))
+    measured: Dict[str, float] = {}
+    for record in evidence:
+        if record.kind == ev.COVERAGE and record.percent is not None:
+            measured[record.module] = record.percent
+    for module, percent in sorted(measured.items()):
+        before = baseline_coverage(baseline_root, module)
+        if before is not None and before - percent > coverage_drop:
+            drops.append((module, before, percent))
+
+    kinds = sorted({r.kind for r in evidence})
+    waiting = [k for k in ev.KINDS if k not in kinds]
+    lines = [MARKER, "## Component checklist summary", ""]
+    where = f" of `{safe(base_ref)}`" if base_ref else ""
+    lines.append(
+        f"{len(states)} checklist(s) read; {len(touched)} component(s) changed by this pull request. "
+        f"Rows are compared with the published checklists{where}."
+    )
+    read = ", ".join(kinds) if kinds else "none yet"
+    lines.append(f"CI evidence read: {read}; static analysis: {'read' if sarif is not None else 'not yet'}.")
+    if waiting:
+        lines.append(f"Not yet reported (rows that need it stay UNCHECKED): {', '.join(waiting)}.")
+    lines += ["", "### Rows this pull request changes", ""]
+    if changed_rows:
+        lines += _table(
+            ("Component", "Row", "Was", "Now", "Item", "Why"),
+            [(f"`{safe(m)}`", safe(r.id), was, r.status, safe(r.text, 100), _why(r)) for m, r, was in changed_rows],
+        )
+    else:
+        lines.append("No row turned from YES to NO or from NO to YES.")
+    lines += ["", "### NO rows in the components this pull request changes", ""]
+    if no_rows:
+        lines += _table(
+            ("Component", "Row", "Item", "Why"),
+            [(f"`{safe(m)}`", safe(r.id), safe(r.text, 100), _why(r)) for m, r in no_rows],
+        )
+    elif touched:
+        lines.append("None.")
+    else:
+        lines.append("This pull request changes no component that has a checklist.")
+    lines += ["", f"### Coverage drops of more than {coverage_drop:g} point(s)", ""]
+    if drops:
+        lines += _table(
+            ("Component", "Base", "This pull request", "Change"),
+            [(f"`{safe(m)}`", f"{b:.1f}%", f"{p:.1f}%", f"{p - b:+.1f}") for m, b, p in drops],
+        )
+    elif measured:
+        lines.append("None.")
+    else:
+        lines.append("Coverage has not been reported yet.")
+    fresh = [m for m in new if m in touched]
+    if fresh:
+        lines += [
+            "",
+            "No published checklist yet (rows not compared): " + ", ".join(f"`{safe(m)}`" for m in fresh) + ".",
+        ]
+    if problems:
+        lines += ["", "<details><summary>Inputs not used</summary>", ""]
+        lines += [f"- {safe(p)}" for p in list(problems)[:20]] + ["", "</details>"]
+    facts = {
+        "modules": len(states),
+        "touched": touched,
+        "changed_rows": [{"module": m, "id": r.id, "was": was, "now": r.status} for m, r, was in changed_rows],
+        "no_rows": [{"module": m, "id": r.id} for m, r in no_rows],
+        "coverage_drops": [{"module": m, "base": b, "now": p} for m, b, p in drops],
+        "evidence_kinds": kinds,
+    }
+    return "\n".join(lines) + "\n", facts

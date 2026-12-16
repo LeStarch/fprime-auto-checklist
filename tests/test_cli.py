@@ -345,3 +345,25 @@ def test_no_git_call_bypasses_the_helper():
         if path.name != "_git.py" and ('["git"' in path.read_text() or "'git'" in path.read_text())
     ]
     assert offenders == []
+
+
+def test_run_with_evidence_decides_build_level_rows(tmp_path):
+    project, _widget = _copy_widget(tmp_path)
+    sha = "a" * 40
+    records = [
+        {"schema": 1, "kind": "leak", "status": "pass", "module": "Svc/Widget", "sha": sha, "detail": "clean"},
+        {"schema": 1, "kind": "coverage", "status": "pass", "module": "Svc/Widget", "sha": sha, "percent": 50.0},
+        {"schema": 1, "kind": "build", "status": "pass", "module": "Svc/Widget", "sha": "b" * 40},
+    ]
+    evidence = tmp_path / "ev.jsonl"
+    evidence.write_text("".join(json.dumps(r) + "\n" for r in records))
+    out = tmp_path / "r.json"
+    args = ["run", "--project", str(project), "--module", "Svc/Widget", "--skip-codeql", "--sha", sha]
+    cli.main(args + ["--evidence", str(evidence), "-o", str(tmp_path / "c.md"), "--json-output", str(out)])
+    doc = json.loads(out.read_text())
+    status = {i["id"]: i["status"] for i in doc["items"]}
+    assert status["4.4"] == "YES"  # leak record
+    assert status["4.5"] == "NO"  # 50% < 80%
+    assert status["3.2"] == "UNCHECKED"  # the build record is of another commit
+    assert status["5.2"] == "UNCHECKED"  # no deployment evidence, and the built-in list is not consulted
+    assert [r["kind"] for r in doc["evidence"]] == ["leak", "coverage"]

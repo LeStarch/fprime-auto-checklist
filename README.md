@@ -521,3 +521,71 @@ Not checked: every `.fpp` file of a checkout is read, whether or not the build
 uses it, so an instance definition in an unused file counts; the tool does not
 verify that the workflow still exists or
 passed (item 5.4 reads the CI status).
+
+## Running in CI (`--evidence`, `evidence`, `scan`, `summary`)
+
+In CI the tool does not build or test anything itself. The jobs that already build, test and run
+the code each write small **evidence records**, and the checklist is decided from them.
+
+**1. Jobs write evidence** (JSON Lines, one record per fact, appended to `--output`):
+
+```bash
+fprime-auto-checklist evidence build      --build-cache build-fprime-automatic-native -o ev/build.jsonl
+fprime-auto-checklist evidence unit-tests --build-cache build-fprime-automatic-native-ut \
+                                          --junit ctest-results.xml -o ev/ut.jsonl
+fprime-auto-checklist evidence coverage   -o ev/coverage.jsonl
+fprime-auto-checklist evidence deployment --name Ref --topology Ref.Ref \
+                                          --topology-file TestDeploymentsProject/Ref/Top/topology.fpp -o ev/ref.jsonl
+fprime-auto-checklist evidence hardware   --name LedBlinker --platform raspberrypi --status success -o ev/hw.jsonl
+```
+
+| Record | Decides | Passes when |
+|---|---|---|
+| `build` | 3.2 (I2) | the directory was compiled with `-Werror` and the build succeeded |
+| `unit-test` | 4.1 (U1) | every test the directory registered ran and is in the job's CTest report |
+| `leak` | 4.4 (U4) | those tests passed, built with AddressSanitizer, on Linux, with leak detection on |
+| `coverage` | 4.5 (U5) | line coverage meets `--coverage-threshold` (the job only measures) |
+| `deployment` | 5.2 (C1) | a built topology instantiates the component, directly or through subtopologies |
+| `hardware` | 5.3 (C2) | a deployment of that name that instantiates the component ran on hardware |
+
+Each record carries the commit and the workflow, job and run that wrote it; the checklist row
+quotes them.
+
+**2. The checklist reads them:** `run --evidence ev/ --sha <commit>`.
+
+- A check with no record stays UNCHECKED. Missing evidence is never a YES.
+- Records of another commit are not used.
+- Human evidence is kept. `docs/hardware-run.md`, `decide` decisions, overrides and audits
+  (`--previous`) work as without `--evidence`. When a local result and CI disagree the row is NO
+  and quotes both.
+- With `--evidence`, the built-in list of CI-built deployments is not consulted for 5.2/5.3: only
+  a deployment that was built (and run) by a job counts. Without `--evidence` nothing changes.
+
+**3. Static analysis for the whole project:** `scan` runs the clang-tidy plugin once over every
+translation unit and writes one SARIF file, which `run --sarif` and `summary --sarif` scope to each
+module. A component with a translation unit the scan could not parse is UNCHECKED on the analysis
+rows, not YES.
+
+Where CodeQL also runs, its findings can be fed in for a named list of rules, those where it is
+known to see more than clang-tidy:
+
+```bash
+fprime-auto-checklist scan -o checklist.sarif --markdown scan.md \
+    --feed-sarif codeql-results/ --feed-rule cpp/fprime/jpl-c/no-boolean-side-effects
+```
+
+A finding both engines report appears once; each result of a fed rule is marked
+`properties.engines`: `both`, `clang-tidy-only` or `codeql-only`. `merge-sarif` does the same for
+a scan that already ran.
+
+**4. Pull requests get a summary, the nightly gets the record.** `summary` reads the checklist
+JSON of every module plus the evidence and writes a Markdown report with only:
+
+- rows that turned YES to NO or NO to YES against the published checklists of the base branch
+  (`--baseline`; not for a component that has none);
+- NO rows of the components whose files the pull request changes (`--changed-files`);
+- components whose line coverage dropped by more than `--coverage-drop` points (default 1).
+
+`summary` executes nothing from the pull request: it only reads JSON, so it can run in the
+privileged job that posts the comment. The nightly run-for-record runs `run --previous
+docs/checklist.md --evidence ...` per module and publishes the result.

@@ -796,6 +796,7 @@ def to_sarif(
                             {
                                 "level": "warning",
                                 "descriptor": {"id": "translation-unit-failed"},
+                                "properties": {"uri": _rel(Path(f), project)},
                                 "message": {
                                     "text": f"{_rel(Path(f), project)} was not analyzed completely (clang-tidy could "
                                     "not parse it, or its included files could not be listed); findings may be missing"

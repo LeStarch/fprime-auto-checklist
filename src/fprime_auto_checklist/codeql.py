@@ -203,6 +203,17 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
                     else:
                         findings.setdefault(rule, []).append(Finding(rule, uri, line, text))
                 break
+    from .scan import failed_units  # the scan's record of what it could not analyse
+
+    unread = [u for u in failed_units(sarif) if u.startswith(module_prefix) or "/" + module_prefix in u]
+    if unread:
+        more = f" (+{len(unread) - 1} more)" if len(unread) > 1 else ""
+        return CodeqlEvidence(
+            ran=False,
+            tool=tool,
+            reason=f"{unread[0]}{more} could not be analysed, so findings may be missing",
+            rules_run=sorted(set(rules_run)),
+        )
     for rule in rules:
         findings.setdefault(rule, [])
     return CodeqlEvidence(
