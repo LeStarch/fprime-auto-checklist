@@ -241,8 +241,11 @@ def run_checks(opts: RunOptions, work_dir: Path, log: io.StringIO) -> Dict[str, 
                 "module": module,
                 "status": "skip",
                 "failures": [],
+                # no model: the item does not apply; otherwise the check did not run
                 "detail": "no build cache with locs.fpp under the project (run fprime-util generate) "
-                "or fpp-depend missing",
+                "or fpp-depend missing"
+                if load_module_model(opts.module).fpp_files
+                else "declares no FPP model",
             },
         )
     else:

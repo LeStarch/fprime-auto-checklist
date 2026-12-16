@@ -480,3 +480,51 @@ def test_summary_writes_no_input_string_as_markup():
     assert "<" not in body.replace(sm.MARKER, "") and "](" not in body and "@nasa" not in body and "://" not in body
     assert not [line for line in body.splitlines() if line.startswith("## approved")]
     assert {r["now"] for r in facts["changed_rows"]} <= {"YES", "NO", "N/A", "REVIEW", "UNCHECKED", "missing"}
+
+
+def test_autocode_records_decide_fpp_generation(tmp_path):
+    from fprime_auto_checklist import emit
+    from fprime_auto_checklist.results import NA
+
+    project, cache = tmp_path / "fprime", tmp_path / "fprime" / "build-fprime-automatic-native"
+    for module, fpp in (("Svc/Foo", "Foo.fpp"), ("Svc/Foo/test/ut", "T.fpp"), ("Svc/NoModel", None)):
+        (project / module).mkdir(parents=True)
+        if fpp:
+            (project / module / fpp).write_text("module Svc {}\n", encoding="utf-8")
+        (cache / "F-Prime" / module).mkdir(parents=True)
+        (cache / "F-Prime" / module / "XComponentAc.cpp").write_text("", encoding="utf-8")
+    (cache / "F-Prime" / "Svc" / "Gone").mkdir(parents=True)
+    (cache / "F-Prime" / "Svc" / "Gone" / "GoneAc.cpp").write_text("", encoding="utf-8")
+    found = emit.autocode_records(project, cache, "pass", SHA, SRC)
+    # only source directories that hold FPP are credited
+    assert [r.module for r in found] == ["Svc/Foo", "Svc/Foo/test/ut"]
+    assert emit.autocode_records(project, cache, "fail", SHA, SRC) == []  # a failed build proves nothing
+
+    no_cache = "no build cache with locs.fpp under the project (run fprime-util generate) or fpp-depend missing"
+    records = {"D6": skip("D6", no_cache)}
+    assert status_of(records, "2.17") == UNCHECKED
+    ev.apply(records, found, "Svc/Foo")
+    assert status_of(records, "2.17") == YES
+    # the auto-code of a module's tests, or of another module, says nothing about it
+    for module in ("Svc", "Svc/Bar"):
+        records = {"D6": skip("D6", no_cache)}
+        ev.apply(records, found, module)
+        assert status_of(records, "2.17") == UNCHECKED
+    assert status_of({"D6": skip("D6", "declares no FPP model")}, "2.17") == NA
+    # a local fpp-check failure is not cured by the CI build
+    records = {"D6": {"id": "D6", "status": "fail", "failures": ["fpp-check failed"], "detail": ""}}
+    ev.apply(records, found, "Svc/Foo")
+    assert status_of(records, "2.17") == NO
+
+
+def test_expected_deployments_decide_built_into_a_deployment():
+    ref = rec(ev.DEPLOYMENT, module="", deployment="Ref", platform="Linux", modules=["Svc/Bar"])
+    records = {"C1": skip("C1")}
+    ev.apply(records, [ref], "Svc/Foo", expected=["Ref", "Examples"])
+    assert status_of(records, "5.2") == UNCHECKED and "Examples" in records["C1"]["detail"]
+    examples = rec(ev.DEPLOYMENT, "fail", module="", deployment="Examples", modules=["Svc/Baz"])
+    ev.apply(records, [ref, examples], "Svc/Foo", expected=["Ref", "Examples"])
+    assert status_of(records, "5.2") == NO
+    records = {"C1": skip("C1")}
+    ev.apply(records, [ref, examples], "Svc/Bar", expected=["Ref", "Examples"])
+    assert status_of(records, "5.2") == YES

@@ -21,7 +21,7 @@ from .checks.check_leaks import (
     leaks_in,
     unrunnable,
 )
-from .evidence import BUILD, COVERAGE, DEPLOYMENT, HARDWARE, LEAK, UNIT_TEST, Record
+from .evidence import AUTOCODE, BUILD, COVERAGE, DEPLOYMENT, HARDWARE, LEAK, UNIT_TEST, Record
 
 # CTest properties under which a passing test is not proof that the executable ran clean.
 _HIDES_LEAKS = (
@@ -94,6 +94,28 @@ def build_records(project: Path, cache: Path, status: str, sha: str, source: Dic
         strict[directory] = strict.get(directory, True) and ok
     detail = f"built with -Werror in {cache.name}" if status == "pass" else f"build of {cache.name} failed"
     return [Record(BUILD, status, d, detail, sha, source) for d, ok in sorted(strict.items()) if ok]
+
+
+def autocode_records(project: Path, cache: Path, status: str, sha: str, source: Dict[str, str]) -> List[Record]:
+    """One record per module directory whose FPP model the build turned into auto-code: the
+    ``*Ac.cpp`` files the build cache holds for it.  Only a build that succeeded says so (it
+    compiled them); a failed build writes none, and the row stays undecided."""
+    if status != "pass":
+        return []
+    project, cache = project.resolve(), cache.resolve()
+    generated: Dict[str, int] = {}
+    for path in sorted(cache.rglob("*Ac.cpp")):
+        parts = path.parent.relative_to(cache).parts
+        # The cache mirrors the source tree below one directory per project (e.g. F-Prime/Svc/X).
+        for start in (1, 0):
+            rel = Path(*parts[start:]) if len(parts) > start else None
+            if rel is not None and _rel(project / rel, project) and any((project / rel).glob("*.fpp")):
+                generated[rel.as_posix()] = generated.get(rel.as_posix(), 0) + 1
+                break
+    return [
+        Record(AUTOCODE, "pass", d, f"{n} auto-coded source file(s) generated and built in {cache.name}", sha, source)
+        for d, n in sorted(generated.items())
+    ]
 
 
 def _junit(report: Path) -> Dict[str, Tuple[bool, str]]:

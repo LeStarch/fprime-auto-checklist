@@ -2,7 +2,7 @@
 
 A job that builds, tests or runs the code writes one record per fact (``emit_*`` below, the
 ``evidence`` sub-commands); ``run --evidence`` and ``summary`` read them back and decide the
-build-level checks (I2, U1, U4, U5, C1, C2) from them instead of repeating the work.  A record::
+build-level checks (D6, I2, U1, U4, U5, C1, C2) from them instead of repeating the work.  A record::
 
     {"schema": 1, "kind": "leak", "module": "Svc/CmdDispatcher", "status": "pass",
      "detail": "...", "sha": "<commit>", "source": {"workflow": ..., "job": ..., "run_url": ...}}
@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 SCHEMA = 1
-BUILD, UNIT_TEST, LEAK, COVERAGE, DEPLOYMENT, HARDWARE = (
+AUTOCODE, BUILD, UNIT_TEST, LEAK, COVERAGE, DEPLOYMENT, HARDWARE = (
+    "autocode",
     "build",
     "unit-test",
     "leak",
@@ -35,8 +36,9 @@ BUILD, UNIT_TEST, LEAK, COVERAGE, DEPLOYMENT, HARDWARE = (
     "hardware",
 )
 #: evidence kind -> the check it decides
-KINDS = {BUILD: "I2", UNIT_TEST: "U1", LEAK: "U4", COVERAGE: "U5", DEPLOYMENT: "C1", HARDWARE: "C2"}
+KINDS = {AUTOCODE: "D6", BUILD: "I2", UNIT_TEST: "U1", LEAK: "U4", COVERAGE: "U5", DEPLOYMENT: "C1", HARDWARE: "C2"}
 _NAMES = {
+    "D6": ("FPP compiles and generates auto-code", "design"),
     "I2": ("Compiles without warnings", "implementation"),
     "U1": ("Unit-test results published", "unit-testing"),
     "U4": ("Unit tests pass a memory leak check", "unit-testing"),
@@ -273,6 +275,7 @@ def apply(
     coverage_threshold: Optional[float] = None,
     is_module: Optional[Callable[[str], bool]] = None,
     complete: bool = False,
+    expected: Sequence[str] = (),
 ) -> List[Record]:
     """Decide the build-level checks of ``module`` in ``records`` (in place) from ``evidence``.
 
@@ -281,13 +284,17 @@ def apply(
     failure fails, and a local failure stands with the CI pass quoted beside it.  The one local
     failure CI answers is C2's "nothing recorded".  With deployment evidence present, a module no
     built deployment instantiates fails C1 only when ``complete`` says every deployment job has
-    reported (the run-for-record); until then it stays undecided."""
+    reported (the run-for-record); until then it stays undecided.  ``expected`` names the
+    deployments the run-for-record must have: all reported means ``complete``, and one missing
+    leaves C1 undecided, naming it."""
     used: List[Record] = []
     matched = _matching(evidence, module, is_module)
     threshold = DEFAULT_COVERAGE_THRESHOLD if coverage_threshold is None else coverage_threshold
     if "U5" in matched:
         matched["U5"] = _coverage(matched["U5"], threshold)
-    deployments = sorted({r.deployment for r in evidence if r.kind == DEPLOYMENT and r.modules}) if complete else []
+    reported = sorted({r.deployment for r in evidence if r.kind == DEPLOYMENT and r.modules})
+    missing = sorted(set(expected) - set(reported))
+    deployments = reported if (complete or expected) and not missing else []
     for check_id in KINDS.values():
         found = matched.get(check_id, [])
         local = records.get(check_id)
@@ -308,6 +315,11 @@ def apply(
                     ],
                     "detail": "",
                 }
+            elif check_id == "C1" and missing and isinstance(local, dict) and local.get("status") == "skip":
+                local["detail"] = (
+                    f"not done yet: no deployment CI built instantiates the component, but {len(missing)} expected "
+                    f"deployment build(s) did not report: {', '.join(missing)}"
+                )
             continue
         used.extend(found)
         failed = [r for r in found if r.status == "fail"]

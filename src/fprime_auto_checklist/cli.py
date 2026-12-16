@@ -83,6 +83,14 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         help="Every deployment job of the commit has reported (the run-for-record): a component that no "
         "deployment in --evidence instantiates is then NO for 5.2 instead of UNCHECKED",
     )
+    build.add_argument(
+        "--evidence-deployment",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="A deployment the run-for-record must have a build record of (repeatable).  When every one named "
+        "has reported, 5.2 is decided as with --evidence-complete; while one is missing it stays UNCHECKED",
+    )
     build.add_argument("--jobs", "-j", type=int, default=None, help="Parallel build jobs")
     build.add_argument("--coverage-threshold", type=float, default=None, help="Line coverage percent required by U5")
     parser.add_argument(
@@ -313,6 +321,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             coverage_threshold=args.coverage_threshold,
             is_module=lambda path: _registers_module(project / path),
             complete=args.evidence_complete,
+            expected=args.evidence_deployment,
         )
         log.write(f"evidence: {len(found)} record(s) read, {len(used_evidence)} concern {module_rel}\n")
         for problem in problems:
@@ -607,6 +616,7 @@ def cmd_evidence(args: argparse.Namespace) -> int:
             raise emit.EmitError("--platform is required for a hardware run")
         if args.what == "build":
             records = emit.build_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
+            records += emit.autocode_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
         elif args.what == "unit-tests":
             records = emit.unit_test_records(project, args.build_cache.resolve(), args.junit, sha, source)
         elif args.what == "coverage":

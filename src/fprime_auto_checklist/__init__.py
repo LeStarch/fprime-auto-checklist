@@ -1,3 +1,3 @@
 """Pre-fill the F Prime Component Development Checklist from CodeQL and script evidence."""
 
-__version__ = "0.3.3"
+__version__ = "0.4.0"

@@ -542,6 +542,7 @@ fprime-auto-checklist evidence hardware   --name LedBlinker --platform raspberry
 | Record | Decides | Passes when |
 |---|---|---|
 | `build` | 3.2 (I2) | every unit of the directory was compiled with warnings on (`-Wall`/`-Wextra`) and `-Werror`, with no `-w` or `-Wno-error`, and the build succeeded |
+| `autocode` | 2.17 (D6) | the build succeeded and its cache holds auto-coded sources (`*Ac.cpp`) generated from the directory's FPP; written by `evidence build` |
 | `unit-test` | 4.1 (U1) | every test the directory registered ran and is in the job's CTest report |
 | `leak` | 4.4 (U4) | those tests passed, built with AddressSanitizer, on Linux, registered without arguments or result-changing CTest properties, with no `ASAN_OPTIONS`/`LSAN_OPTIONS` set in the job; a LeakSanitizer report in any test's output fails it |
 | `coverage` | 4.5 (U5) | line coverage meets `--coverage-threshold` (the job only measures) |
@@ -563,6 +564,8 @@ never speaks for its parent.
 - Only records of exactly that commit are used.
 - 5.2 turns NO for a component no deployment instantiates only with `--evidence-complete` (the
   run-for-record, when every deployment job has reported); until then it stays UNCHECKED.
+  `--evidence-deployment NAME` (repeatable) is the safer form: 5.2 is decided only when every
+  named deployment has reported, and a missing one is named in the row.
 - Human evidence is kept. `docs/hardware-run.md`, `decide` decisions, overrides and audits
   (`--previous`) work as without `--evidence`. When a local result and CI disagree the row is NO
   and quotes both.
