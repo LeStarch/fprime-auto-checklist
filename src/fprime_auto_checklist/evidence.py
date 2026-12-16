@@ -36,9 +36,9 @@ BUILD, UNIT_TEST, LEAK, COVERAGE, DEPLOYMENT, HARDWARE = (
 KINDS = {BUILD: "I2", UNIT_TEST: "U1", LEAK: "U4", COVERAGE: "U5", DEPLOYMENT: "C1", HARDWARE: "C2"}
 _NAMES = {
     "I2": ("Compiles without warnings", "implementation"),
-    "U1": ("Unit-test results published", "unit-test"),
-    "U4": ("Unit tests pass a memory leak check", "unit-test"),
-    "U5": ("Sufficient code coverage", "unit-test"),
+    "U1": ("Unit-test results published", "unit-testing"),
+    "U4": ("Unit tests pass a memory leak check", "unit-testing"),
+    "U5": ("Sufficient code coverage", "unit-testing"),
     "C1": ("Topology instantiation and compile", "close-out"),
     "C2": ("Hardware run record", "close-out"),
 }

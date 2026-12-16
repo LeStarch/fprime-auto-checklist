@@ -205,7 +205,8 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
                 break
     from .scan import failed_units  # the scan's record of what it could not analyse
 
-    unread = [u for u in failed_units(sarif) if u.startswith(module_prefix) or "/" + module_prefix in u]
+    # Autocode is set aside from the findings, so an autocoded unit that did not parse loses nothing.
+    unread = [u for u in failed_units(sarif) if u.startswith(module_prefix) and not _BUILD_DIR.search(u)]
     if unread:
         more = f" (+{len(unread) - 1} more)" if len(unread) > 1 else ""
         return CodeqlEvidence(

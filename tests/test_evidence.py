@@ -171,7 +171,7 @@ def test_a_module_with_a_unit_the_scan_could_not_read_is_unchecked():
 
     doc = sarif(failed=["Svc/Foo/Foo.cpp", "build-fprime-automatic-native/F-Prime/Svc/Bar/BarAc.cpp"])
     assert not cq.scope_findings(doc, "Svc/Foo", ["cpp/fprime/a"]).ran
-    assert not cq.scope_findings(doc, "Svc/Bar", ["cpp/fprime/a"]).ran
+    assert cq.scope_findings(doc, "Svc/Bar", ["cpp/fprime/a"]).ran  # only its autocode failed to parse
     assert cq.scope_findings(doc, "Svc/Fo", ["cpp/fprime/a"]).ran
 
 
