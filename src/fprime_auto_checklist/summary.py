@@ -38,6 +38,9 @@ _UNSAFE = re.compile(r"[<>|`\r\n\[\]\\*_~$!&]")
 _LINKS = re.compile(r"(#|GH-|www\.|\b[0-9a-f]{7,64}\b)", re.IGNORECASE)
 _ZWSP = "\u200b"
 
+# Rows a pull request does not report: "CI passes" is what the pull request page itself shows.
+SELF_EVIDENT = frozenset({"5.5"})
+
 
 def _defuse(match: "re.Match[str]") -> str:
     text = match.group(0)
@@ -244,6 +247,8 @@ def build(
         if base is None:
             new.append(module)
         for row_id, row in state.rows.items():
+            if row_id in SELF_EVIDENT:
+                continue
             before = base.rows.get(row_id) if base is not None else None
             # Any row that stops being YES is a loss, whatever it became; a gain is NO turning YES.
             turned = before is not None and before.status != row.status
@@ -254,7 +259,7 @@ def build(
                 no_rows.append((module, row))
         if base is not None:
             for row_id, before in base.rows.items():
-                if before.status == YES and row_id not in state.rows:
+                if before.status == YES and row_id not in state.rows and row_id not in SELF_EVIDENT:
                     changed_rows.append((module, Row(row_id, before.text, "missing", ["row is no longer filled"]), YES))
     measured: Dict[str, float] = {}
     for record in evidence:
@@ -291,7 +296,7 @@ def build(
     read = ", ".join(kinds) if kinds else "none yet"
     lines.append(f"CI evidence read: {read}; static analysis: {'read' if sarif is not None else 'not yet'}.")
     if waiting:
-        lines.append(f"Not yet reported (rows that need it stay UNCHECKED): {', '.join(waiting)}.")
+        lines.append(f"Not reported by this pull request's CI (rows that need it are UNCHECKED): {', '.join(waiting)}.")
     lines += ["", "### Rows this pull request changes", ""]
     if changed_rows:
         lines += _table(

@@ -426,6 +426,15 @@ def test_summary_reports_every_row_that_stops_being_yes():
     }
 
 
+def test_summary_leaves_out_ci_passes_which_the_pull_request_page_shows():
+    base = {"Svc/Foo": _doc("Svc/Foo", {"5.5": "YES", "5.2": "YES"})}
+    now = {"Svc/Foo": _doc("Svc/Foo", {"5.5": "UNCHECKED", "5.2": "UNCHECKED"})}
+    _, facts = sm.build(now, base, [], ["Svc/Foo/Foo.cpp"])
+    assert [(r["id"], r["now"]) for r in facts["changed_rows"]] == [("5.2", "UNCHECKED")]
+    _, facts = sm.build({"Svc/Foo": _doc("Svc/Foo", {"5.2": "YES"})}, base, [], [])
+    assert facts["changed_rows"] == []
+
+
 def test_summary_survives_a_malformed_checklist_and_stays_postable():
     docs = {f"Svc/{'M' * 150}{n}": _doc(f"Svc/{'M' * 150}{n}", {"1.1": "NO"}) for n in range(3000)}
     docs["Svc/Bad"] = {"module": "Svc/Bad", "items": [{"id": "1.1", "notes": 5}], "checks": {"U4": "x"}, "codeql": 5}
