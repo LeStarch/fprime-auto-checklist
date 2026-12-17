@@ -848,3 +848,51 @@ def test_union_keeps_each_scan_coverage_and_drops_a_finding_already_held(tmp_pat
     # a scan that cannot be read fails the union: it is not left out
     paths[1].write_text("[]", encoding="utf-8")
     assert cli.main(["union-sarif", "--sarif", str(paths[0]), "--sarif", str(paths[1]), "-o", str(out)]) == 2
+
+
+def test_union_does_not_let_a_suppressed_or_unreadable_result_stand_for_an_open_one():
+    from fprime_auto_checklist import codeql as cq
+
+    units = {"analysedUnits": ["Svc/Foo/a.cpp"]}
+    mark = [{"kind": "inSource", "justification": "why"}]
+    hidden = _sarif([_result(line=5, suppressions=mark)], properties=units)
+    shown = _sarif([_result(line=5)], properties=units)
+    for order in ([hidden, shown], [shown, hidden]):
+        evidence = cq.scope_findings(scan.union(order), "Svc/Foo", ["r"])
+        assert [f.line for f in evidence.findings["r"]] == [5] and len(evidence.suppressed["r"]) == 1
+    # a result the readers do not count (path not as scanned, rule by index) does not stand for one they do
+    absolute = _sarif([_result(uri="file:///w/Svc/Foo/a.cpp", line=5)], properties=units)
+    by_index = _result(line=5)
+    del by_index["ruleId"]
+    by_index["ruleIndex"] = 0
+    for first in (absolute, _sarif([by_index], properties=units)):
+        assert [f.line for f in cq.scope_findings(scan.union([first, shown]), "Svc/Foo", ["r"]).findings["r"]] == [5]
+
+
+def test_union_refuses_a_scan_that_does_not_say_what_it_analysed(tmp_path):
+    from fprime_auto_checklist import cli
+
+    good = _sarif([], properties={"analysedUnits": ["Svc/Foo/a.cpp"]})
+    for bad in ({}, {"runs": []}, _sarif([])):
+        with pytest.raises(ValueError):
+            scan.union([good, bad])
+    paths = [tmp_path / "a.sarif", tmp_path / "b.sarif"]
+    paths[0].write_text(json.dumps(good), encoding="utf-8")
+    paths[1].write_text(json.dumps({"runs": [{"tool": {"extensions": 3}}]}), encoding="utf-8")
+    assert cli.main(["union-sarif", "--sarif", str(paths[0]), "--sarif", str(paths[1]), "-o", str(tmp_path / "o")]) == 2
+    assert not (tmp_path / "o").exists()
+
+
+def test_union_drops_an_unused_suppression_report_where_another_platform_uses_it():
+    units = {"analysedUnits": ["Svc/Foo/a.cpp"]}
+    rules = ("r", "cpp/fprime/suppression-format")
+    mark = [{"kind": "inSource", "justification": "why"}]
+    linux = _sarif([_result(line=5, suppressions=mark)], rules=rules, properties=units)
+    unused = _result(rule="cpp/fprime/suppression-format", line=4, text="Unused suppression: NOLINTNEXTLINE(x) but ...")
+    elsewhere = _result(
+        rule="cpp/fprime/suppression-format", line=20, text="Unused suppression: NOLINTNEXTLINE(x) but ..."
+    )
+    macos = _sarif([unused, elsewhere], rules=rules, properties=units)
+    for order in ([linux, macos], [macos, linux]):
+        kept = [r for run in scan.union(order)["runs"] for r in run["results"]]
+        assert sorted(r["locations"][0]["physicalLocation"]["region"]["startLine"] for r in kept) == [5, 20]

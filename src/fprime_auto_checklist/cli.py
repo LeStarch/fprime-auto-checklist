@@ -729,7 +729,7 @@ def cmd_union_sarif(args: argparse.Namespace) -> int:
     """Join the scans of one checkout made on several platforms.  Exit codes: 0 ok; 2 a file is not usable."""
     try:
         joined = scan.union([cq.load_sarif(path) for path in args.sarif])
-    except (OSError, ValueError, cq.CodeqlError) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, cq.CodeqlError) as exc:
         # No partial union: a scan left out would read as a platform with nothing to report.
         print(f"error: {str(exc)[:200]}", file=sys.stderr)
         return EXIT_USAGE

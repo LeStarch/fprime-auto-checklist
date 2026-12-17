@@ -184,13 +184,18 @@ def merge(base: dict, extra: dict, rules: Sequence[str]) -> Dict[str, Dict[str, 
 def union(scans: Sequence[dict]) -> dict:
     """One SARIF document holding the runs of all ``scans`` (the same checkout scanned on several
     platforms).  A finding of any scan is kept; one a previous scan already holds (same rule, file
-    and line) is dropped.  Each run keeps its own record of what it analysed and what it could
-    not, so the readers see every scan's coverage: what one platform does not build is covered by
+    and line, both open or both suppressed) is dropped.  Each run keeps its own record of what it
+    analysed and what it could not, so the readers see every scan's coverage: what one platform does not build is covered by
     the scan that builds it, and a unit that failed in any scan stays failed."""
     out: dict = {}
-    seen: Set[Tuple[str, str, int]] = set()
+    seen: Set[Tuple[str, str, int, bool]] = set()
     for scan in scans:
         scan = copy.deepcopy(well_formed(scan))
+        if not any(
+            isinstance((run.get("properties") or {}).get("analysedUnits"), list) for run in scan.get("runs") or []
+        ):
+            # Joined as it is, it would read as a platform with nothing to report.
+            raise ValueError("a scan does not say what it analysed")
         if not out:
             out = {k: v for k, v in scan.items() if k != "runs"}
             out["runs"] = []
@@ -200,17 +205,51 @@ def union(scans: Sequence[dict]) -> dict:
             for result in run.get("results") or []:
                 locations = result.get("locations") if isinstance(result, dict) else None
                 physical = (locations[0].get("physicalLocation") or {}) if locations else {}
-                uri = _uri(str((physical.get("artifactLocation") or {}).get("uri") or ""), roots)
+                raw = str((physical.get("artifactLocation") or {}).get("uri") or "")
+                uri = _uri(raw, roots)
                 line = (physical.get("region") or {}).get("startLine") or 0
-                key = (_rule(result, run), uri, line if isinstance(line, int) else 0)
-                if uri and key in seen:
+                # A suppressed result does not stand for an open one on its line.
+                suppressed = bool(result.get("suppressions")) if isinstance(result, dict) else False
+                key = (_rule(result, run), uri, line if isinstance(line, int) else 0, suppressed)
+                # Only a result written as the readers count it (rule named, path as scanned) stands for another.
+                plain = isinstance(result, dict) and bool(result.get("ruleId")) and bool(uri) and raw == uri
+                if plain and key in seen:
                     continue
-                here.add(key)
+                if plain:
+                    here.add(key)
                 kept.append(result)
             seen |= here
             run["results"] = kept
             out["runs"].append(run)
+    _drop_suppressions_used_elsewhere(out.get("runs") or [])
     return out or {"version": "2.1.0", "runs": []}
+
+
+_UNUSED_SUPPRESSION_RULE = "cpp/fprime/suppression-format"
+
+
+def _drop_suppressions_used_elsewhere(runs: List[dict]) -> None:
+    """A suppression one platform needs is reported unused by a platform with no finding there:
+    drop that report where any scan holds a suppressed result on the line below it."""
+
+    def place(result: dict) -> Tuple[str, int]:
+        locations = result.get("locations") or [{}]
+        physical = locations[0].get("physicalLocation") or {}
+        line = (physical.get("region") or {}).get("startLine")
+        return str((physical.get("artifactLocation") or {}).get("uri") or ""), line if isinstance(line, int) else 0
+
+    used = {place(r) for run in runs for r in run.get("results") or [] if isinstance(r, dict) and r.get("suppressions")}
+    for run in runs:
+        run["results"] = [
+            r
+            for r in run.get("results") or []
+            if not (
+                isinstance(r, dict)
+                and r.get("ruleId") == _UNUSED_SUPPRESSION_RULE
+                and str((r.get("message") or {}).get("text") or "").startswith("Unused suppression")
+                and (place(r)[0], place(r)[1] + 1) in used
+            )
+        ]
 
 
 def failed_units(sarif: dict) -> List[str]:

@@ -309,7 +309,7 @@ def _own_stdlib_arguments(clang_tidy: str) -> List[str]:
     if sys.platform != "darwin":
         return []
     resolved = shutil.which(clang_tidy) or clang_tidy
-    for path in (Path(resolved), Path(os.path.realpath(resolved))):
+    for path in (Path(os.path.realpath(resolved)), Path(resolved)):
         headers = path.parent.parent / "include" / "c++" / "v1"
         if headers.is_dir():
             return ["--extra-arg-before=-nostdinc++", f"--extra-arg-before=-isystem{headers}"]
