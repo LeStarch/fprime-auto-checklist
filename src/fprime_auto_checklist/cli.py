@@ -34,6 +34,7 @@ from .stages import (
 )
 
 EXIT_OK, EXIT_ITEMS_FAILED, EXIT_USAGE, EXIT_CODEQL_UNAVAILABLE = 0, 1, 2, 3
+EXIT_DIFFERS = 4  # summary --expect-no-change: a row differs from the published record
 
 
 def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
@@ -853,7 +854,8 @@ def cmd_union_sarif(args: argparse.Namespace) -> int:
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
-    """Write the pull-request summary of the checklists.  Reads data only.  Exit codes: 0 ok; 2 no checklists."""
+    """Write the pull-request summary of the checklists.  Reads data only.  Exit codes: 0 ok; 2 no
+    checklists; 4 a row differs from the baseline (with --expect-no-change)."""
     current = sm.load_documents(args.checklists)
     if not current:
         print(f"error: no checklist JSON under {args.checklists}", file=sys.stderr)
@@ -893,6 +895,20 @@ def cmd_summary(args: argparse.Namespace) -> int:
         f"wrote {args.output}: {len(facts['changed_rows'])} changed row(s), {len(facts['no_rows'])} NO row(s), "
         f"{len(facts['coverage_drops'])} coverage drop(s)"
     )
+    # Rows that differ from the record where the changed files cannot reach: the record and this
+    # summary judged the same commit's evidence differently, or the record is of another commit.
+    unrelated = facts["unrelated_rows"]
+    for row in unrelated[:50]:
+        print(
+            f"::warning::checklist row {row['id']} of {row['module']} is {row['now']} here and {row['was']} in the "
+            "published record, and the changed files do not reach it"
+        )
+    if args.expect_no_change and (unrelated or facts["changed_rows"]):
+        print(
+            f"error: {len(unrelated) + len(facts['changed_rows'])} row(s) differ from the published record",
+            file=sys.stderr,
+        )
+        return EXIT_DIFFERS
     return EXIT_OK
 
 
@@ -1009,6 +1025,12 @@ def build_parser() -> argparse.ArgumentParser:
     summ.add_argument("--base-ref", default="")
     summ.add_argument("--coverage-drop", type=float, default=1.0, help="Report drops larger than this many points")
     summ.add_argument("--coverage-threshold", type=float, default=None)
+    summ.add_argument(
+        "--expect-no-change",
+        action="store_true",
+        help="Exit 4 if any row differs from --baseline: the check that the record of a commit and "
+        "the pull-request summary of the same commit's evidence decide the rows alike",
+    )
     summ.add_argument("--output", "-o", type=Path, required=True)
     summ.add_argument("--json-output", type=Path, default=None)
     summ.set_defaults(func=cmd_summary)

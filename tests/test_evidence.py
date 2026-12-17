@@ -212,7 +212,9 @@ def test_summary_reports_changed_rows_touched_no_rows_and_coverage_drops(tmp_pat
     (base / "Svc/Foo/coverage/summary.json").write_text(
         json.dumps({"line_total": 100, "line_covered": 90, "line_percent": 90.0})
     )
-    (tmp_path / "ev.jsonl").write_text(json.dumps(rec(ev.COVERAGE, percent=88.5).to_json()) + "\n")
+    # Foo is built with Bar, so a change in Bar reaches Foo's rows and coverage.
+    found = [rec(ev.COVERAGE, percent=88.5), rec(ev.DEPENDENCIES, modules=["Svc/Bar"])]
+    (tmp_path / "ev.jsonl").write_text("".join(json.dumps(r.to_json()) + "\n" for r in found))
     (tmp_path / "changed.txt").write_text("Svc/Bar/Bar.cpp\ndocs/x.md\n")
     out = tmp_path / "s.md"
     rc = main(
@@ -417,7 +419,7 @@ def _doc(module, rows, commit=SHA):
 def test_summary_reports_every_row_that_stops_being_yes():
     base = {"Svc/Foo": _doc("Svc/Foo", {"1.1": "YES", "1.2": "YES", "1.3": "YES", "1.4": "NO", "1.5": "REVIEW"})}
     now = {"Svc/Foo": _doc("Svc/Foo", {"1.1": "UNCHECKED", "1.2": "REVIEW", "1.4": "YES", "1.5": "NO"})}
-    _, facts = sm.build(now, base, [], [])
+    _, facts = sm.build(now, base, [], ["Svc/Foo/Foo.cpp"])
     assert {(r["id"], r["now"]) for r in facts["changed_rows"]} == {
         ("1.1", "UNCHECKED"),
         ("1.2", "REVIEW"),
@@ -456,7 +458,7 @@ def test_summary_coverage_takes_the_lowest_figure_of_the_component(tmp_path):
     (tmp_path / "Svc/Foo/coverage/summary.json").write_text(json.dumps(summary))
     now = {"Svc/Foo": _doc("Svc/Foo", {"1.1": "YES"})}
     evidence = [rec(ev.COVERAGE, percent=50.0, module="Svc/Foo/test/ut"), rec(ev.COVERAGE, percent=95.0)]
-    _, facts = sm.build(now, {}, evidence, [], baseline_root=tmp_path)
+    _, facts = sm.build(now, {}, evidence, ["Svc/Foo/Foo.cpp"], baseline_root=tmp_path)
     assert facts["coverage_drops"] == [{"module": "Svc/Foo", "base": 95.0, "now": 50.0}]
     other = [ev.Record(ev.COVERAGE, "pass", "Svc/Foo", sha="f" * 40, percent=10.0)]
     _, facts = sm.build(now, {}, other, [], baseline_root=tmp_path)  # of another commit: not compared
@@ -514,11 +516,25 @@ def test_autocode_records_decide_fpp_generation(tmp_path):
     assert status_of(records, "2.17") == UNCHECKED
     ev.apply(records, found, "Svc/Foo")
     assert status_of(records, "2.17") == YES
-    # the auto-code of a module's tests, or of another module, says nothing about it
+    # the auto-code of a module's tests, or of another module, says nothing about it: once a build
+    # has reported, a model none reported is NO, for the record and for a pull request alike,
+    # whatever the run that filled the checklist saw
     for module in ("Svc", "Svc/Bar"):
-        records = {"D6": skip("D6", no_cache)}
-        ev.apply(records, found, module)
-        assert status_of(records, "2.17") == UNCHECKED
+        for local in (skip("D6", no_cache), {"id": "D6", "status": "pass", "failures": [], "detail": "1 FPP"}):
+            records = {"D6": local}
+            ev.apply(records, found, module)
+            assert status_of(records, "2.17") == NO
+    records = {"D6": skip("D6", no_cache)}
+    ev.apply(records, [rec(ev.BUILD)], "Svc/Bar")  # no build has reported auto-code yet
+    assert status_of(records, "2.17") == UNCHECKED
+    # a source directory below the module that is not a module of its own speaks for it
+    nested = [rec(ev.AUTOCODE, module="Svc/Bar/Models")]
+    records = {"D6": skip("D6", no_cache)}
+    ev.apply(records, nested, "Svc/Bar", is_module=lambda p: p == "Svc/Bar")
+    assert status_of(records, "2.17") == YES
+    records = {"D6": skip("D6", no_cache)}
+    ev.apply(records, nested, "Svc/Bar", is_module=lambda p: p in ("Svc/Bar", "Svc/Bar/Models"))
+    assert status_of(records, "2.17") == NO
     assert status_of({"D6": skip("D6", "declares no FPP model")}, "2.17") == NA
     # the run-for-record: an FPP model no build reported auto-code for is NO; no model stays N/A
     records = {"D6": skip("D6", no_cache)}
@@ -1014,3 +1030,60 @@ def test_static_analysis_row_is_not_a_pass_for_a_module_the_scan_read_nothing_of
     assert row(failed, unbuilt) == NO  # a finding in the module still counts
     # evidence that says nothing of the module's units leaves the check's verdict
     assert row(clean, CodeqlEvidence(ran=False, reason="--skip-codeql given")) == YES
+
+
+# --- a pull request's summary shows what the pull request can change, and decides like the record --
+
+
+def test_autocode_records_credit_a_model_that_generates_no_sources(tmp_path):
+    from fprime_auto_checklist import emit
+
+    project, cache = tmp_path / "fprime", tmp_path / "fprime" / "build-fprime-automatic-native"
+    for module, listed in (("Fw/Fpy", "x.fpp"), ("Fw/Empty", "")):
+        (project / module).mkdir(parents=True)
+        (project / module / "T.fpp").write_text("module Fw { type T }\n", encoding="utf-8")
+        (cache / "F-Prime" / module).mkdir(parents=True)
+        (cache / "F-Prime" / module / "fpp-source-list").write_text(listed, encoding="utf-8")
+    assert [r.module for r in emit.autocode_records(project, cache, "pass", SHA, SRC)] == ["Fw/Fpy"]
+
+
+def test_summary_lists_only_rows_the_changed_files_can_reach():
+    names = ("Svc/Foo", "Svc/Bar", "Svc/Far")
+    base = {m: _doc(m, {"1.1": "YES", "1.4": "NO"}) for m in names}
+    now = {m: _doc(m, {"1.1": "NO", "1.4": "YES"}) for m in names}
+    uses = [rec(ev.DEPENDENCIES, module="Svc/Bar", modules=["Svc/Foo"]), rec(ev.DEPENDENCIES, module="Svc/Far")]
+    text, facts = sm.build(now, base, uses, ["Svc/Foo/Foo.cpp", "docs/a.md", "README.md"], sha=SHA)
+    assert {r["module"] for r in facts["changed_rows"]} == {"Svc/Foo", "Svc/Bar"}  # Bar is built with Foo
+    assert {r["module"] for r in facts["unrelated_rows"]} == {"Svc/Far"}
+    assert "Svc/Far" not in text
+    # a changed file no module owns (build system, CI) reaches every module
+    _, facts = sm.build(now, base, uses, ["cmake/API.cmake"], sha=SHA)
+    assert {r["module"] for r in facts["changed_rows"]} == set(names) and facts["unrelated_rows"] == []
+    # documentation alone reaches none
+    _, facts = sm.build(now, base, uses, ["docs/a.md"], sha=SHA)
+    assert facts["changed_rows"] == [] and len(facts["unrelated_rows"]) == 6
+
+
+def test_summary_decides_static_analysis_from_the_scan_it_is_given():
+    def sarif(uri):
+        result = {"ruleId": "r", "level": "warning", "message": {"text": "m"}}
+        result["locations"] = [{"physicalLocation": {"artifactLocation": {"uri": uri}, "region": {"startLine": 3}}}]
+        return {"runs": [{"tool": {"driver": {"name": "clang-tidy", "rules": []}}, "results": [result]}]}
+
+    passed = {"id": "I4", "status": "pass", "failures": [], "detail": "0 finding(s) in module; threshold medium"}
+    doc = checklist_doc("Svc/Foo", {}, checks={"I4": passed})
+    # the run that filled the checklist read one platform's scan; the joined scan holds a finding
+    assert sm.overlay(doc, [], sarif("Svc/Foo/Foo.cpp")).rows["3.37"].status == NO
+    assert sm.overlay(doc, [], sarif("Svc/Bar/Bar.cpp")).rows["3.37"].status != NO
+    assert sm.overlay(doc, [], None).rows["3.37"].status == "YES"
+
+
+def test_summary_can_require_that_nothing_differs_from_the_record(tmp_path):
+    cur, base = tmp_path / "cur", tmp_path / "base"
+    write_docs(cur, [_doc("Svc/Foo", {"1.4": "YES"})])
+    write_docs(base, [_doc("Svc/Foo", {"1.4": "YES"})])
+    args = ["summary", "--checklists", str(cur), "--baseline", str(base), "--sha", SHA, "-o", str(tmp_path / "s.md")]
+    assert main([*args, "--expect-no-change"]) == 0
+    write_docs(base, [_doc("Svc/Foo", {"1.4": "NO"})])
+    assert main(args) == 0
+    assert main([*args, "--expect-no-change"]) == 4

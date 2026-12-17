@@ -25,6 +25,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from . import codeql as cq
 from . import evidence as ev
 from .checklist import codeql_rule_ids
+from .checks import check_static_analysis
 from .checks.check_coverage_threshold import line_percent
 from .results import BY_TOOL, NA, NO, REVIEW, UNCHECKED, YES, CodeqlEvidence, Finding, judge_all
 
@@ -161,6 +162,15 @@ def overlay(
     evidence = ev.for_commit(evidence, state.commit or fallback_sha)
     ev.apply(records, evidence, state.module, coverage_threshold=coverage_threshold, is_module=is_module)
     if sarif is not None:
+        # The scan of this commit decides the static-analysis check too: the run that filled the
+        # checklist may have read one platform's scan, the record reads them all.
+        failures, detail = check_static_analysis.judge([sarif], state.module)
+        records["I4"] = {
+            **(records.get("I4") or {"id": "I4", "name": "Passes static analysis", "category": "implementation"}),
+            "status": "fail" if failures else "pass",
+            "failures": failures,
+            "detail": detail,
+        }
         codeql = cq.scope_findings(sarif, state.module, codeql_rule_ids(), tool="clang-tidy")
         if codeql.unbuilt:  # why the module has no unit is the checklist run's finding: it saw the sources
             codeql.not_applicable = _codeql_of(doc).not_applicable
@@ -197,6 +207,24 @@ def touched_modules(changed: Iterable[str], modules: Iterable[str]) -> List[str]
                 out.add(module)
                 break
     return sorted(out)
+
+
+def reach(touched: Sequence[str], changed: Iterable[str], modules: Iterable[str], evidence: Sequence[ev.Record]) -> set:
+    """The modules whose rows the changed files can change: the modules that own one, and the
+    modules the build links one of those into (the dependency records name what each links).
+    A changed file no module owns (build system, configuration, CI) can reach every module."""
+    modules = set(modules)
+    for line in changed:
+        path = _plain_path(line.strip())
+        if path is None or path.startswith("docs/") or path.endswith(".md"):
+            continue  # documentation is not built into a module
+        if not any(path.startswith(m + "/") for m in modules):
+            return modules
+    within = set(touched)
+    for record in evidence:
+        if record.kind in (ev.DEPENDENCIES, ev.UT_DEPENDENCIES) and within.intersection(record.modules):
+            within.update(m for m in modules if ev.owner(record.module, m, record.kind, lambda p: p in modules))
+    return within
 
 
 def _why(row: Row) -> str:
@@ -247,7 +275,8 @@ def build(
         except (TypeError, ValueError, AttributeError, KeyError, RecursionError) as error:
             problems.append(f"checklist of {m} not read: {type(error).__name__}")
     touched = touched_modules(changed_files, states)
-    changed_rows, no_rows, drops, new = [], [], [], []
+    within = reach(touched, changed_files, states, ev.for_commit(evidence, sha) if sha else evidence)
+    changed_rows, unrelated_rows, no_rows, drops, new = [], [], [], [], []
     for module, state in sorted(states.items()):
         base = state_of(baseline[module]) if module in baseline else None
         if base is None:
@@ -260,13 +289,15 @@ def build(
             turned = before is not None and before.status != row.status
             turned = turned and (before.status == YES or (before.status == NO and row.status == YES))
             if turned:
-                changed_rows.append((module, row, before.status))
+                # A row of a module the changed files cannot reach did not turn because of them.
+                (changed_rows if module in within else unrelated_rows).append((module, row, before.status))
             elif row.status == NO and module in touched:
                 no_rows.append((module, row))
         if base is not None:
             for row_id, before in base.rows.items():
                 if before.status == YES and row_id not in state.rows and row_id not in SELF_EVIDENT:
-                    changed_rows.append((module, Row(row_id, before.text, "missing", ["row is no longer filled"]), YES))
+                    gone = (module, Row(row_id, before.text, "missing", ["row is no longer filled"]), YES)
+                    (changed_rows if module in within else unrelated_rows).append(gone)
     measured: Dict[str, float] = {}
     for record in evidence:
         if record.kind != ev.COVERAGE or record.percent is None:
@@ -283,7 +314,7 @@ def build(
         if module not in measured:
             if any(r.kind == ev.COVERAGE for r in evidence) and module in touched:
                 lost.append(module)
-        elif before - measured[module] > coverage_drop:
+        elif before - measured[module] > coverage_drop and module in within:
             drops.append((module, before, measured[module]))
 
     commits = {ev.full_sha(state.commit) for state in states.values()}
@@ -296,8 +327,9 @@ def build(
     lines = [MARKER, "## Component checklist summary", ""]
     where = f" of `{safe(base_ref)}`" if base_ref else ""
     lines.append(
-        f"{len(states)} checklist(s) read; {len(touched)} component(s) changed by this pull request. "
-        f"Rows are compared with the published checklists{where}."
+        f"{len(states)} checklist(s) read; {len(touched)} component(s) changed by this pull request"
+        f"{'' if len(within) <= len(touched) else f', {len(within) - len(touched)} more built with them'}. "
+        f"Rows are compared with the published checklists{where}, for those components only."
     )
     read = ", ".join(kinds) if kinds else "none yet"
     lines.append(f"CI evidence read: {read}; static analysis: {'read' if sarif is not None else 'not yet'}.")
@@ -346,6 +378,7 @@ def build(
         "modules": len(states),
         "touched": touched,
         "changed_rows": [{"module": m, "id": r.id, "was": was, "now": r.status} for m, r, was in changed_rows],
+        "unrelated_rows": [{"module": m, "id": r.id, "was": was, "now": r.status} for m, r, was in unrelated_rows],
         "no_rows": [{"module": m, "id": r.id} for m, r in no_rows],
         "coverage_drops": [{"module": m, "base": b, "now": p} for m, b, p in drops],
         "evidence_kinds": kinds,

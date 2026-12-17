@@ -110,9 +110,10 @@ def build_records(project: Path, cache: Path, status: str, sha: str, source: Dic
 
 
 def autocode_records(project: Path, cache: Path, status: str, sha: str, source: Dict[str, str]) -> List[Record]:
-    """One record per module directory whose FPP model the build turned into auto-code: the
-    ``*Ac.cpp`` files the build cache holds for it.  Only a build that succeeded says so (it
-    compiled them); a failed build writes none, and the row stays undecided."""
+    """One record per module directory whose FPP model the build compiled: the directories the
+    build cache holds an FPP source list for (a model of types alone generates no ``*Ac.cpp``),
+    with the ``*Ac.cpp`` files it generated.  Only a build that succeeded says so (it compiled
+    them); a failed build writes none, and the row stays undecided."""
     if status != "pass":
         return []
     project, cache = project.resolve(), cache.resolve()
@@ -120,16 +121,36 @@ def autocode_records(project: Path, cache: Path, status: str, sha: str, source: 
     # The cache mirrors the source tree: the framework below one directory (F-Prime/Svc/X), the
     # project that owns the cache (its parent directory) directly or below one of its own.
     roots = [project, cache.parent]
-    for path in sorted(cache.rglob("*Ac.cpp")):
+
+    def directory_of(path: Path) -> Optional[str]:
         parts = path.parent.relative_to(cache).parts
-        candidates = [root.joinpath(*parts[start:]) for start in (1, 0) for root in roots if len(parts) > start]
-        for directory in candidates:
+        for directory in (root.joinpath(*parts[start:]) for start in (1, 0) for root in roots if len(parts) > start):
             rel = _rel(directory, project)
             if rel is not None and any(directory.glob("*.fpp")):
-                generated[rel] = generated.get(rel, 0) + 1
-                break
+                return rel
+        return None
+
+    for path in sorted(cache.rglob("fpp-source-list")):
+        try:
+            listed = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        rel = directory_of(path) if listed else None
+        if rel is not None:
+            generated.setdefault(rel, 0)
+    for path in sorted(cache.rglob("*Ac.cpp")):
+        rel = directory_of(path)
+        if rel is not None:
+            generated[rel] = generated.get(rel, 0) + 1
     return [
-        Record(AUTOCODE, "pass", d, f"{n} auto-coded source file(s) generated and built in {cache.name}", sha, source)
+        Record(
+            AUTOCODE,
+            "pass",
+            d,
+            f"FPP model compiled, {n} auto-coded source file(s) generated and built in {cache.name}",
+            sha,
+            source,
+        )
         for d, n in sorted(generated.items())
     ]
 
@@ -197,6 +218,26 @@ def dependency_records(
         )
         return []
     built = _built_directories(project, cache)
+    context = check_include_dependencies.load_build_context(cache, project)
+    names: Dict[str, str] = {}  # target name -> module directory, named from each CMake project root
+    for directory in built:
+        for root in context.roots or [project]:
+            try:
+                names["_".join((project / directory).resolve().relative_to(root.resolve()).parts)] = directory
+            except ValueError:
+                continue
+
+    def uses(module_dir: Path) -> List[str]:
+        """The module directories the build links into this one, transitively: a change in any of
+        them can change what CI finds here."""
+        try:
+            linked = check_include_dependencies.linked_by_cmake(context, module_dir)
+        except Exception as error:  # noqa: BLE001 -- the list is advisory; the check's answer stands without it
+            print(f"evidence: the modules linked by {module_dir} were not read: {error!r}", file=sys.stderr)
+            return []
+        own = _rel(module_dir, project)
+        return sorted({names[t] for t in linked if t in names} - {own})
+
     records: List[Record] = []
     with tempfile.TemporaryDirectory() as work:
         for cmake in sorted(project.rglob("CMakeLists.txt")):
@@ -228,7 +269,11 @@ def dependency_records(
                 continue
             failures = [str(f)[:2000] for f in result.get("failures") or []][:50]
             detail = f"{result.get('detail') or 'checked'}, with the build cache {cache.name}"
-            records.append(Record(kind, status, directory, detail[:2000], sha, source, failures=failures))
+            records.append(
+                Record(
+                    kind, status, directory, detail[:2000], sha, source, failures=failures, modules=uses(cmake.parent)
+                )
+            )
     return records
 
 
