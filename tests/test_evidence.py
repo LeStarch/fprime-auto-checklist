@@ -939,7 +939,7 @@ def test_a_module_built_only_for_tests_is_not_applicable(tmp_path):
     guarded = "if (BUILD_TESTING)\n  register_fprime_module(SOURCES ${CMAKE_CURRENT_LIST_DIR}/Helper.cpp)\nendif()\n"
     ut = "register_fprime_ut(SOURCES main.cpp)\n"
     assert "BUILD_TESTING" in reason(module(guarded), tmp_path)
-    assert "BUILD_TESTING" in reason(module("set(X 1)\n" + guarded + ut), tmp_path)
+    assert "BUILD_TESTING" in reason(module('set(X "a # b :)")\n' + guarded + ut), tmp_path)
     nested = "if(BUILD_TESTING)\n if(A)\n  add_library(H Helper.cpp)\n endif()\nendif()\n"
     assert "BUILD_TESTING" in reason(module(nested), tmp_path)
     assert "test code" in reason(module("register_fprime_module()\n", files=("test/ut/main.cpp",)), tmp_path)
@@ -961,12 +961,23 @@ def test_a_module_built_only_for_tests_is_not_applicable(tmp_path):
         "if(BUILD_TESTING)\n if(A)\n endif()\nelse()\n add_library(F Helper.cpp)\nendif()\n" + ut,
         "if(BUILD_TESTING AND X)\n register_fprime_module(SOURCES Helper.cpp)\nendif()\n",
         "if(BUILD_TESTING)\n register_fprime_module(SOURCES Helper.cpp\n",
+        "#[[\nif(BUILD_TESTING)\n]]\nregister_fprime_module(SOURCES Helper.cpp)\n#[[\nendif()\n]]\n" + ut,
+        'set(D "x#y")\nadd_library(M Helper.cpp)\nmessage(STATUS "ok :)")\n' + ut,
+        'set(O "(")\nadd_library(M Helper.cpp)\nset(C ")")\n' + ut,
+        "set(O [[(]])\nadd_library(M Helper.cpp)\nset(C [[)]])\n" + ut,
+        "register_fprime_ut(SOURCES test/ut/main.cpp Helper.cpp HEADERS Helper.hpp)\n",
+        "if(BUILD_TESTING)\n foreach(X A)\n  register_fprime_module(SOURCES Helper.cpp)\n endforeach()\nendif()\n",
+        "if(BUILD_TESTING)\n register_fprime_module(SOURCES ${SRC})\nendif()\n",
     ):
         assert reason(module(cmake), tmp_path) == "", cmake
     assert reason(module(guarded + ut, files=flight), tmp_path) == ""  # sources no guarded command names
     assert reason(module(ut, files=("Flight.hpp",)), tmp_path) == ""
     assert reason(module(guarded, files=("Helper.cpp", "Flight.tpp")), tmp_path) == ""
     assert reason(module(guarded, files=()), tmp_path) == ""
+    # A name is a path: a test file of the same name, or a source elsewhere of the same stem, names nothing
+    same = "if(BUILD_TESTING)\n register_fprime_module(SOURCES test/ut/Queue.cpp)\nendif()\n"
+    assert reason(module(same, files=("Queue.hpp", "test/ut/Queue.cpp")), tmp_path) == ""
+    assert reason(module(same, files=("impl/Queue.cpp", "test/ut/Queue.cpp")), tmp_path) == ""
     # A ``test`` directory above the module says nothing about the module
     assert reason(module("register_fprime_module(SOURCES Helper.cpp)\n", name="test/Deployment/Comp"), tmp_path) == ""
     assert reason(tmp_path / "missing", tmp_path) == ""

@@ -74,6 +74,10 @@ class ClangTidyError(RuntimeError):
     """The clang-tidy backend could not run."""
 
 
+class NoTranslationUnits(ClangTidyError):
+    """The build holds no translation unit of the module."""
+
+
 @dataclass(frozen=True)
 class Rule:
     id: str
@@ -887,7 +891,9 @@ def _clang_beside(clang_tidy: str) -> Optional[str]:
 
 
 _COVERED_SUFFIXES = SOURCE_SUFFIXES + (".hpp", ".h", ".hh", ".hxx", ".inc", ".ipp", ".tpp")
-_SKIPPED_DIR = re.compile(r"(^|/)(build-fprime-[^/]*|build-artifacts|\.[^/]+|fprime-venv|venv|node_modules)(/|$)")
+_SKIPPED_DIR = re.compile(
+    r"(^|/)(build-fprime-[^/]*|build-artifacts|\.[^/]+|[^/]+\.work|fprime-venv|venv|node_modules)(/|$)"
+)
 
 
 def _header_coverage(
@@ -1058,7 +1064,7 @@ def analyze(
     compdb = find_compile_commands(project, compile_commands)
     sources = module_sources(compdb, module)
     if not sources:
-        raise ClangTidyError(f"no translation units of {module} in {compdb}; build the module first")
+        raise NoTranslationUnits(f"no translation units of {module} in {compdb}; build the module first")
     rule_list = rules()
     module_abs = module.resolve()
     header_filter = "^" + re.escape(str(module_abs)) + "/"

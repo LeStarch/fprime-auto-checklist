@@ -179,28 +179,51 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     q.add_argument("--codeql-threads", type=int, default=0, help="Threads for the analysis (0 = all cores)")
 
 
-_CMAKE_COMMENT = re.compile(r"#.*")
 _CMAKE_COMMAND = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+_CMAKE_HERE = re.compile(r"^\$\{CMAKE_CURRENT_(LIST|SOURCE)_DIR\}/")
 #: Commands that build nothing, so they may stand outside the BUILD_TESTING block
 _CMAKE_INERT = {"set", "message", "restrict_platforms", "cmake_minimum_required", "include_guard"}
 _CMAKE_REGISTRATION = re.compile(r"^(register_fprime_\w+|add_library|add_executable)$")
 
 
-def _cmake_commands(text: str) -> Optional[List[Tuple[str, str]]]:
-    """The commands of a CMakeLists.txt in order as (lower-case name, arguments); None when unbalanced."""
-    commands, at = [], 0
+def _cmake_commands(text: str) -> Optional[List[Tuple[str, List[str]]]]:
+    """The commands of a CMakeLists.txt in order as (lower-case name, arguments).
+
+    None for a file this does not read with certainty: a bracket argument or bracket
+    comment, an unclosed string or parenthesis, a parenthesis inside the arguments."""
+    plain, strings, at = [], [], 0
+    while at < len(text):  # comments go, each string becomes a placeholder word
+        char = text[at]
+        if char == "[" and re.match(r"\[=*\[", text[at:]):
+            return None
+        if char == "#":
+            if re.match(r"#\[=*\[", text[at:]):
+                return None
+            end = text.find("\n", at)
+            at = len(text) if end < 0 else end
+        elif char == '"':
+            end = at + 1
+            while end < len(text) and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            if end >= len(text):
+                return None
+            plain.append(f" \x00{len(strings)}\x00 ")
+            strings.append(text[at + 1 : end])
+            at = end + 1
+        else:
+            plain.append(char)
+            at += 1
+    text, commands, at = "".join(plain), [], 0
     while True:
         match = _CMAKE_COMMAND.search(text, at)
         if match is None:
-            return commands
-        depth, end = 1, match.end()
-        while depth and end < len(text):
-            depth += {"(": 1, ")": -1}.get(text[end], 0)
-            end += 1
-        if depth:
+            return commands if "(" not in text[at:] and ")" not in text[at:] else None
+        end = text.find(")", match.end())
+        if end < 0 or "(" in text[match.end() : end] or ")" in text[at : match.start()]:
             return None
-        commands.append((match.group(1).lower(), text[match.end() : end - 1]))
-        at = end
+        words = [strings[int(w[1:-1])] if w.startswith("\x00") else w for w in text[match.end() : end].split()]
+        commands.append((match.group(1).lower(), words))
+        at = end + 1
 
 
 def test_only_reason(module: Path, project: Path) -> str:
@@ -208,9 +231,10 @@ def test_only_reason(module: Path, project: Path) -> str:
 
     The analysis leaves test code out.  A module is test code when every C or C++ file of
     it is under a ``test`` directory of the module, or when its CMakeLists.txt builds
-    something only where BUILD_TESTING is set (or as a unit test) and names every other
-    source there.  Anything else in the file (a command this does not know, an ``else``,
-    a ``return``, a source no guarded command names) says nothing: the module is not excused.
+    something only inside ``if(BUILD_TESTING)`` and names there, or in a unit test, every
+    file that is not under ``test`` (a header may instead sit beside a source so named).  Anything else
+    in the file (a command this does not know, an ``else``, a ``return``, a file no guarded
+    command names, a unit test alone) says nothing: the module is not excused.
     """
     try:
         files = [p for p in module.rglob("*") if p.name.endswith(ct._COVERED_SUFFIXES) and p.is_file()]
@@ -222,34 +246,35 @@ def test_only_reason(module: Path, project: Path) -> str:
     if not flight:
         return "every source of the module is test code"
     try:
-        text = _CMAKE_COMMENT.sub("", (module / "CMakeLists.txt").read_text(encoding="utf-8"))
+        commands = _cmake_commands((module / "CMakeLists.txt").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return ""
-    commands = _cmake_commands(text)
     if commands is None:
         return ""
     guards: List[bool] = []  # one per open if(): whether it is a plain if(BUILD_TESTING)
-    named, registered = "", False
-    for name, arguments in commands:
+    named, registered = set(), False
+    for name, words in commands:
         if name == "if":
-            guards.append(arguments.strip() == "BUILD_TESTING")
+            guards.append(words == ["BUILD_TESTING"])
         elif name == "endif":
             if not guards:
                 return ""
             guards.pop()
-        elif name in ("else", "elseif", "return", "include", "add_subdirectory", "add_fprime_subdirectory"):
-            return ""
-        elif any(guards) or name == "register_fprime_ut":
-            named += arguments + "\n"
-            registered = registered or bool(_CMAKE_REGISTRATION.match(name))
-        elif name not in _CMAKE_INERT:
+        elif name == "register_fprime_ut" or (any(guards) and (name == "set" or _CMAKE_REGISTRATION.match(name))):
+            registered = registered or (any(guards) and name != "set")
+            named |= {
+                os.path.normpath(module / _CMAKE_HERE.sub("", word))
+                for word in words
+                if "$" not in _CMAKE_HERE.sub("", word)
+            }
+        elif any(guards) or name not in _CMAKE_INERT:
             return ""
     if guards or not registered:
         return ""
-    stems = {Path(word).stem for word in re.findall(r"[\w.+-]+\.\w+", named) if word.endswith(ct.SOURCE_SUFFIXES)}
-    names = set(re.findall(r"[\w.+-]+\.\w+", named))
-    if any(p.name not in names and (p.suffix in ct.SOURCE_SUFFIXES or p.stem not in stems) for p in flight):
-        return ""
+    for path in flight:
+        beside = [path.with_suffix(suffix) for suffix in ct.SOURCE_SUFFIXES if path.suffix not in ct.SOURCE_SUFFIXES]
+        if not any(os.path.normpath(candidate) in named for candidate in [path] + beside):
+            return ""
     return "the module is built only for unit tests (BUILD_TESTING)"
 
 
@@ -286,7 +311,8 @@ def _analysis_phase(
             )
         except ct.ClangTidyError as exc:
             log.write(f"clang-tidy: {exc}\n")
-            return CodeqlEvidence(ran=False, tool="clang-tidy", reason=str(exc)), None
+            unbuilt = isinstance(exc, ct.NoTranslationUnits)
+            return CodeqlEvidence(ran=False, tool="clang-tidy", reason=str(exc), unbuilt=unbuilt), None
         return cq.scope_findings(cq.load_sarif(sarif), module_rel, rules, tool="clang-tidy"), sarif
     if sarif is None:
         decision = cq.license_gate(project, args.codeql_license_ack)
