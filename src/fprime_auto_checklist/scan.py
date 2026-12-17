@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import posixpath
+import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 BOTH, BASE_ONLY, EXTRA_ONLY = "both", "clang-tidy-only", "codeql-only"
@@ -179,6 +180,95 @@ def merge(base: dict, extra: dict, rules: Sequence[str]) -> Dict[str, Dict[str, 
             known.add(key[0])
             driver.setdefault("rules", []).append({"id": key[0], "shortDescription": {"text": key[0]}})
     return counts
+
+
+def union(scans: Sequence[dict]) -> dict:
+    """One SARIF document holding the runs of all ``scans`` (the same checkout scanned on several
+    platforms).  A finding of any scan is kept; one a previous scan already holds (same rule, file
+    and line, and if suppressed the same check) is dropped.  Each run keeps its own record of what it
+    analysed and what it could not, so the readers see every scan's coverage: what one platform does
+    not build is covered by the scan that builds it, and a unit that failed in any scan stays failed."""
+    out: dict = {}
+    seen: Set[Tuple[str, str, int, str]] = set()
+    for scan in scans:
+        scan = copy.deepcopy(well_formed(scan))
+        if not any(
+            isinstance((run.get("properties") or {}).get("analysedUnits"), list) for run in scan.get("runs") or []
+        ):
+            # Joined as it is, it would read as a platform with nothing to report.
+            raise ValueError("a scan does not say what it analysed")
+        if not out:
+            out = {k: v for k, v in scan.items() if k != "runs"}
+            out["runs"] = []
+        out["runs"].extend(scan.get("runs") or [])
+    if out:
+        # First, so that a report dropped here is not the one kept for its line.
+        _drop_suppressions_used_elsewhere(out["runs"])
+        for run in out["runs"]:
+            roots = _roots(run)
+            kept, here = [], set()
+            for result in run.get("results") or []:
+                locations = result.get("locations") if isinstance(result, dict) else None
+                physical = (locations[0].get("physicalLocation") or {}) if locations else {}
+                raw = str((physical.get("artifactLocation") or {}).get("uri") or "")
+                uri = _uri(raw, roots)
+                line = (physical.get("region") or {}).get("startLine") or 0
+                # A suppressed result stands only for one suppressed for the same check: it does not hide an
+                # open one, and each check records the use of a suppression.
+                check = ""
+                if isinstance(result, dict) and result.get("suppressions"):
+                    properties = result.get("properties")
+                    check = "suppressed:" + str(
+                        (properties if isinstance(properties, dict) else {}).get("clangTidyCheck")
+                    )
+                key = (_rule(result, run), uri, line if isinstance(line, int) else 0, check)
+                # Only a result written as the readers count it (rule named, path as scanned) stands for another.
+                plain = isinstance(result, dict) and bool(result.get("ruleId")) and bool(uri) and raw == uri
+                if plain and key in seen:
+                    continue
+                if plain:
+                    here.add(key)
+                kept.append(result)
+            seen |= here
+            run["results"] = kept
+    return out or {"version": "2.1.0", "runs": []}
+
+
+_UNUSED_SUPPRESSION_RULE = "cpp/fprime/suppression-format"
+# The report of clang_tidy.apply_suppressions for a suppression nothing needed; group 1 is the check it names.
+_UNUSED_SUPPRESSION = re.compile(r"Unused suppression: NOLINTNEXTLINE\(([^()]+)\) ")
+
+
+def _drop_suppressions_used_elsewhere(runs: List[dict]) -> None:
+    """A suppression one platform needs is reported unused by a platform with no finding there:
+    drop that report where another scan holds a result of the named check, suppressed, on the line
+    below it."""
+
+    def place(result: dict) -> Tuple[str, int]:
+        locations = result.get("locations") or [{}]
+        physical = (locations[0] if isinstance(locations[0], dict) else {}).get("physicalLocation") or {}
+        line = (physical.get("region") or {}).get("startLine")
+        return str((physical.get("artifactLocation") or {}).get("uri") or ""), line if isinstance(line, int) else 0
+
+    used: Dict[Tuple[str, int, str], Set[int]] = {}
+    for index, run in enumerate(runs):
+        for result in run.get("results") or []:
+            if isinstance(result, dict) and result.get("suppressions"):
+                check = str((result.get("properties") or {}).get("clangTidyCheck") or "")
+                if check:
+                    used.setdefault((*place(result), check), set()).add(index)
+
+    def used_elsewhere(result: object, index: int) -> bool:
+        if not isinstance(result, dict) or result.get("ruleId") != _UNUSED_SUPPRESSION_RULE:
+            return False
+        named = _UNUSED_SUPPRESSION.match(str((result.get("message") or {}).get("text") or ""))
+        if not named:
+            return False
+        uri, line = place(result)
+        return bool(used.get((uri, line + 1, named.group(1)), set()) - {index})
+
+    for index, run in enumerate(runs):
+        run["results"] = [r for r in run.get("results") or [] if not used_elsewhere(r, index)]
 
 
 def failed_units(sarif: dict) -> List[str]:

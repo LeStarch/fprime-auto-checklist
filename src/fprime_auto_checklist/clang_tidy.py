@@ -253,6 +253,8 @@ def run(
     except (OSError, ValueError, KeyError, TypeError):
         pass
 
+    own_stdlib = _own_stdlib_arguments(clang_tidy)
+
     def one(source: Path):
         cmd = [
             clang_tidy,
@@ -266,6 +268,7 @@ def run(
         ]
         if overlay is not None:
             cmd.append(f"--vfsoverlay={overlay}")
+        cmd.extend(own_stdlib)
         cmd.append(str(source))
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         return source, cmd, proc
@@ -277,7 +280,8 @@ def run(
     with log.open("w", encoding="utf-8") as fh:
         for source, cmd, proc in results:
             fh.write("$ " + " ".join(cmd) + f"\n[exit {proc.returncode}]\n{proc.stdout}\n{proc.stderr}\n")
-            if proc.returncode not in (0, 1) or "error:" in proc.stderr:
+            # A compiler error is printed with the findings, and exits 1 as they do.
+            if proc.returncode not in (0, 1) or "error:" in proc.stderr or _COMPILER_ERROR in proc.stdout:
                 failed.append(source)
             for d in parse_diagnostics(proc.stdout):
                 # clang-tidy prints a path relative to the compile command's directory as given there
@@ -291,6 +295,25 @@ def run(
     if failures is not None:
         failures.extend(failed)
     return diags
+
+
+_COMPILER_ERROR = "[clang-diagnostic-error]"
+
+
+def _own_stdlib_arguments(clang_tidy: str) -> List[str]:
+    """On macOS, the arguments that make clang-tidy read the libc++ installed with it.
+
+    The compile commands name the SDK, whose libc++ is written for the compiler of that SDK; an
+    older clang-tidy cannot parse it.  The libc++ of its own LLVM, where one is installed, it can.
+    """
+    if sys.platform != "darwin":
+        return []
+    resolved = shutil.which(clang_tidy) or clang_tidy
+    for path in (Path(os.path.realpath(resolved)), Path(resolved)):
+        headers = path.parent.parent / "include" / "c++" / "v1"
+        if headers.is_dir():
+            return ["--extra-arg-before=-nostdinc++", f"--extra-arg-before=-isystem{headers}"]
+    return []
 
 
 def _module_files(module: Path) -> List[Path]:

@@ -725,6 +725,21 @@ def cmd_merge_sarif(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_union_sarif(args: argparse.Namespace) -> int:
+    """Join the scans of one checkout made on several platforms.  Exit codes: 0 ok; 2 a file is not usable."""
+    try:
+        joined = scan.union([cq.load_sarif(path) for path in args.sarif])
+    except (OSError, ValueError, TypeError, AttributeError, cq.CodeqlError) as exc:
+        # No partial union: a scan left out would read as a platform with nothing to report.
+        print(f"error: {str(exc)[:200]}", file=sys.stderr)
+        return EXIT_USAGE
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(joined, indent=2), encoding="utf-8")
+    results = sum(len(run.get("results") or []) for run in joined["runs"])
+    print(f"wrote {args.output}: {len(args.sarif)} scan(s), {results} result(s)")
+    return EXIT_OK
+
+
 def cmd_summary(args: argparse.Namespace) -> int:
     """Write the pull-request summary of the checklists.  Reads data only.  Exit codes: 0 ok; 2 no checklists."""
     current = sm.load_documents(args.checklists)
@@ -864,6 +879,10 @@ def build_parser() -> argparse.ArgumentParser:
     merge.add_argument("--output", "-o", type=Path, required=True)
     feed(merge)
     merge.set_defaults(func=cmd_merge_sarif)
+    union = sub.add_parser("union-sarif", help="Join the scans of one checkout made on several platforms")
+    union.add_argument("--sarif", type=Path, action="append", required=True, help="A scan's SARIF file; repeat")
+    union.add_argument("--output", "-o", type=Path, required=True)
+    union.set_defaults(func=cmd_union_sarif)
     summ = sub.add_parser("summary", help="Write the pull-request summary of the checklists from recorded data")
     summ.add_argument("--checklists", type=Path, required=True, help="Directory of checklist JSON written by 'run'")
     summ.add_argument("--baseline", type=Path, default=None, help="Checkout of the published record of the base branch")
