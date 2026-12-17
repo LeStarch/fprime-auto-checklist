@@ -563,3 +563,62 @@ def test_a_module_without_a_component_is_not_asked_for_a_deployment(tmp_path):
     records = {"C1": skip("C1", "declares no component: nothing to instantiate in a deployment")}
     ev.apply(records, [ref], "Fw/Types", complete=True)
     assert status_of(records, "5.2") == NA
+
+
+@pytest.mark.parametrize("check_id, item", [("U1", "4.1"), ("U4", "4.4"), ("U5", "4.5")])
+def test_the_record_run_fails_a_tested_module_no_job_reported(check_id, item):
+    records = {check_id: skip(check_id)}
+    ev.apply(records, [], "Svc/Foo", complete=True, tests=True, sources=True)
+    assert status_of(records, item) == NO
+    records = {check_id: skip(check_id)}
+    ev.apply(records, [], "Svc/Foo", complete=True, tests=False, sources=True)
+    assert status_of(records, item) == NO
+    assert "no unit tests" in records[check_id]["failures"][0]
+    records = {check_id: skip(check_id)}
+    ev.apply(records, [], "Svc/Foo", complete=True, tests=False, sources=False)
+    assert status_of(records, item) == "N/A"
+    records = {check_id: skip(check_id)}
+    ev.apply(records, [], "Svc/Foo", tests=True, sources=True)  # a pull request: the check did not run
+    assert status_of(records, item) == UNCHECKED
+
+
+def test_the_build_decides_the_dependency_checks_over_the_local_run():
+    local = {"id": "I1", "status": "fail", "failures": ["dependency 'Fw/Com' is not declared"], "detail": ""}
+    records = {"I1": dict(local), "U3": dict(local, id="U3")}
+    found = [
+        rec(ev.DEPENDENCIES, detail="3 dependency module(s) checked"),
+        rec(ev.UT_DEPENDENCIES, "fail", failures=["unit-test dependency 'Os' is not declared"]),
+    ]
+    ev.apply(records, found, "Svc/Foo")
+    assert records["I1"]["status"] == "pass" and status_of(records, "3.1") == YES
+    assert records["U3"]["status"] == "fail"
+    assert records["U3"]["failures"] == [
+        "CI: unit-test dependency 'Os' is not declared [Framework / UTs (https://example.test/run/1)]"
+    ]
+    again = ev.parse_record(found[1].to_json())
+    assert again.failures == found[1].failures
+
+
+def test_findings_carry_the_severity_of_their_rule():
+    from fprime_auto_checklist import codeql as cq
+
+    def result(rule, **kw):
+        where = {"physicalLocation": {"artifactLocation": {"uri": "Svc/Foo/Foo.cpp"}, "region": {"startLine": 3}}}
+        return {"ruleId": rule, "message": {"text": "m"}, "locations": [where], **kw}
+
+    rules = [
+        {"id": "a", "defaultConfiguration": {"level": "error"}},
+        {"id": "b", "defaultConfiguration": {"level": "note"}},
+    ]
+    sarif = {
+        "runs": [
+            {
+                "tool": {"driver": {"name": "t", "rules": rules}},
+                "results": [result("a"), result("b"), result("c"), result("b", level="warning")],
+            }
+        ]
+    }
+    found = cq.scope_findings(sarif, "Svc/Foo", ["a", "b", "c"]).findings
+    assert [f.severity for f in found["a"]] == ["error"]
+    assert [f.severity for f in found["b"]] == ["low", "medium"]
+    assert [f.severity for f in found["c"]] == ["medium"]

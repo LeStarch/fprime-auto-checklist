@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 SCHEMA = 1
-AUTOCODE, BUILD, UNIT_TEST, LEAK, COVERAGE, DEPLOYMENT, HARDWARE = (
+AUTOCODE, BUILD, UNIT_TEST, LEAK, COVERAGE, DEPLOYMENT, HARDWARE, DEPENDENCIES, UT_DEPENDENCIES = (
     "autocode",
     "build",
     "unit-test",
@@ -34,9 +34,32 @@ AUTOCODE, BUILD, UNIT_TEST, LEAK, COVERAGE, DEPLOYMENT, HARDWARE = (
     "coverage",
     "deployment",
     "hardware",
+    "dependencies",
+    "ut-dependencies",
 )
 #: evidence kind -> the check it decides
-KINDS = {AUTOCODE: "D6", BUILD: "I2", UNIT_TEST: "U1", LEAK: "U4", COVERAGE: "U5", DEPLOYMENT: "C1", HARDWARE: "C2"}
+KINDS = {
+    AUTOCODE: "D6",
+    BUILD: "I2",
+    UNIT_TEST: "U1",
+    LEAK: "U4",
+    COVERAGE: "U5",
+    DEPLOYMENT: "C1",
+    HARDWARE: "C2",
+    DEPENDENCIES: "I1",
+    UT_DEPENDENCIES: "U3",
+}
+#: Checks a build decides better than a run without one: the build cache names the dependencies
+#: FPP adds, which the local check without a cache reports as undeclared.  CI's answer replaces
+#: the local one.
+_BUILD_DECIDES = ("I1", "U3")
+#: Checks the run-for-record fails when no job reported them: the tests ran, so a module with
+#: no result has none to show.
+_TEST_CHECKS = {
+    "U1": "no CI job reported unit-test results of this module",
+    "U4": "no CI job reported a leak check of this module's unit tests",
+    "U5": "no CI job reported unit-test coverage of this module",
+}
 _NAMES = {
     "D6": ("FPP compiles and generates auto-code", "design"),
     "I2": ("Compiles without warnings", "implementation"),
@@ -45,6 +68,8 @@ _NAMES = {
     "U5": ("Sufficient code coverage", "unit-testing"),
     "C1": ("Topology instantiation and compile", "close-out"),
     "C2": ("Hardware run record", "close-out"),
+    "I1": ("Source dependencies listed in CMakeLists", "implementation"),
+    "U3": ("Unit-test dependencies listed in CMakeLists", "unit-testing"),
 }
 DEFAULT_COVERAGE_THRESHOLD = 80.0
 #: The C2 failure that only says nothing was recorded; CI evidence of a hardware run answers it.
@@ -68,6 +93,7 @@ class Record:
     deployment: str = ""
     platform: str = ""
     percent: Optional[float] = None
+    failures: List[str] = field(default_factory=list)  # what a failing check found, one per problem
 
     def to_json(self) -> dict:
         doc = {"schema": SCHEMA, "kind": self.kind, "status": self.status}
@@ -76,6 +102,8 @@ class Record:
                 doc[key] = getattr(self, key)
         if self.percent is not None:
             doc["percent"] = self.percent
+        if self.failures:
+            doc["failures"] = self.failures
         return doc
 
     def where(self) -> str:
@@ -128,6 +156,9 @@ def parse_record(doc: object) -> Record:
         raise EvidenceError("source must map names to strings")
     if not isinstance(modules, list) or not all(isinstance(m, str) for m in modules):
         raise EvidenceError("modules must be a list of paths")
+    failures = doc.get("failures", [])
+    if not isinstance(failures, list) or not all(isinstance(f, str) and len(f) <= MAX_TEXT for f in failures):
+        raise EvidenceError("failures must be a list of short strings")
     percent = doc.get("percent")
     if percent is not None and (isinstance(percent, bool) or not isinstance(percent, (int, float))):
         raise EvidenceError("percent must be a number")
@@ -147,6 +178,7 @@ def parse_record(doc: object) -> Record:
         deployment=_text(doc, "deployment"),
         platform=_text(doc, "platform"),
         percent=None if percent is None else float(percent),
+        failures=list(failures),
     )
     if kind in (DEPLOYMENT, HARDWARE):
         if not record.deployment:
@@ -276,6 +308,8 @@ def apply(
     is_module: Optional[Callable[[str], bool]] = None,
     complete: bool = False,
     expected: Sequence[str] = (),
+    tests: Optional[bool] = None,
+    sources: Optional[bool] = None,
 ) -> List[Record]:
     """Decide the build-level checks of ``module`` in ``records`` (in place) from ``evidence``.
 
@@ -287,7 +321,11 @@ def apply(
     naming the deployments it must have); until then it stays undecided.  In the run-for-record the
     builds have run, so what none of them reported is a failure, not an unrun check: C1 fails even
     when an expected deployment did not report (it is named), and D6 fails for a module with an FPP
-    model no build reported auto-code for."""
+    model no build reported auto-code for, and the unit-test checks (U1, U4, U5) fail for a module
+    with unit tests or C++ sources of its own (``tests``, ``sources``) that no job reported; a
+    module with neither has nothing to test and the checks do not apply.  The dependency checks
+    (I1, U3) are the exception to "never overwritten": the build that reports them has the build
+    cache the local run lacks, so its answer replaces the local one."""
     used: List[Record] = []
     matched = _matching(evidence, module, is_module)
     threshold = DEFAULT_COVERAGE_THRESHOLD if coverage_threshold is None else coverage_threshold
@@ -314,6 +352,20 @@ def apply(
                     failure += f"; {len(missing)} expected deployment build(s) did not report: {', '.join(missing)}"
             elif check_id == "D6" and record_run and applies and local is not None and local.get("status") == "skip":
                 failure = "no CI build reported auto-code generated from the FPP of this directory"
+            elif check_id in _TEST_CHECKS and record_run and undecided and tests is not None:
+                if tests or sources:
+                    failure = _TEST_CHECKS[check_id] + ("" if tests else " (it has C++ sources and no unit tests)")
+                else:
+                    name, category = _NAMES[check_id]
+                    records[check_id] = {
+                        "id": check_id,
+                        "name": name,
+                        "category": category,
+                        "module": module,
+                        "status": "skip",
+                        "failures": [],
+                        "detail": "no unit-test sources and no C++ sources of its own",
+                    }
             if failure is not None:
                 name, category = _NAMES[check_id]
                 records[check_id] = {
@@ -331,6 +383,12 @@ def apply(
         passed = [r for r in found if r.status == "pass"]
         name, category = _NAMES[check_id]
         new = {"id": check_id, "name": name, "category": category, "module": module, "failures": [], "detail": ""}
+        if check_id in _BUILD_DECIDES:
+            new["status"] = "fail" if failed else "pass"
+            new["failures"] = [f"CI: {f} [{r.where()}]" for r in failed for f in (r.failures or [r.detail or r.kind])]
+            new["detail"] = "" if failed else "CI: " + "; ".join(_line(r) for r in passed[:MAX_QUOTED])
+            records[check_id] = new
+            continue
         local_status = (local or {}).get("status", "skip")
         raw = (local or {}).get("failures")
         local_failures = [str(f) for f in raw] if isinstance(raw, list) else []

@@ -546,8 +546,19 @@ fprime-auto-checklist evidence hardware   --name LedBlinker --platform raspberry
 | `unit-test` | 4.1 (U1) | every test the directory registered ran and is in the job's CTest report |
 | `leak` | 4.4 (U4) | those tests passed, built with AddressSanitizer, on Linux, registered without arguments or result-changing CTest properties, with no `ASAN_OPTIONS`/`LSAN_OPTIONS` set in the job; a LeakSanitizer report in any test's output fails it |
 | `coverage` | 4.5 (U5) | line coverage meets `--coverage-threshold` (the job only measures) |
+| `dependencies` | 3.1 (I1) | the directory's `CMakeLists.txt` lists every module its sources include, judged with the build cache (which names what the FPP model adds); written by `evidence build`. Replaces the local answer, which has no cache |
+| `ut-dependencies` | 4.2 (U3) | the same for the unit-test sources; written by `evidence unit-tests` |
 | `deployment` | 5.2 (C1) | a built topology instantiates the component, directly or through subtopologies |
 | `hardware` | 5.3 (C2) | a deployment of that name and platform that instantiates the component was built (no failed build of the pair) and ran on hardware |
+
+With `--evidence-complete` (the run-for-record) a row no job reported is NO, not UNCHECKED: 2.17 and
+5.2 as above, and 4.1, 4.4 and 4.5 for a directory with unit tests or C++ sources of its own (N/A for
+one with neither).
+
+Every static-analysis finding carries a `severity` (`error`, `medium`, `low`) from the SARIF level of
+its rule: a clang-tidy check has the `@problem.severity` of the CodeQL query it mirrors (`error`,
+`warning`, `recommendation`), `cpp/uninitialized-local` is `error`, and the suppression-format rule,
+which has no query, is `medium`.
 
 Each record carries the full commit id and the workflow, job and run that wrote it; the checklist
 row quotes them. `--status` takes `pass`/`fail` or a GitHub step outcome and has no default: pass

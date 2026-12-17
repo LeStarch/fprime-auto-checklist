@@ -44,7 +44,8 @@ STOCK_CHECKS: Dict[str, str] = {
 STOCK_RULE_META = {
     "cpp/uninitialized-local": {
         "name": "Potentially uninitialized local variable",
-        "severity": "warning",
+        # CodeQL gives the stock query security-severity 7.8, which the grade pages read as high
+        "severity": "error",
         "description": "Reading from a local variable that has not been assigned to will typically yield garbage.",
     }
 }

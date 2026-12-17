@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from .results import CodeqlEvidence, Finding
+from .results import CodeqlEvidence, Finding, severity_of
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 QUERIES_DIR = PACKAGE_DIR / "queries" / "fprime-queries"
@@ -196,6 +196,11 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
         rules_run.extend(r.get("id", "") for r in driver.get("rules", []) or [])
         for ext in (run.get("tool") or {}).get("extensions") or []:
             rules_run.extend(r.get("id", "") for r in ext.get("rules", []) or [])
+        declared = [
+            *(driver.get("rules") or []),
+            *(r for ext in (run.get("tool") or {}).get("extensions") or [] for r in ext.get("rules") or []),
+        ]
+        levels = {r.get("id", ""): (r.get("defaultConfiguration") or {}).get("level", "") for r in declared}
         for result in run.get("results", []) or []:
             rule = result.get("ruleId", "")
             for location in result.get("locations", []) or []:
@@ -209,12 +214,13 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
                     line = int(((phys.get("region") or {}).get("startLine")) or 0)
                     message = ((result.get("message") or {}).get("text")) or ""
                     text = "; ".join(message.split("\n"))
+                    severity = severity_of(result.get("level") or levels.get(rule, ""))
                     marks = result.get("suppressions") or []
                     if marks:
                         reason = "; ".join(str(m.get("justification") or "no reason given") for m in marks)
-                        suppressed.setdefault(rule, []).append(Finding(rule, uri, line, text, reason))
+                        suppressed.setdefault(rule, []).append(Finding(rule, uri, line, text, reason, severity))
                     else:
-                        findings.setdefault(rule, []).append(Finding(rule, uri, line, text))
+                        findings.setdefault(rule, []).append(Finding(rule, uri, line, text, None, severity))
                 break
     from .scan import failed_units  # the scan's record of what it could not analyse
 

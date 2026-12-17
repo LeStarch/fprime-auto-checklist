@@ -21,7 +21,18 @@ from .checks.check_leaks import (
     leaks_in,
     unrunnable,
 )
-from .evidence import AUTOCODE, BUILD, COVERAGE, DEPLOYMENT, HARDWARE, LEAK, UNIT_TEST, Record
+from .evidence import (
+    AUTOCODE,
+    BUILD,
+    COVERAGE,
+    DEPENDENCIES,
+    DEPLOYMENT,
+    HARDWARE,
+    LEAK,
+    UNIT_TEST,
+    UT_DEPENDENCIES,
+    Record,
+)
 
 # CTest properties under which a passing test is not proof that the executable ran clean.
 _HIDES_LEAKS = (
@@ -119,6 +130,53 @@ def autocode_records(project: Path, cache: Path, status: str, sha: str, source: 
         Record(AUTOCODE, "pass", d, f"{n} auto-coded source file(s) generated and built in {cache.name}", sha, source)
         for d, n in sorted(generated.items())
     ]
+
+
+def dependency_records(
+    project: Path, cache: Path, sha: str, source: Dict[str, str], unit_tests: bool = False
+) -> List[Record]:
+    """One record per module directory of ``project`` for the check that its CMakeLists.txt lists
+    what its sources include (its unit-test sources, with ``unit_tests``).  The check is run here,
+    where the build cache is: it names the dependencies the FPP model adds, which a run without
+    the cache reports as undeclared.  A directory the check skips gets no record."""
+    import contextlib
+    import io
+    import tempfile
+
+    from .checks import check_include_dependencies, check_ut_include_dependencies
+
+    check = check_ut_include_dependencies if unit_tests else check_include_dependencies
+    kind = UT_DEPENDENCIES if unit_tests else DEPENDENCIES
+    project, cache = project.resolve(), cache.resolve()
+    if not (cache / "compile_commands.json").is_file():
+        return []  # no build to read: the rows stay as the local run left them
+    records: List[Record] = []
+    with tempfile.TemporaryDirectory() as work:
+        for cmake in sorted(project.rglob("CMakeLists.txt")):
+            directory = _rel(cmake.parent, project)
+            if directory is None or "test" in directory.split("/"):
+                continue
+            try:
+                registers = "register_fprime_" in cmake.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if not registers:
+                continue
+            out = Path(work) / "result.jsonl"
+            out.unlink(missing_ok=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                check.main(["--module", str(cmake.parent), "--build-cache", str(cache), "--json-output", str(out)])
+            try:
+                result = json.loads(out.read_text(encoding="utf-8").splitlines()[-1])
+            except (OSError, ValueError, IndexError):
+                continue
+            status = result.get("status")
+            if status not in ("pass", "fail"):
+                continue
+            failures = [str(f)[:2000] for f in result.get("failures") or []][:50]
+            detail = f"{result.get('detail') or 'checked'}, with the build cache {cache.name}"
+            records.append(Record(kind, status, directory, detail[:2000], sha, source, failures=failures))
+    return records
 
 
 def _junit(report: Path) -> Dict[str, Tuple[bool, str]]:
