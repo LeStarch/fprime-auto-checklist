@@ -1012,5 +1012,5 @@ def test_static_analysis_row_is_not_a_pass_for_a_module_the_scan_read_nothing_of
     assert row(clean, unbuilt) == UNCHECKED
     assert row(clean, excused) == NA
     assert row(failed, unbuilt) == NO  # a finding in the module still counts
-    # a SARIF handed in without the tool's own analysis is still read
+    # evidence that says nothing of the module's units leaves the check's verdict
     assert row(clean, CodeqlEvidence(ran=False, reason="--skip-codeql given")) == YES

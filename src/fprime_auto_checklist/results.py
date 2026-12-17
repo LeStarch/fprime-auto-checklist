@@ -72,6 +72,8 @@ class CodeqlEvidence:
     not_applicable: str = ""
     #: The scan ran and the build it read holds no translation unit of the module.
     unbuilt: bool = False
+    #: The scan ran and a translation unit of the module could not be analysed.
+    incomplete: bool = False
 
 
 #: Who decided a row: the tool, a reviewer (a row the tool left at REVIEW), or a reviewer overriding the tool.
@@ -158,8 +160,8 @@ def judge_item(item: Item, records: Dict[str, dict], codeql: CodeqlEvidence) -> 
     for ev in item.evidence:
         if ev.kind == "check":
             status, ev_notes = _check_outcome(ev, records)
-            if ev.ref == "I4" and status == YES and codeql.unbuilt:
-                # No finding in a module the scan read nothing of is not a pass.
+            if ev.ref == "I4" and status == YES and (codeql.unbuilt or codeql.incomplete):
+                # No finding in a module the scan did not read, or not all of, is not a pass.
                 status, ev_notes = _codeql_outcome(ev, codeql)
         elif ev.kind == "codeql":
             status, ev_notes = _codeql_outcome(ev, codeql)

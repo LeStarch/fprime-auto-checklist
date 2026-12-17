@@ -194,6 +194,8 @@ def render_json(
             "tool": codeql.tool,
             "reason": codeql.reason,
             "not_applicable": codeql.not_applicable,
+            "unbuilt": codeql.unbuilt,
+            "incomplete": codeql.incomplete,
             "rules_run": codeql.rules_run,
             "autocode_findings": codeql.autocode_findings,
             "findings": {rule: [vars(f) for f in fs] for rule, fs in codeql.findings.items()},

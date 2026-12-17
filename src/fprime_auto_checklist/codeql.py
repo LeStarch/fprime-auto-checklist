@@ -275,6 +275,7 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
             tool=tool,
             reason=f"{unread[0]}{more} could not be analysed, so findings may be missing",
             rules_run=sorted(set(rules_run)),
+            incomplete=True,
         )
     for rule in rules:
         findings.setdefault(rule, [])
