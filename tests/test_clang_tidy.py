@@ -645,3 +645,48 @@ def test_header_coverage_counts_an_unbuilt_source_as_unread_and_stays_inside_the
     # scoped to one module, the scan says nothing about the files of another
     read, unread = ct._header_coverage(tmp_path, tmp_path / "Svc/New", read_by, [])
     assert read == ["Svc/New/Built.cpp", "Svc/New/New.hpp"] and unread == ["Svc/New/New.cpp"]
+
+
+def test_run_counts_a_compiler_error_printed_with_the_findings_as_a_failed_unit(tmp_path):
+    """clang-tidy prints a compiler error on stdout and exits 1, as it does for findings."""
+    fake = tmp_path / "clang-tidy"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case "$@" in *bad.cpp*) echo "/sdk/v1/x.h:27:32: error: unknown type name \'__add_pointer\' '
+        '[clang-diagnostic-error]"; exit 1;; esac\n'
+        'echo "good.cpp:3:5: warning: printf() is not allowed [fprime-no-printf]"; exit 1\n'
+    )
+    fake.chmod(0o755)
+    (tmp_path / "compile_commands.json").write_text("[]")
+    good, bad = tmp_path / "good.cpp", tmp_path / "bad.cpp"
+    good.write_text("int main() {}\n")
+    bad.write_text("int main() {}\n")
+    failed: list = []
+    ct.run(
+        str(fake),
+        tmp_path / "p.so",
+        tmp_path / "compile_commands.json",
+        [good, bad],
+        tmp_path / "log",
+        header_filter=".*",
+        checks="-*,fprime-*",
+        jobs=1,
+        failures=failed,
+    )
+    assert failed == [bad]
+
+
+def test_own_stdlib_arguments_only_on_macos_and_only_when_installed(tmp_path, monkeypatch):
+    tidy = tmp_path / "llvm" / "bin" / "clang-tidy"
+    tidy.parent.mkdir(parents=True)
+    tidy.write_text("")
+    monkeypatch.setattr(ct.sys, "platform", "darwin")
+    assert ct._own_stdlib_arguments(str(tidy)) == []
+    headers = tmp_path / "llvm" / "include" / "c++" / "v1"
+    headers.mkdir(parents=True)
+    assert ct._own_stdlib_arguments(str(tidy)) == [
+        "--extra-arg-before=-nostdinc++",
+        f"--extra-arg-before=-isystem{headers}",
+    ]
+    monkeypatch.setattr(ct.sys, "platform", "linux")
+    assert ct._own_stdlib_arguments(str(tidy)) == []
