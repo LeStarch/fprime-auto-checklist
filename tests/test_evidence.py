@@ -722,3 +722,46 @@ def test_sources_of_a_nested_module_are_not_the_parents(tmp_path):
     (parent / "helpers").mkdir()
     (parent / "helpers" / "H.hpp").write_text("\n")
     assert [p.name for p in _sources.own(parent, _sources.impl_sources(parent))] == ["H.hpp"]
+
+
+def test_built_directories_reads_autocode_the_framework_prefix_and_targets_with_nothing_to_compile(tmp_path):
+    from fprime_auto_checklist import emit
+
+    project, cache = tmp_path / "proj", tmp_path / "proj" / "build-fprime-automatic-native"
+    for name in ("Fw/Auto", "Fw/Iface", "Fw/Absent", "Own/Mod"):
+        (project / name).mkdir(parents=True)
+    cache.mkdir()
+    commands = [
+        {"directory": str(cache), "command": "c++", "file": str(cache / "F-Prime/Fw/Auto/AutoAc.cpp")},
+        {"directory": str(cache), "command": "c++", "file": "Own/Mod/ModAc.cpp"},
+        "not an entry",
+    ]
+    (cache / "compile_commands.json").write_text(json.dumps(commands))
+    (cache / "build.ninja").write_text(
+        "build F-Prime/Fw/Iface/Fw_Iface: phony\n"
+        "build F-Prime/Fw/Gone/Fw_Gone: phony\n"
+        "build F-Prime/Fw/Absent/other_target: phony\n"
+    )
+    assert emit._built_directories(project, cache) == {"Fw/Auto", "Fw/Iface", "Own/Mod"}
+
+
+def test_a_check_without_a_build_cache_says_so_and_only_then_does_ci_clear_its_failure(tmp_path):
+    from fprime_auto_checklist.checks import check_include_dependencies as check
+
+    module = tmp_path / "Svc" / "Foo"
+    module.mkdir(parents=True)
+    (module / "CMakeLists.txt").write_text("register_fprime_module(SOURCES Foo.cpp)\n")
+    (module / "Foo.cpp").write_text('#include "Fw/Com/ComBuffer.hpp"\n')
+    out = tmp_path / "r.jsonl"
+    check.main(["--module", str(module), "--json-output", str(out)])
+    local = json.loads(out.read_text().splitlines()[-1])
+    assert local["status"] == "fail" and check.NO_BUILD_CACHE in local["detail"]
+    records = {"I1": dict(local, id="I1")}
+    ev.apply(records, [rec(ev.DEPENDENCIES)], "Svc/Foo")
+    assert records["I1"]["status"] == "pass"
+
+
+def test_a_local_dependency_error_is_not_cleared_by_a_passing_ci_record():
+    records = {"I1": {"id": "I1", "status": "error", "failures": [], "detail": "crashed"}}
+    ev.apply(records, [rec(ev.DEPENDENCIES)], "Svc/Foo")
+    assert records["I1"]["status"] == "fail" and status_of(records, "3.1") == NO

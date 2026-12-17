@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
+from .checks.check_include_dependencies import NO_BUILD_CACHE as _NO_BUILD_CACHE
+
 SCHEMA = 1
 AUTOCODE, BUILD, UNIT_TEST, LEAK, COVERAGE, DEPLOYMENT, HARDWARE, DEPENDENCIES, UT_DEPENDENCIES = (
     "autocode",
@@ -53,7 +55,6 @@ KINDS = {
 #: FPP adds, which the local check without a cache reports as undeclared.  CI's answer replaces
 #: the local one.
 _BUILD_DECIDES = ("I1", "U3")
-_NO_BUILD_CACHE = "no build cache"  # checks.check_include_dependencies.NO_BUILD_CACHE
 #: Checks the run-for-record fails when no job reported them: the tests ran, so a module with
 #: no result has none to show.
 _TEST_CHECKS = {

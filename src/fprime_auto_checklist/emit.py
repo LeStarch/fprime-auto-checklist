@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform as _platform
+import re
 import shutil
 import subprocess
 import sys
@@ -133,6 +134,9 @@ def autocode_records(project: Path, cache: Path, status: str, sha: str, source: 
     ]
 
 
+_NINJA_MODULE = re.compile(r"^build (?:F-Prime/)?(\S+)/(\w+): phony\b")
+
+
 def _built_directories(project: Path, cache: Path) -> set:
     """Project-relative directories with a source the cache compiled: its own, or auto-code the
     cache generated for it (the cache mirrors the source tree, the framework below ``F-Prime``)."""
@@ -153,6 +157,17 @@ def _built_directories(project: Path, cache: Path) -> set:
             rel = _rel(path, project)
             if rel is not None:
                 built.add(rel)
+    # A module with nothing to compile (interfaces, headers, a subtopology) is still a target
+    # of the build, with the dependencies the build gave it.
+    try:
+        with open(cache / "build.ninja", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                match = _NINJA_MODULE.match(line)
+                if match and match.group(1).replace("/", "_") == match.group(2):
+                    if (project / match.group(1)).is_dir():
+                        built.add(match.group(1))
+    except OSError:
+        pass
     return built
 
 
