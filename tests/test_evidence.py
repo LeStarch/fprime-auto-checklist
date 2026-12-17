@@ -788,3 +788,22 @@ def test_a_header_only_module_has_a_verdict_when_all_its_headers_were_read():
     # a scan that lists no headers says nothing about them
     old = _sarif([], properties={"analysedUnits": ["Svc/Other/a.cpp"]})
     assert not cq.scope_findings(old, "Fw/Prm", ["r"]).ran
+
+
+def test_header_only_verdict_needs_every_source_read_and_two_scans_are_a_union():
+    from fprime_auto_checklist import codeql as cq
+
+    def run(read, unread):
+        properties = {"analysedUnits": ["Svc/Other/a.cpp"], "analysedHeaders": read, "unreadHeaders": unread}
+        return _sarif([], properties=properties)["runs"][0]
+
+    def ran(*runs):
+        return cq.scope_findings({"version": "2.1.0", "runs": list(runs)}, "Os/Darwin", ["r"]).ran
+
+    # a source of the directory that no unit covered (not built on this platform): no verdict
+    linux = run(["Os/Darwin/error.hpp"], ["Os/Darwin/error.cpp"])
+    assert not ran(linux)
+    # the scan of the other platform read it: the union has a verdict
+    assert ran(linux, run(["Os/Darwin/error.hpp", "Os/Darwin/error.cpp"], []))
+    # a second scan that lists nothing does not clear what the first left unread
+    assert not ran(linux, {"tool": {"driver": {"name": "CodeQL", "rules": []}}, "results": []})

@@ -191,8 +191,8 @@ def _is_test_file(uri: str) -> bool:
 def _headers_analysed(sarif: dict, module_prefix: str) -> bool:
     """Whether a directory with no translation unit of its own was analysed through its headers.
 
-    True when a fully analysed unit read at least one of its (non-test) headers and no such
-    header was left unread. A scan that does not list headers says nothing: False."""
+    True when a fully analysed unit read at least one of its (non-test) files and no such
+    file, header or source, was left unread. A scan that does not list headers says nothing: False."""
     read: List[str] = []
     unread: List[str] = []
     listed = False
@@ -208,7 +208,8 @@ def _headers_analysed(sarif: dict, module_prefix: str) -> bool:
     def own(h: str) -> bool:
         return h.startswith(module_prefix) and not _is_test_file(h) and not _BUILD_DIR.search(h)
 
-    return any(own(h) for h in read) and not any(own(h) for h in unread)
+    # Two scans (two platforms) are a union: a file one of them read is read.
+    return any(own(h) for h in read) and not any(own(h) for h in set(unread) - set(read))
 
 
 def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str = "CodeQL") -> CodeqlEvidence:

@@ -632,3 +632,16 @@ def test_header_coverage_lists_headers_read_by_good_units_and_those_left_unread(
     }
     read, unread = ct._header_coverage(tmp_path, tmp_path, read_by, [bad])
     assert read == ["Fw/Prm/A.hpp"] and unread == ["Fw/Prm/B.hpp", "Fw/Prm/C.hpp"]
+
+
+def test_header_coverage_counts_an_unbuilt_source_as_unread_and_stays_inside_the_module(tmp_path):
+    for name in ("Svc/New/New.hpp", "Svc/New/New.cpp", "Svc/New/Built.cpp", "Fw/Types/T.hpp"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("\n")
+    unit = tmp_path / "Svc/New/Built.cpp"
+    read_by = {unit: [str(unit), str(tmp_path / "Svc/New/New.hpp"), str(tmp_path / "Fw/Types/T.hpp")]}
+    read, unread = ct._header_coverage(tmp_path, tmp_path, read_by, [])
+    assert read == ["Fw/Types/T.hpp", "Svc/New/Built.cpp", "Svc/New/New.hpp"] and unread == ["Svc/New/New.cpp"]
+    # scoped to one module, the scan says nothing about the files of another
+    read, unread = ct._header_coverage(tmp_path, tmp_path / "Svc/New", read_by, [])
+    assert read == ["Svc/New/Built.cpp", "Svc/New/New.hpp"] and unread == ["Svc/New/New.cpp"]
