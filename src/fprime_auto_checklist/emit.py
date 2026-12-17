@@ -197,6 +197,37 @@ def dependency_records(
         )
         return []
     built = _built_directories(project, cache)
+    context = check_include_dependencies.load_build_context(cache, project)
+    # Target or directory name of the build (``Fw_Types``) -> module directory: every directory
+    # with a CMakeLists.txt, named from each CMake project root, and the targets built in each.
+    names: Dict[str, str] = {}
+    for listed in sorted(project.rglob("CMakeLists.txt")):
+        directory = _rel(listed.parent, project)
+        if directory is None or directory in ("", "."):
+            continue
+        for root in context.roots or [project]:
+            try:
+                names.setdefault("_".join(listed.parent.resolve().relative_to(root.resolve()).parts), directory)
+            except ValueError:
+                continue
+    targets_in = check_include_dependencies.target_directories(cache)
+    for name in sorted(targets_in):
+        if name in names:
+            for target in sorted(targets_in[name]):
+                names.setdefault(target, names[name])
+
+    def uses(module_dir: Path) -> List[str]:
+        """The module directories the build links into this one, transitively: a change in any of
+        them can change what CI finds here."""
+        own = _rel(module_dir, project)
+        mine = [target for name, directory in names.items() if directory == own for target in targets_in.get(name, ())]
+        try:
+            linked = check_include_dependencies.linked_by_cmake(context, module_dir, also=mine)
+        except Exception as error:  # noqa: BLE001 -- the list is advisory; the check's answer stands without it
+            print(f"evidence: the modules linked by {module_dir} were not read: {error!r}", file=sys.stderr)
+            return []
+        return sorted({names[t] for t in linked if t in names} - {own})
+
     records: List[Record] = []
     with tempfile.TemporaryDirectory() as work:
         for cmake in sorted(project.rglob("CMakeLists.txt")):
@@ -228,7 +259,11 @@ def dependency_records(
                 continue
             failures = [str(f)[:2000] for f in result.get("failures") or []][:50]
             detail = f"{result.get('detail') or 'checked'}, with the build cache {cache.name}"
-            records.append(Record(kind, status, directory, detail[:2000], sha, source, failures=failures))
+            records.append(
+                Record(
+                    kind, status, directory, detail[:2000], sha, source, failures=failures, modules=uses(cmake.parent)
+                )
+            )
     return records
 
 

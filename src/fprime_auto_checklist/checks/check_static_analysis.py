@@ -66,6 +66,30 @@ def iter_findings(sarif_doc: dict):
                 break  # first location only
 
 
+def judge(documents, module_path: str, severity_threshold: str = "medium"):
+    """(blocking findings, detail) of the module at ``module_path`` in the SARIF ``documents``."""
+    prefix = module_path.strip("/") + "/"
+    threshold = _ORDER[severity_threshold]
+    total = 0
+    suppressed = 0
+    failures = []
+    for doc in documents:
+        for finding in iter_findings(doc):
+            if not finding["file"].lstrip("/").startswith(prefix):
+                continue
+            if finding["suppressed"]:
+                suppressed += 1
+                continue
+            total += 1
+            if _ORDER[finding["severity"]] <= threshold:
+                failures.append(
+                    f"{finding['file']}:{finding['line']}: [{finding['severity']}] "
+                    f"{finding['rule']}: {finding['message']}"
+                )
+    detail = f"{total} finding(s) in module; threshold {severity_threshold}"
+    return failures, detail + (f"; {suppressed} suppressed in source" if suppressed else "")
+
+
 def main(argv=None) -> int:
     parser = make_parser(__doc__)
     parser.add_argument(
@@ -88,30 +112,15 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
 
-    prefix = (args.module_path or str(args.module)).strip("/") + "/"
-    threshold = _ORDER[args.severity_threshold]
-
-    total = 0
-    suppressed = 0
-    failures = []
+    documents = []
+    unread = []
     for sarif_path in args.sarif:
         try:
-            doc = json.loads(sarif_path.read_text(encoding="utf-8"))
+            documents.append(json.loads(sarif_path.read_text(encoding="utf-8")))
         except (OSError, json.JSONDecodeError) as exc:
-            failures.append(f"cannot read SARIF {sarif_path}: {exc}")
-            continue
-        for finding in iter_findings(doc):
-            if not finding["file"].lstrip("/").startswith(prefix):
-                continue
-            if finding["suppressed"]:
-                suppressed += 1
-                continue
-            total += 1
-            if _ORDER[finding["severity"]] <= threshold:
-                failures.append(
-                    f"{finding['file']}:{finding['line']}: [{finding['severity']}] "
-                    f"{finding['rule']}: {finding['message']}"
-                )
+            unread.append(f"cannot read SARIF {sarif_path}: {exc}")
+    failures, detail = judge(documents, args.module_path or str(args.module), args.severity_threshold)
+    failures = unread + failures
 
     return finish(
         check_id="I4",
@@ -119,8 +128,7 @@ def main(argv=None) -> int:
         category="implementation",
         module=args.module,
         failures=failures,
-        detail=f"{total} finding(s) in module; threshold {args.severity_threshold}"
-        + (f"; {suppressed} suppressed in source" if suppressed else ""),
+        detail=detail,
         json_output=args.json_output,
     )
 

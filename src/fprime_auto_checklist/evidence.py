@@ -336,6 +336,11 @@ def apply(
     reported = sorted({r.deployment for r in evidence if r.kind == DEPLOYMENT and r.modules})
     missing = sorted(set(expected) - set(reported))
     record_run = bool(complete or expected)  # the builds have run: what none reported is a NO
+    # One rule for the record and for a pull request: once builds report the auto-code they
+    # generated, the row is that report, whatever the run that filled the checklist could see.
+    # The local check alone (fpp-check) is not a YES there: the record would read it NO.
+    autocode_reported = any(r.kind == AUTOCODE for r in evidence)
+    built_here = any(r.kind == BUILD and r.status == "pass" for r in matched.get(KINDS[BUILD], []))
     for check_id in KINDS.values():
         found = matched.get(check_id, [])
         local = records.get(check_id)
@@ -352,8 +357,16 @@ def apply(
                 )
                 if missing:
                     failure += f"; {len(missing)} expected deployment build(s) did not report: {', '.join(missing)}"
-            elif check_id == "D6" and record_run and applies and local is not None and local.get("status") == "skip":
-                failure = "no CI build reported auto-code generated from the FPP of this directory"
+            elif check_id == "D6" and applies and local is not None and local.get("status") in ("skip", "pass"):
+                if record_run or (autocode_reported and built_here):
+                    failure = "no CI build reported auto-code generated from the FPP of this directory"
+                elif autocode_reported and local.get("status") == "pass":
+                    # Its own build has not reported (pending, failed, or it is not built alone).
+                    records[check_id] = {
+                        **local,
+                        "status": "skip",
+                        "detail": "not done yet: no CI build of this directory has reported its auto-code",
+                    }
             elif check_id in _TEST_CHECKS and record_run and undecided and tests is not None:
                 if tests or sources:
                     failure = _TEST_CHECKS[check_id] + ("" if tests else " (it has C++ sources and no unit tests)")
