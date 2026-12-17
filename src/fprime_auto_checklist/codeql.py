@@ -184,6 +184,34 @@ def analysed_units(sarif: dict) -> Optional[List[str]]:
     return units
 
 
+def _is_test_file(uri: str) -> bool:
+    return "/test/" in "/" + uri
+
+
+def _headers_analysed(sarif: dict, module_prefix: str) -> bool:
+    """Whether a directory with no translation unit of its own was analysed through its headers.
+
+    True when a fully analysed unit read at least one of its (non-test) files and no such
+    file, header or source, was left unread. A scan that does not list headers says nothing: False."""
+    read: List[str] = []
+    unread: List[str] = []
+    listed = False
+    for run in sarif.get("runs") or []:
+        properties = (run.get("properties") or {}) if isinstance(run, dict) else {}
+        if isinstance(properties.get("analysedHeaders"), list) and isinstance(properties.get("unreadHeaders"), list):
+            listed = True
+            read += [str(h).lstrip("/") for h in properties["analysedHeaders"]]
+            unread += [str(h).lstrip("/") for h in properties["unreadHeaders"]]
+    if not listed:
+        return False
+
+    def own(h: str) -> bool:
+        return h.startswith(module_prefix) and not _is_test_file(h) and not _BUILD_DIR.search(h)
+
+    # Two scans (two platforms) are a union: a file one of them read is read.
+    return any(own(h) for h in read) and not any(own(h) for h in set(unread) - set(read))
+
+
 def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str = "CodeQL") -> CodeqlEvidence:
     """Keep findings located in the module's own (non-generated) files."""
     module_prefix = module_rel.strip("/").rstrip("/") + "/"
@@ -225,7 +253,11 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
     from .scan import failed_units  # the scan's record of what it could not analyse
 
     units = analysed_units(sarif)
-    if units is not None and not any(u.startswith(module_prefix) and not _BUILD_DIR.search(u) for u in units):
+    if (
+        units is not None
+        and not any(u.startswith(module_prefix) and not _BUILD_DIR.search(u) for u in units)
+        and not _headers_analysed(sarif, module_prefix)
+    ):
         return CodeqlEvidence(
             ran=False,
             tool=tool,

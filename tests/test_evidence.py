@@ -765,3 +765,45 @@ def test_a_local_dependency_error_is_not_cleared_by_a_passing_ci_record():
     records = {"I1": {"id": "I1", "status": "error", "failures": [], "detail": "crashed"}}
     ev.apply(records, [rec(ev.DEPENDENCIES)], "Svc/Foo")
     assert records["I1"]["status"] == "fail" and status_of(records, "3.1") == NO
+
+
+def test_a_header_only_module_has_a_verdict_when_all_its_headers_were_read():
+    from fprime_auto_checklist import codeql as cq
+
+    def scan(read, unread):
+        return _sarif(
+            [_result(uri="Fw/Prm/ParamValid.hpp")],
+            properties={"analysedUnits": ["Svc/Other/a.cpp"], "analysedHeaders": read, "unreadHeaders": unread},
+        )
+
+    covered = cq.scope_findings(scan(["Fw/Prm/ParamValid.hpp", "Fw/Prm/PrmBuffer.hpp"], []), "Fw/Prm", ["r"])
+    assert covered.ran and len(covered.findings["r"]) == 1
+    # a header no fully analysed unit read: findings may be missing, so no verdict
+    partial = cq.scope_findings(scan(["Fw/Prm/ParamValid.hpp"], ["Fw/Prm/PrmBuffer.hpp"]), "Fw/Prm", ["r"])
+    assert not partial.ran
+    # an unread test header does not count against the module; nothing read at all does
+    assert cq.scope_findings(scan(["Fw/Prm/ParamValid.hpp"], ["Fw/Prm/test/ut/T.hpp"]), "Fw/Prm", ["r"]).ran
+    assert not cq.scope_findings(scan([], []), "Fw/Prm", ["r"]).ran
+    assert not cq.scope_findings(scan(["Fw/PrmX/A.hpp"], []), "Fw/Prm", ["r"]).ran
+    # a scan that lists no headers says nothing about them
+    old = _sarif([], properties={"analysedUnits": ["Svc/Other/a.cpp"]})
+    assert not cq.scope_findings(old, "Fw/Prm", ["r"]).ran
+
+
+def test_header_only_verdict_needs_every_source_read_and_two_scans_are_a_union():
+    from fprime_auto_checklist import codeql as cq
+
+    def run(read, unread):
+        properties = {"analysedUnits": ["Svc/Other/a.cpp"], "analysedHeaders": read, "unreadHeaders": unread}
+        return _sarif([], properties=properties)["runs"][0]
+
+    def ran(*runs):
+        return cq.scope_findings({"version": "2.1.0", "runs": list(runs)}, "Os/Darwin", ["r"]).ran
+
+    # a source of the directory that no unit covered (not built on this platform): no verdict
+    linux = run(["Os/Darwin/error.hpp"], ["Os/Darwin/error.cpp"])
+    assert not ran(linux)
+    # the scan of the other platform read it: the union has a verdict
+    assert ran(linux, run(["Os/Darwin/error.hpp", "Os/Darwin/error.cpp"], []))
+    # a second scan that lists nothing does not clear what the first left unread
+    assert not ran(linux, {"tool": {"driver": {"name": "CodeQL", "rules": []}}, "results": []})

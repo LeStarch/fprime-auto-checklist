@@ -304,6 +304,7 @@ def included_files(
     log: Optional[Path] = None,
     failures: Optional[List[Path]] = None,
     fallback_compiler: Optional[str] = None,
+    per_unit: Optional[Dict[Path, List[str]]] = None,
 ) -> List[Path]:
     """Every file the translation units read (``-M`` on each compile command), as the compiler names it.
 
@@ -350,28 +351,32 @@ def included_files(
         # clang-tidy reads the headers clang selects, which can differ from the ones the compile
         # command's compiler selects (``#ifdef __clang__``), so both are scanned and the lists joined.
         file, directory, cmd = job
-        outputs, errors = [], []
+        outputs, errors, seen = [], [], ""
         compilers = [cmd[0]] + ([fallback_compiler] if fallback_compiler else [])
         for compiler in compilers:
             # clang-tidy defines __clang_analyzer__; the scan that stands for it must too
             extra = ["-D__clang_analyzer__"] if compiler == fallback_compiler else []
+            # the fallback is a C++ driver: a C unit has to be named as C, or its -std=c99 is refused
+            lang = ["-x", "c"] if compiler == fallback_compiler and file.suffix == ".c" else []
             try:
                 proc = subprocess.run(
-                    [compiler] + cmd[1:] + extra, cwd=str(directory), capture_output=True, text=True, check=False
+                    [compiler] + lang + cmd[1:] + extra, cwd=str(directory), capture_output=True, text=True, check=False
                 )
             except OSError as exc:
                 errors.append(f"{compiler}: {exc}")
                 continue
             if proc.returncode == 0:
                 outputs.append(proc.stdout)
+                if compiler == fallback_compiler or not fallback_compiler:
+                    seen = proc.stdout  # what clang-tidy reads, not what the build compiler alone selects
             else:
                 errors.append(f"{compiler}: {proc.stderr}")
         # The scan with clang is the one that matches clang-tidy: without it the result is not trusted.
         trusted = fallback_compiler is not None and not (errors and errors[-1].startswith(f"{fallback_compiler}:"))
-        return job, outputs, "\n".join(errors), trusted
+        return job, outputs, "\n".join(errors), trusted, seen
 
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
-        for (file, directory, cmd), outputs, err, trusted in pool.map(one, jobs):
+        for (file, directory, cmd), outputs, err, trusted, seen in pool.map(one, jobs):
             found[str(file)] = None
             if not trusted:
                 notes.append(f"include scan failed for {file}: {' '.join(cmd)}\n{err}")
@@ -380,6 +385,11 @@ def included_files(
             for out in outputs:
                 for name in shlex.split(out.replace("\\\n", " ").split(":", 1)[-1]):
                     found[os.path.join(str(directory), name)] = None
+            if per_unit is not None and trusted:
+                per_unit[file] = [
+                    os.path.join(str(directory), name)
+                    for name in shlex.split(seen.replace("\\\n", " ").split(":", 1)[-1])
+                ]
     if log is not None and notes:
         with log.open("a", encoding="utf-8") as fh:
             fh.write("\n".join(notes) + "\n")
@@ -696,6 +706,7 @@ def to_sarif(
     failed_sources: Sequence[Path] = (),
     suppressed: Sequence[Suppressed] = (),
     analysed: Optional[Sequence[Path]] = None,
+    headers: Optional[Tuple[Sequence[str], Sequence[str]]] = None,
 ) -> dict:
     """SARIF 2.1.0 with one result per unique diagnostic, CodeQL rule ids and partial fingerprints.
 
@@ -793,7 +804,18 @@ def to_sarif(
                 "automationDetails": {"id": "fprime-auto-checklist/clang-tidy/"},
                 # What was analysed: a directory with no unit here was not looked at, so it has no verdict.
                 **(
-                    {"properties": {"analysedUnits": sorted({_rel(Path(f), project) for f in analysed})}}
+                    {
+                        "properties": {
+                            "analysedUnits": sorted({_rel(Path(f), project) for f in analysed}),
+                            # Headers a fully analysed unit read, and headers on disk none read: a
+                            # directory of headers only has a verdict when all of its headers were read.
+                            **(
+                                {"analysedHeaders": list(headers[0]), "unreadHeaders": list(headers[1])}
+                                if headers
+                                else {}
+                            ),
+                        }
+                    }
                     if analysed is not None
                     else {}
                 ),
@@ -841,6 +863,46 @@ def _clang_beside(clang_tidy: str) -> Optional[str]:
     return shutil.which("clang++")
 
 
+_COVERED_SUFFIXES = SOURCE_SUFFIXES + (".hpp", ".h", ".hh", ".hxx", ".inc", ".ipp", ".tpp")
+_SKIPPED_DIR = re.compile(r"(^|/)(build-fprime-[^/]*|build-artifacts|\.[^/]+|fprime-venv|venv|node_modules)(/|$)")
+
+
+def _header_coverage(
+    project: Path, module: Path, read_by: Dict[Path, List[str]], failed: Sequence[Path]
+) -> Tuple[List[str], List[str]]:
+    """(files under ``module`` a fully analysed unit read, files under it that none read),
+    project-relative.  Sources count as well as headers: a source no unit covers (not built
+    here) is unread, so its directory is not taken as analysed on the strength of a header."""
+    project, module = project.resolve(), module.resolve()
+    bad = {Path(f).resolve() for f in failed}
+    inside = "" if module == project else _rel(module, project).rstrip("/") + "/"
+
+    def kept(path: Path) -> Optional[str]:
+        rel = _rel(path, project)
+        if rel.startswith("/") or not rel.startswith(inside) or _SKIPPED_DIR.search(rel):
+            return None
+        return rel
+
+    read = set()
+    for unit, names in read_by.items():
+        if unit.resolve() in bad:
+            continue
+        for name in names:
+            if name.endswith(_COVERED_SUFFIXES):
+                rel = kept(Path(name).resolve())
+                if rel is not None:
+                    read.add(rel)
+    on_disk = set()
+    for top, dirs, files in os.walk(module):
+        dirs[:] = [d for d in dirs if not _SKIPPED_DIR.search(d + "/")]
+        for name in files:
+            if name.endswith(_COVERED_SUFFIXES):
+                rel = kept(Path(top) / name)
+                if rel is not None:
+                    on_disk.add(rel)
+    return sorted(read), sorted(on_disk - read)
+
+
 def analyze(
     project: Path,
     module: Path,
@@ -864,6 +926,7 @@ def analyze(
     header_filter = "^" + re.escape(str(module_abs)) + "/"
     failed: List[Path] = []
     scan_failed: List[Path] = []
+    read_by: Dict[Path, List[str]] = {}
     all_diags = run(
         tidy,
         plugin_path,
@@ -883,6 +946,7 @@ def analyze(
                 work_dir / "include-scan.log",
                 failures=scan_failed,
                 fallback_compiler=_clang_beside(tidy),
+                per_unit=read_by,
             ),
         ),
     )
@@ -906,6 +970,7 @@ def analyze(
         failed_sources=failed,
         suppressed=suppressed,
         analysed=sources,
+        headers=_header_coverage(project, module_abs, read_by, failed),
     )
     out = work_dir / "checklist.sarif"
     out.write_text(json.dumps(sarif, indent=2), encoding="utf-8")

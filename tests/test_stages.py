@@ -130,7 +130,7 @@ def test_decisions_survive_rerun_and_go_stale_when_their_section_changes(tmp_pat
     assert all(rows[i].status == "YES" and rows[i].kind == results.BY_REVIEW for i in REQ_ITEMS)
     assert rows["2.12"].status == "YES" and rows["2.12"].kind == results.OVERRIDE
     assert _queue(out2) == {}
-    sdd = next((project / "Svc" / "Widget" / "docs").glob("*.md"))
+    sdd = project / "Svc" / "Widget" / "docs" / "sdd.md"
     sdd.write_text(sdd.read_text(encoding="utf-8") + "\n\nAn added paragraph.\n", encoding="utf-8")
     out3 = tmp_path / "cl3.md"
     _run(project, out3, "--stage", "design", "--previous", str(out2))
