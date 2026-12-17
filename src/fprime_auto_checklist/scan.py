@@ -181,6 +181,38 @@ def merge(base: dict, extra: dict, rules: Sequence[str]) -> Dict[str, Dict[str, 
     return counts
 
 
+def union(scans: Sequence[dict]) -> dict:
+    """One SARIF document holding the runs of all ``scans`` (the same checkout scanned on several
+    platforms).  A finding of any scan is kept; one a previous scan already holds (same rule, file
+    and line) is dropped.  Each run keeps its own record of what it analysed and what it could
+    not, so the readers see every scan's coverage: what one platform does not build is covered by
+    the scan that builds it, and a unit that failed in any scan stays failed."""
+    out: dict = {}
+    seen: Set[Tuple[str, str, int]] = set()
+    for scan in scans:
+        scan = copy.deepcopy(well_formed(scan))
+        if not out:
+            out = {k: v for k, v in scan.items() if k != "runs"}
+            out["runs"] = []
+        for run in scan.get("runs") or []:
+            roots = _roots(run)
+            kept, here = [], set()
+            for result in run.get("results") or []:
+                locations = result.get("locations") if isinstance(result, dict) else None
+                physical = (locations[0].get("physicalLocation") or {}) if locations else {}
+                uri = _uri(str((physical.get("artifactLocation") or {}).get("uri") or ""), roots)
+                line = (physical.get("region") or {}).get("startLine") or 0
+                key = (_rule(result, run), uri, line if isinstance(line, int) else 0)
+                if uri and key in seen:
+                    continue
+                here.add(key)
+                kept.append(result)
+            seen |= here
+            run["results"] = kept
+            out["runs"].append(run)
+    return out or {"version": "2.1.0", "runs": []}
+
+
 def failed_units(sarif: dict) -> List[str]:
     """Project-relative paths of the translation units the scan could not analyse."""
     out = []

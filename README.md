@@ -606,6 +606,12 @@ re-opened by the other engine; each result of a fed rule is marked
 `properties.engines`: `both`, `clang-tidy-only` or `codeql-only`. `merge-sarif` does the same for
 a scan that already ran.
 
+Scans of the same checkout made on several platforms (Linux and macOS, say) are joined with
+`union-sarif --sarif linux.sarif --sarif macos.sarif -o checklist.sarif`. A finding of either scan
+counts, and appears once; a directory only one platform builds is covered by that platform's
+scan; a translation unit that failed to analyse on any platform leaves its component unchecked.
+A scan that cannot be read fails the command.
+
 **4. Pull requests get a summary, the nightly gets the record.** `summary` reads the checklist
 JSON of every module plus the evidence and writes a Markdown report with only:
 

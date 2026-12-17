@@ -807,3 +807,44 @@ def test_header_only_verdict_needs_every_source_read_and_two_scans_are_a_union()
     assert ran(linux, run(["Os/Darwin/error.hpp", "Os/Darwin/error.cpp"], []))
     # a second scan that lists nothing does not clear what the first left unread
     assert not ran(linux, {"tool": {"driver": {"name": "CodeQL", "rules": []}}, "results": []})
+
+
+def test_union_keeps_each_scan_coverage_and_drops_a_finding_already_held(tmp_path):
+    from fprime_auto_checklist import cli
+    from fprime_auto_checklist import codeql as cq
+
+    def failed(uri):
+        note = {"descriptor": {"id": "translation-unit-failed"}, "properties": {"uri": uri}}
+        return [{"toolExecutionNotifications": [note]}]
+
+    linux = _sarif(
+        [_result(uri="Os/File.cpp", line=4), _result(uri="Os/Linux/a.cpp", line=2)],
+        properties={"analysedUnits": ["Os/File.cpp", "Os/Linux/a.cpp", "Svc/Foo/a.cpp"]},
+    )
+    macos = _sarif(
+        [_result(uri="Os/File.cpp", line=4), _result(uri="Os/File.cpp", line=9), _result(uri="Os/Darwin/b.cpp")],
+        properties={"analysedUnits": ["Os/File.cpp", "Os/Darwin/b.cpp"]},
+        invocations=failed("Svc/Foo/a.cpp"),
+    )
+    joined = scan.union([linux, macos])
+    assert len(linux["runs"][0]["results"]) == 2 and len(macos["runs"][0]["results"]) == 3  # inputs untouched
+    assert [len(run["results"]) for run in joined["runs"]] == [2, 2]
+    # found on either platform, once
+    assert sorted(f.line for f in cq.scope_findings(joined, "Os", ["r"]).findings["r"]) == [2, 3, 4, 9]
+    # a directory only one platform builds is covered by that platform's scan
+    assert not cq.scope_findings(linux, "Os/Darwin", ["r"]).ran
+    assert cq.scope_findings(joined, "Os/Darwin", ["r"]).ran and cq.scope_findings(joined, "Os/Linux", ["r"]).ran
+    # a unit that failed on one platform is not cleared by the other
+    assert cq.scope_findings(linux, "Svc/Foo", ["r"]).ran and not cq.scope_findings(joined, "Svc/Foo", ["r"]).ran
+    assert scan.union([joined, macos])["runs"][2]["results"] == []
+
+    paths = []
+    for name, doc in (("linux", linux), ("macos", macos)):
+        paths.append(tmp_path / f"{name}.sarif")
+        paths[-1].write_text(json.dumps(doc), encoding="utf-8")
+    out = tmp_path / "out" / "union.sarif"
+    assert cli.main(["union-sarif", "--sarif", str(paths[0]), "--sarif", str(paths[1]), "-o", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8")) == joined
+    # a scan that cannot be read fails the union: it is not left out
+    paths[1].write_text("[]", encoding="utf-8")
+    assert cli.main(["union-sarif", "--sarif", str(paths[0]), "--sarif", str(paths[1]), "-o", str(out)]) == 2
