@@ -883,16 +883,25 @@ def test_union_refuses_a_scan_that_does_not_say_what_it_analysed(tmp_path):
     assert not (tmp_path / "o").exists()
 
 
-def test_union_drops_an_unused_suppression_report_where_another_platform_uses_it():
+def test_union_drops_an_unused_suppression_report_only_where_another_platform_uses_that_check():
     units = {"analysedUnits": ["Svc/Foo/a.cpp"]}
     rules = ("r", "cpp/fprime/suppression-format")
     mark = [{"kind": "inSource", "justification": "why"}]
-    linux = _sarif([_result(line=5, suppressions=mark)], rules=rules, properties=units)
-    unused = _result(rule="cpp/fprime/suppression-format", line=4, text="Unused suppression: NOLINTNEXTLINE(x) but ...")
-    elsewhere = _result(
-        rule="cpp/fprime/suppression-format", line=20, text="Unused suppression: NOLINTNEXTLINE(x) but ..."
-    )
-    macos = _sarif([unused, elsewhere], rules=rules, properties=units)
-    for order in ([linux, macos], [macos, linux]):
-        kept = [r for run in scan.union(order)["runs"] for r in run["results"]]
-        assert sorted(r["locations"][0]["physicalLocation"]["region"]["startLine"] for r in kept) == [5, 20]
+
+    def unused(line, check="x"):
+        text = f"Unused suppression: NOLINTNEXTLINE({check}) but {check} reports nothing on the next line; remove it."
+        return _result(rule="cpp/fprime/suppression-format", line=line, text=text)
+
+    def lines(docs):
+        kept = [r for run in scan.union(docs)["runs"] for r in run["results"]]
+        return sorted(r["locations"][0]["physicalLocation"]["region"]["startLine"] for r in kept)
+
+    held = _result(line=5, suppressions=mark, properties={"clangTidyCheck": "x"})
+    linux = _sarif([held], rules=rules, properties=units)
+    macos = _sarif([unused(4), unused(20)], rules=rules, properties=units)
+    assert lines([linux, macos]) == [5, 20] and lines([macos, linux]) == [5, 20]
+    # another check named in the same comment, used on no platform, stays reported
+    both = _sarif([held, unused(4, "y")], rules=rules, properties=units)
+    assert lines([both]) == [4, 5] and lines([both, macos]) == [4, 5, 20] and lines([macos, both]) == [4, 5, 20]
+    # the scan's own suppressed result does not clear its own report
+    assert lines([_sarif([held, unused(4)], rules=rules, properties=units)]) == [4, 5]

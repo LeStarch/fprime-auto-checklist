@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import posixpath
+import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 BOTH, BASE_ONLY, EXTRA_ONLY = "both", "clang-tidy-only", "codeql-only"
@@ -226,30 +227,40 @@ def union(scans: Sequence[dict]) -> dict:
 
 
 _UNUSED_SUPPRESSION_RULE = "cpp/fprime/suppression-format"
+# The report of clang_tidy.apply_suppressions for a suppression nothing needed; group 1 is the check it names.
+_UNUSED_SUPPRESSION = re.compile(r"Unused suppression: NOLINTNEXTLINE\(([^()]+)\) ")
 
 
 def _drop_suppressions_used_elsewhere(runs: List[dict]) -> None:
     """A suppression one platform needs is reported unused by a platform with no finding there:
-    drop that report where any scan holds a suppressed result on the line below it."""
+    drop that report where another scan holds a result of the named check, suppressed, on the line
+    below it."""
 
     def place(result: dict) -> Tuple[str, int]:
         locations = result.get("locations") or [{}]
-        physical = locations[0].get("physicalLocation") or {}
+        physical = (locations[0] if isinstance(locations[0], dict) else {}).get("physicalLocation") or {}
         line = (physical.get("region") or {}).get("startLine")
         return str((physical.get("artifactLocation") or {}).get("uri") or ""), line if isinstance(line, int) else 0
 
-    used = {place(r) for run in runs for r in run.get("results") or [] if isinstance(r, dict) and r.get("suppressions")}
-    for run in runs:
-        run["results"] = [
-            r
-            for r in run.get("results") or []
-            if not (
-                isinstance(r, dict)
-                and r.get("ruleId") == _UNUSED_SUPPRESSION_RULE
-                and str((r.get("message") or {}).get("text") or "").startswith("Unused suppression")
-                and (place(r)[0], place(r)[1] + 1) in used
-            )
-        ]
+    used: Dict[Tuple[str, int, str], Set[int]] = {}
+    for index, run in enumerate(runs):
+        for result in run.get("results") or []:
+            if isinstance(result, dict) and result.get("suppressions"):
+                check = str((result.get("properties") or {}).get("clangTidyCheck") or "")
+                if check:
+                    used.setdefault((*place(result), check), set()).add(index)
+
+    def used_elsewhere(result: object, index: int) -> bool:
+        if not isinstance(result, dict) or result.get("ruleId") != _UNUSED_SUPPRESSION_RULE:
+            return False
+        named = _UNUSED_SUPPRESSION.match(str((result.get("message") or {}).get("text") or ""))
+        if not named:
+            return False
+        uri, line = place(result)
+        return bool(used.get((uri, line + 1, named.group(1)), set()) - {index})
+
+    for index, run in enumerate(runs):
+        run["results"] = [r for r in run.get("results") or [] if not used_elsewhere(r, index)]
 
 
 def failed_units(sarif: dict) -> List[str]:
