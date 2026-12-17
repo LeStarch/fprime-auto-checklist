@@ -74,6 +74,10 @@ class ClangTidyError(RuntimeError):
     """The clang-tidy backend could not run."""
 
 
+class NoTranslationUnits(ClangTidyError):
+    """The build holds no translation unit of the module."""
+
+
 @dataclass(frozen=True)
 class Rule:
     id: str
@@ -887,11 +891,17 @@ def _clang_beside(clang_tidy: str) -> Optional[str]:
 
 
 _COVERED_SUFFIXES = SOURCE_SUFFIXES + (".hpp", ".h", ".hh", ".hxx", ".inc", ".ipp", ".tpp")
-_SKIPPED_DIR = re.compile(r"(^|/)(build-fprime-[^/]*|build-artifacts|\.[^/]+|fprime-venv|venv|node_modules)(/|$)")
+_SKIPPED_DIR = re.compile(
+    r"(^|/)(build-fprime-[^/]*|build-artifacts|\.[^/]+|[^/]+\.work|fprime-venv|venv|node_modules)(/|$)"
+)
 
 
 def _header_coverage(
-    project: Path, module: Path, read_by: Dict[Path, List[str]], failed: Sequence[Path]
+    project: Path,
+    module: Path,
+    read_by: Dict[Path, List[str]],
+    failed: Sequence[Path],
+    scratch: Optional[Path] = None,
 ) -> Tuple[List[str], List[str]]:
     """(files under ``module`` a fully analysed unit read, files under it that none read),
     project-relative.  Sources count as well as headers: a source no unit covers (not built
@@ -900,7 +910,11 @@ def _header_coverage(
     bad = {Path(f).resolve() for f in failed}
     inside = "" if module == project else _rel(module, project).rstrip("/") + "/"
 
+    scratch = scratch.resolve() if scratch is not None else None
+
     def kept(path: Path) -> Optional[str]:
+        if scratch is not None and scratch in path.resolve().parents:
+            return None  # the scan's own overlay copies and stubs are not the module's files
         rel = _rel(path, project)
         if rel.startswith("/") or not rel.startswith(inside) or _SKIPPED_DIR.search(rel):
             return None
@@ -926,6 +940,113 @@ def _header_coverage(
     return sorted(read), sorted(on_disk - read)
 
 
+_HEADER_SUFFIXES = (".hpp", ".h", ".hh", ".hxx")
+
+
+def _analyze_unread_headers(
+    tidy: str,
+    plugin: Path,
+    compdb: Path,
+    project: Path,
+    module: Path,
+    work_dir: Path,
+    header_filter: str,
+    checks: str,
+    jobs: Optional[int],
+    read_by: Dict[Path, List[str]],
+    failed: Sequence[Path],
+) -> List[Diagnostic]:
+    """Analyse on its own each header of ``module`` that no translation unit read.
+
+    A header nothing includes (an interface library, a header only deployments use) is given
+    a translation unit that includes it alone, compiled as the nearest unit of the build is.
+    One that parses is added to ``read_by`` and its diagnostics are returned.  One that does
+    not (it is not self-contained) stays unread: nothing is known about it, as before.
+    Headers of tests are left out, as test code is.
+    """
+    unread = [
+        project / rel
+        for rel in _header_coverage(project, module, read_by, failed, work_dir)[1]
+        if rel.endswith(_HEADER_SUFFIXES) and "/test/" not in "/" + rel
+    ]
+    try:
+        entries = json.loads(compdb.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    donors = []
+    for entry in entries:
+        try:
+            file = Path(entry["file"])
+            file = (file if file.is_absolute() else Path(entry.get("directory", ".")) / file).resolve()
+            args = list(entry["arguments"]) if "arguments" in entry else shlex.split(entry["command"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if file.suffix in SOURCE_SUFFIXES and file.suffix != ".c" and not _SKIPPED_DIR.search(_rel(file, project)):
+            donors.append((file, entry, args))
+    if not unread or not donors:
+        return []
+    out_dir = work_dir / "direct-headers"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stubs: Dict[Path, Path] = {}
+    added = []
+    for index, header in enumerate(unread):
+        # The unit that shares the most of the header's path: its include paths and definitions are the likeliest to fit
+        donor, entry, args = max(
+            donors, key=lambda d: (len(os.path.commonpath([str(d[0]), str(header)])), -len(str(d[0])), str(d[0]))
+        )
+        stub = out_dir / f"{index}-{header.stem}.cpp"
+        stub.write_text(f'#include "{header}"\n', encoding="utf-8")
+        command, skip = [], False
+        for arg in args:
+            if skip:
+                skip = False
+            elif arg == "-o":
+                skip = True
+            elif arg.startswith("-o") or Path(arg).name == donor.name:
+                pass
+            else:
+                command.append(arg)
+        added.append({"directory": entry.get("directory", "."), "file": str(stub), "arguments": command + [str(stub)]})
+        stubs[stub.resolve()] = header
+    database = out_dir / "compile_commands.json"
+    database.write_text(json.dumps(added), encoding="utf-8")
+    units = sorted(stubs)
+    scan_failed: List[Path] = []
+    run_failed: List[Path] = []
+    seen: Dict[Path, List[str]] = {}
+    files = included_files(
+        database,
+        units,
+        out_dir / "include-scan.log",
+        failures=scan_failed,
+        fallback_compiler=_clang_beside(tidy),
+        per_unit=seen,
+    )
+    try:
+        diags = run(
+            tidy,
+            plugin,
+            database,
+            units,
+            out_dir / "clang-tidy.log",
+            header_filter=header_filter,
+            checks=checks,
+            jobs=jobs,
+            failures=run_failed,
+            overlay=nolint_overlay(module, out_dir, files),
+        )
+    except ClangTidyError:
+        return []
+    bad = {f.resolve() for f in scan_failed + run_failed}
+    for unit, names in seen.items():
+        if unit.resolve() not in bad:
+            read_by[unit] = names
+    good = {str(header) for stub, header in stubs.items() if stub not in bad}
+    # A finding is kept when a header that parsed on its own is where it is; the rest belongs to a failed unit
+    reached = {os.path.realpath(n) for unit, names in seen.items() if unit.resolve() not in bad for n in names}
+    return [d for d in diags if os.path.realpath(d.file) in reached or d.file in good]
+
+
 def analyze(
     project: Path,
     module: Path,
@@ -943,7 +1064,7 @@ def analyze(
     compdb = find_compile_commands(project, compile_commands)
     sources = module_sources(compdb, module)
     if not sources:
-        raise ClangTidyError(f"no translation units of {module} in {compdb}; build the module first")
+        raise NoTranslationUnits(f"no translation units of {module} in {compdb}; build the module first")
     rule_list = rules()
     module_abs = module.resolve()
     header_filter = "^" + re.escape(str(module_abs)) + "/"
@@ -974,6 +1095,19 @@ def analyze(
         ),
     )
     failed = list(dict.fromkeys(failed + [f for f in scan_failed if f not in failed]))
+    all_diags += _analyze_unread_headers(
+        tidy,
+        plugin_path,
+        compdb,
+        project,
+        module_abs,
+        work_dir,
+        header_filter,
+        checks_argument(rule_list),
+        jobs,
+        read_by,
+        failed,
+    )
     diags, suppressed, issues = apply_suppressions(
         all_diags, module_abs, check_to_rule(rule_list), report_unused=not failed
     )
@@ -993,7 +1127,7 @@ def analyze(
         failed_sources=failed,
         suppressed=suppressed,
         analysed=sources,
-        headers=_header_coverage(project, module_abs, read_by, failed),
+        headers=_header_coverage(project, module_abs, read_by, failed, work_dir),
     )
     out = work_dir / "checklist.sarif"
     out.write_text(json.dumps(sarif, indent=2), encoding="utf-8")

@@ -263,6 +263,7 @@ def scope_findings(sarif: dict, module_rel: str, rules: Sequence[str], tool: str
             tool=tool,
             reason=f"the scan analysed no translation unit of {module_rel}; build the module first",
             rules_run=sorted(set(rules_run)),
+            unbuilt=True,
         )
 
     # Autocode is set aside from the findings, so an autocoded unit that did not parse loses nothing.

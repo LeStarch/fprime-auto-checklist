@@ -690,3 +690,25 @@ def test_own_stdlib_arguments_only_on_macos_and_only_when_installed(tmp_path, mo
     ]
     monkeypatch.setattr(ct.sys, "platform", "linux")
     assert ct._own_stdlib_arguments(str(tidy)) == []
+
+
+def test_a_header_no_unit_includes_is_analysed_on_its_own(tmp_path):
+    code = "inline long twice(long x) {\n    long a = x + x;\n    return a;\n}\n"
+    files = {
+        "Mod/A.cpp": "void nothing() {}\n",
+        "Mod/Lone.hpp": code,
+        "Mod/Needy.hpp": "inline Missing needy(Missing x) {\n    return x;\n}\n",  # not self-contained
+        "Mod/test/Helper.hpp": code,
+    }
+    baseline, _ = _analyze(tmp_path / "a", {"Mod/A.cpp": '#include "Mod/Lone.hpp"\n', "Mod/Lone.hpp": code})
+    found, _ = _analyze(tmp_path / "b", files)
+    assert baseline and found == baseline  # the same findings as when a unit includes it
+    sarif = json.loads((tmp_path / "b" / "work" / "checklist.sarif").read_text())
+    properties = sarif["runs"][0]["properties"]
+    assert properties["analysedUnits"] == ["Mod/A.cpp"]
+    assert "Mod/Lone.hpp" in properties["analysedHeaders"]
+    assert properties["unreadHeaders"] == ["Mod/Needy.hpp", "Mod/test/Helper.hpp"]
+    assert all(
+        "Lone.hpp" in r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        for r in sarif["runs"][0]["results"]
+    )

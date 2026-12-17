@@ -920,3 +920,79 @@ def test_union_drops_an_unused_suppression_report_only_where_another_platform_us
     assert lines([both]) == [4, 5] and lines([both, macos]) == [4, 5, 20] and lines([macos, both]) == [4, 5, 20]
     # the scan's own suppressed result does not clear its own report
     assert lines([_sarif([held, unused(4)], rules=rules, properties=units)]) == [4, 5]
+
+
+def test_a_module_built_only_for_tests_is_not_applicable(tmp_path):
+    from fprime_auto_checklist.cli import test_only_reason as reason
+
+    count = iter(range(1000))
+
+    def module(cmake, files=("Helper.cpp", "Helper.hpp"), name=None):
+        directory = tmp_path / (name or f"M{next(count)}")
+        directory.mkdir(parents=True)
+        (directory / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
+        for file in files:
+            (directory / file).parent.mkdir(parents=True, exist_ok=True)
+            (directory / file).write_text("", encoding="utf-8")
+        return directory
+
+    guarded = "if (BUILD_TESTING)\n  register_fprime_module(SOURCES ${CMAKE_CURRENT_LIST_DIR}/Helper.cpp)\nendif()\n"
+    ut = "register_fprime_ut(SOURCES main.cpp)\n"
+    assert "BUILD_TESTING" in reason(module(guarded), tmp_path)
+    assert "BUILD_TESTING" in reason(module('set(X "a # b :)")\n' + guarded + ut), tmp_path)
+    nested = "if(BUILD_TESTING)\n if(A)\n  add_library(H Helper.cpp)\n endif()\nendif()\n"
+    assert "BUILD_TESTING" in reason(module(nested), tmp_path)
+    assert "test code" in reason(module("register_fprime_module()\n", files=("test/ut/main.cpp",)), tmp_path)
+    # Anything built without BUILD_TESTING, or a file the rule cannot read plainly, is not excused
+    flight = ("Flight.cpp", "Flight.hpp")
+    for cmake in (
+        guarded + "register_fprime_module(SOURCES Other.cpp)\n",
+        "register_fprime_module(SOURCES Helper.cpp)\n",
+        guarded.replace("endif()", "else()\n register_fprime_module()\nendif()"),
+        "# register_fprime_module()\n",
+        "add_library(Foo Helper.cpp)\n" + ut,
+        "register_os_implementation(Helper.cpp)\n" + ut,
+        "my_component(Helper.cpp)\n" + ut,
+        "REGISTER_FPRIME_MODULE(SOURCES Helper.cpp)\n" + ut,
+        "include(flight.cmake)\n" + ut,
+        "add_fprime_subdirectory(impl)\n" + ut,
+        "target_sources(Other PRIVATE Helper.cpp)\n" + guarded,
+        "if(BUILD_TESTING)\n register_fprime_ut(SOURCES Helper.cpp)\n return()\nendif()\nadd_library(F Helper.cpp)\n",
+        "if(BUILD_TESTING)\n if(A)\n endif()\nelse()\n add_library(F Helper.cpp)\nendif()\n" + ut,
+        "if(BUILD_TESTING AND X)\n register_fprime_module(SOURCES Helper.cpp)\nendif()\n",
+        "if(BUILD_TESTING)\n register_fprime_module(SOURCES Helper.cpp\n",
+        "#[[\nif(BUILD_TESTING)\n]]\nregister_fprime_module(SOURCES Helper.cpp)\n#[[\nendif()\n]]\n" + ut,
+        'set(D "x#y")\nadd_library(M Helper.cpp)\nmessage(STATUS "ok :)")\n' + ut,
+        'set(O "(")\nadd_library(M Helper.cpp)\nset(C ")")\n' + ut,
+        "set(O [[(]])\nadd_library(M Helper.cpp)\nset(C [[)]])\n" + ut,
+        "register_fprime_ut(SOURCES test/ut/main.cpp Helper.cpp HEADERS Helper.hpp)\n",
+        "if(BUILD_TESTING)\n foreach(X A)\n  register_fprime_module(SOURCES Helper.cpp)\n endforeach()\nendif()\n",
+        "if(BUILD_TESTING)\n register_fprime_module(SOURCES ${SRC})\nendif()\n",
+        "set(BUILD_TESTING ON)\n" + guarded,
+    ):
+        assert reason(module(cmake), tmp_path) == "", cmake
+    assert reason(module(guarded + ut, files=flight), tmp_path) == ""  # sources no guarded command names
+    assert reason(module(ut, files=("Flight.hpp",)), tmp_path) == ""
+    assert reason(module(guarded, files=("Helper.cpp", "Flight.tpp")), tmp_path) == ""
+    assert reason(module(guarded, files=()), tmp_path) == ""
+    # A name is a path: a test file of the same name, or a source elsewhere of the same stem, names nothing
+    same = "if(BUILD_TESTING)\n register_fprime_module(SOURCES test/ut/Queue.cpp)\nendif()\n"
+    assert reason(module(same, files=("Queue.hpp", "test/ut/Queue.cpp")), tmp_path) == ""
+    assert reason(module(same, files=("impl/Queue.cpp", "test/ut/Queue.cpp")), tmp_path) == ""
+    # A ``test`` directory above the module says nothing about the module
+    assert reason(module("register_fprime_module(SOURCES Helper.cpp)\n", name="test/Deployment/Comp"), tmp_path) == ""
+    assert reason(tmp_path / "missing", tmp_path) == ""
+
+
+def test_not_applicable_analysis_rows_read_na():
+    from fprime_auto_checklist.checklist import ITEMS
+    from fprime_auto_checklist.results import NA, CodeqlEvidence, judge_all
+
+    def rows(evidence):
+        return {v.item.id: v.status for v in judge_all({}, evidence)}
+
+    plain = rows(CodeqlEvidence(ran=False, tool="clang-tidy", reason="no unit"))
+    excused = rows(CodeqlEvidence(ran=False, tool="clang-tidy", reason="no unit", not_applicable="test code"))
+    changed = {i for i in plain if plain[i] != excused[i]}
+    assert changed and all(excused[i] == NA for i in changed)
+    assert len(ITEMS) == len(excused)

@@ -179,7 +179,118 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     q.add_argument("--codeql-threads", type=int, default=0, help="Threads for the analysis (0 = all cores)")
 
 
+_CMAKE_COMMAND = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+_CMAKE_HERE = re.compile(r"^\$\{CMAKE_CURRENT_(LIST|SOURCE)_DIR\}/")
+#: Commands that build nothing, so they may stand outside the BUILD_TESTING block
+_CMAKE_INERT = {"set", "message", "restrict_platforms", "cmake_minimum_required", "include_guard"}
+_CMAKE_REGISTRATION = re.compile(r"^(register_fprime_\w+|add_library|add_executable)$")
+
+
+def _cmake_commands(text: str) -> Optional[List[Tuple[str, List[str]]]]:
+    """The commands of a CMakeLists.txt in order as (lower-case name, arguments).
+
+    None for a file this does not read with certainty: a bracket argument or bracket
+    comment, an unclosed string or parenthesis, a parenthesis inside the arguments."""
+    plain, strings, at = [], [], 0
+    while at < len(text):  # comments go, each string becomes a placeholder word
+        char = text[at]
+        if char == "[" and re.match(r"\[=*\[", text[at:]):
+            return None
+        if char == "#":
+            if re.match(r"#\[=*\[", text[at:]):
+                return None
+            end = text.find("\n", at)
+            at = len(text) if end < 0 else end
+        elif char == '"':
+            end = at + 1
+            while end < len(text) and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            if end >= len(text):
+                return None
+            plain.append(f" \x00{len(strings)}\x00 ")
+            strings.append(text[at + 1 : end])
+            at = end + 1
+        else:
+            plain.append(char)
+            at += 1
+    text, commands, at = "".join(plain), [], 0
+    while True:
+        match = _CMAKE_COMMAND.search(text, at)
+        if match is None:
+            return commands if "(" not in text[at:] and ")" not in text[at:] else None
+        end = text.find(")", match.end())
+        if end < 0 or "(" in text[match.end() : end] or ")" in text[at : match.start()]:
+            return None
+        words = [strings[int(w[1:-1])] if w.startswith("\x00") else w for w in text[match.end() : end].split()]
+        commands.append((match.group(1).lower(), words))
+        at = end + 1
+
+
+def test_only_reason(module: Path, project: Path) -> str:
+    """Why ``module`` holds no code the static analysis is meant for, or "" when it may hold some.
+
+    The analysis leaves test code out.  A module is test code when every C or C++ file of
+    it is under a ``test`` directory of the module, or when its CMakeLists.txt builds
+    something only inside ``if(BUILD_TESTING)`` and names there, or in a unit test, every
+    file that is not under ``test`` (a header may instead sit beside a source so named).  Anything else
+    in the file (a command this does not know, an ``else``, a ``return``, a file no guarded
+    command names, a unit test alone) says nothing: the module is not excused.
+    """
+    try:
+        files = [p for p in module.rglob("*") if p.name.endswith(ct._COVERED_SUFFIXES) and p.is_file()]
+    except OSError:
+        return ""
+    if not files:
+        return ""
+    flight = [p for p in files if "test" not in p.relative_to(module).parts[:-1]]
+    if not flight:
+        return "every source of the module is test code"
+    try:
+        commands = _cmake_commands((module / "CMakeLists.txt").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if commands is None:
+        return ""
+    guards: List[bool] = []  # one per open if(): whether it is a plain if(BUILD_TESTING)
+    named, registered = set(), False
+    for name, words in commands:
+        if "BUILD_TESTING" in words and name != "if":
+            return ""  # the file sets the switch itself
+        if name == "if":
+            guards.append(words == ["BUILD_TESTING"])
+        elif name == "endif":
+            if not guards:
+                return ""
+            guards.pop()
+        elif name == "register_fprime_ut" or (any(guards) and (name == "set" or _CMAKE_REGISTRATION.match(name))):
+            registered = registered or (any(guards) and name != "set")
+            named |= {
+                os.path.normpath(module / _CMAKE_HERE.sub("", word))
+                for word in words
+                if "$" not in _CMAKE_HERE.sub("", word)
+            }
+        elif any(guards) or name not in _CMAKE_INERT:
+            return ""
+    if guards or not registered:
+        return ""
+    for path in flight:
+        beside = [path.with_suffix(suffix) for suffix in ct.SOURCE_SUFFIXES if path.suffix not in ct.SOURCE_SUFFIXES]
+        if not any(os.path.normpath(candidate) in named for candidate in [path] + beside):
+            return ""
+    return "the module is built only for unit tests (BUILD_TESTING)"
+
+
 def _codeql_phase(
+    args: argparse.Namespace, project: Path, module: Path, work_dir: Path, log: io.StringIO
+) -> Tuple[CodeqlEvidence, Optional[Path]]:
+    """Run (or reuse) the analysis and scope it to ``module``; test-only modules it did not cover are N/A."""
+    evidence, sarif = _analysis_phase(args, project, module, work_dir, log)
+    if evidence.unbuilt:  # only a module the build holds nothing of: never a missing tool or a failed unit
+        evidence.not_applicable = test_only_reason(module, project)
+    return evidence, sarif
+
+
+def _analysis_phase(
     args: argparse.Namespace, project: Path, module: Path, work_dir: Path, log: io.StringIO
 ) -> Tuple[CodeqlEvidence, Optional[Path]]:
     """Run (or reuse) the CodeQL analysis and scope it to ``module``."""
@@ -202,7 +313,8 @@ def _codeql_phase(
             )
         except ct.ClangTidyError as exc:
             log.write(f"clang-tidy: {exc}\n")
-            return CodeqlEvidence(ran=False, tool="clang-tidy", reason=str(exc)), None
+            unbuilt = isinstance(exc, ct.NoTranslationUnits)
+            return CodeqlEvidence(ran=False, tool="clang-tidy", reason=str(exc), unbuilt=unbuilt), None
         return cq.scope_findings(cq.load_sarif(sarif), module_rel, rules, tool="clang-tidy"), sarif
     if sarif is None:
         decision = cq.license_gate(project, args.codeql_license_ack)
@@ -422,7 +534,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"wrote {output}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
     if queue is not None:
         print(f"stage {args.stage}: {len(queue)} row(s) to decide -> " + ", ".join(e.id for e in queue))
-    if not args.skip_codeql and not codeql_evidence.ran:
+    if not args.skip_codeql and not codeql_evidence.ran and not codeql_evidence.not_applicable:
         print(f"{codeql_evidence.tool} did not run: {codeql_evidence.reason}", file=sys.stderr)
         return EXIT_CODEQL_UNAVAILABLE
     return EXIT_ITEMS_FAILED if counts.get(NO) else EXIT_OK
