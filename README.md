@@ -578,7 +578,10 @@ never speaks for its parent.
   deployment build it must have) the builds have run, so what none reported is NO: 5.2 for a
   component no deployment instantiates (a named deployment that did not report is named in the
   row), and 2.17 for an FPP model no build reported auto-code for.  Without either flag (a pull
-  request, a local run) both stay UNCHECKED.
+  request, a local run) 5.2 stays UNCHECKED.  2.17 is decided alike there once any build has
+  reported auto-code: NO for a directory whose own build passed and reported none, UNCHECKED while
+  its build has not reported; the local `fpp-check` alone is a YES only with no auto-code
+  evidence at all.
 - Human evidence is kept. `docs/hardware-run.md`, `decide` decisions, overrides and audits
   (`--previous`) work as without `--evidence`. When a local result and CI disagree the row is NO
   and quotes both.
@@ -616,10 +619,25 @@ A scan that cannot be read fails the command.
 JSON of every module plus the evidence and writes a Markdown report with only:
 
 - rows that stopped being YES (to NO, UNCHECKED, REVIEW, or gone) or turned NO to YES against the
-  published checklists of the base branch (`--baseline`; not for a component that has none);
+  published checklists of the base branch (`--baseline`; not for a component that has none), in
+  the components the changed files can reach;
 - NO rows of the components whose files the pull request changes (`--changed-files`);
-- components whose line coverage dropped by more than `--coverage-drop` points (default 1), in any
-  component, since a drop is a change the pull request made.
+- components whose line coverage dropped by more than `--coverage-drop` points (default 1), among
+  the components the changed files can reach.
+
+The changed files reach the components that own one and every component built with one of those:
+`dependencies` and `ut-dependencies` records name the module directories each links
+(`modules`), followed transitively.  A component the records name nothing for is reached when a
+build or test of it failed, since what it uses is then unknown.  A changed build file outside
+every component (`cmake/`, a top-level `CMakeLists.txt`) reaches all of them; documentation,
+`.github/` and dot-files reach none.  A row that differs anywhere else is not the pull request's
+doing: it is left out of the report, printed as a workflow warning and returned as
+`unrelated_rows` in `--json-output`.  Row 3.37 is decided from `--sarif` (the scans of every
+platform joined), which can add findings to the result of the job that filled the checklist.
+
+`--expect-no-change` exits 4 if the report would list any row, in any component: run on a
+commit's own artifacts against the record of that commit, it checks that the record and the
+summary decide alike.
 
 Evidence is used for a checklist only when it is of the commit that checklist was filled at.
 

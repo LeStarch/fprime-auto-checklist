@@ -903,6 +903,9 @@ def cmd_summary(args: argparse.Namespace) -> int:
             f"::warning::checklist row {row['id']} of {row['module']} is {row['now']} here and {row['was']} in the "
             "published record, and the changed files do not reach it"
         )
+    if args.expect_no_change and not (args.baseline and args.baseline.is_dir()):
+        print("error: --expect-no-change needs the --baseline to compare with", file=sys.stderr)
+        return EXIT_USAGE
     if args.expect_no_change and (unrelated or facts["changed_rows"]):
         print(
             f"error: {len(unrelated) + len(facts['changed_rows'])} row(s) differ from the published record",
@@ -1028,8 +1031,9 @@ def build_parser() -> argparse.ArgumentParser:
     summ.add_argument(
         "--expect-no-change",
         action="store_true",
-        help="Exit 4 if any row differs from --baseline: the check that the record of a commit and "
-        "the pull-request summary of the same commit's evidence decide the rows alike",
+        help="Exit 4 if the summary would list a row as changed from --baseline in any module (a YES "
+        "that is no longer one, a NO that is now YES): the check that the record of a commit and the "
+        "pull-request summary of the same commit's evidence decide the rows alike",
     )
     summ.add_argument("--output", "-o", type=Path, required=True)
     summ.add_argument("--json-output", type=Path, default=None)

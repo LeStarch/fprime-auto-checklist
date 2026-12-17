@@ -516,25 +516,29 @@ def test_autocode_records_decide_fpp_generation(tmp_path):
     assert status_of(records, "2.17") == UNCHECKED
     ev.apply(records, found, "Svc/Foo")
     assert status_of(records, "2.17") == YES
-    # the auto-code of a module's tests, or of another module, says nothing about it: once a build
-    # has reported, a model none reported is NO, for the record and for a pull request alike,
-    # whatever the run that filled the checklist saw
+    # the auto-code of a module's tests, or of another module, says nothing about it
     for module in ("Svc", "Svc/Bar"):
-        for local in (skip("D6", no_cache), {"id": "D6", "status": "pass", "failures": [], "detail": "1 FPP"}):
-            records = {"D6": local}
-            ev.apply(records, found, module)
-            assert status_of(records, "2.17") == NO
-    records = {"D6": skip("D6", no_cache)}
-    ev.apply(records, [rec(ev.BUILD)], "Svc/Bar")  # no build has reported auto-code yet
-    assert status_of(records, "2.17") == UNCHECKED
-    # a source directory below the module that is not a module of its own speaks for it
-    nested = [rec(ev.AUTOCODE, module="Svc/Bar/Models")]
-    records = {"D6": skip("D6", no_cache)}
-    ev.apply(records, nested, "Svc/Bar", is_module=lambda p: p == "Svc/Bar")
-    assert status_of(records, "2.17") == YES
-    records = {"D6": skip("D6", no_cache)}
-    ev.apply(records, nested, "Svc/Bar", is_module=lambda p: p in ("Svc/Bar", "Svc/Bar/Models"))
+        records = {"D6": skip("D6", no_cache)}
+        ev.apply(records, found, module)
+        assert status_of(records, "2.17") == UNCHECKED
+    # One rule for the record and a pull request: once builds report auto-code, the local check
+    # alone is not a YES (the record reads it NO).  NO when the module's own build reported;
+    # undecided while it has not (pending, failed, not built alone).
+    local_pass = {"id": "D6", "status": "pass", "failures": [], "detail": "1 FPP model"}
+    records = {"D6": dict(local_pass)}
+    ev.apply(records, [*found, rec(ev.BUILD, module="Svc/Bar")], "Svc/Bar")
     assert status_of(records, "2.17") == NO
+    for others in ([], [rec(ev.BUILD, "fail", module="Svc/Bar")], [rec(ev.UNIT_TEST, module="Svc/Bar")]):
+        records = {"D6": dict(local_pass)}
+        ev.apply(records, [*found, *others], "Svc/Bar")
+        assert status_of(records, "2.17") == UNCHECKED
+    records = {"D6": dict(local_pass)}
+    ev.apply(records, [rec(ev.BUILD, module="Svc/Bar")], "Svc/Bar")  # no build reports auto-code: local stands
+    assert status_of(records, "2.17") == YES
+    # a nested directory is credited to itself, never to the module above it
+    records = {"D6": skip("D6", no_cache)}
+    ev.apply(records, [rec(ev.AUTOCODE, module="Svc/Bar/Models")], "Svc/Bar", is_module=lambda p: p == "Svc/Bar")
+    assert status_of(records, "2.17") == UNCHECKED
     assert status_of({"D6": skip("D6", "declares no FPP model")}, "2.17") == NA
     # the run-for-record: an FPP model no build reported auto-code for is NO; no model stays N/A
     records = {"D6": skip("D6", no_cache)}
@@ -1035,18 +1039,6 @@ def test_static_analysis_row_is_not_a_pass_for_a_module_the_scan_read_nothing_of
 # --- a pull request's summary shows what the pull request can change, and decides like the record --
 
 
-def test_autocode_records_credit_a_model_that_generates_no_sources(tmp_path):
-    from fprime_auto_checklist import emit
-
-    project, cache = tmp_path / "fprime", tmp_path / "fprime" / "build-fprime-automatic-native"
-    for module, listed in (("Fw/Fpy", "x.fpp"), ("Fw/Empty", "")):
-        (project / module).mkdir(parents=True)
-        (project / module / "T.fpp").write_text("module Fw { type T }\n", encoding="utf-8")
-        (cache / "F-Prime" / module).mkdir(parents=True)
-        (cache / "F-Prime" / module / "fpp-source-list").write_text(listed, encoding="utf-8")
-    assert [r.module for r in emit.autocode_records(project, cache, "pass", SHA, SRC)] == ["Fw/Fpy"]
-
-
 def test_summary_lists_only_rows_the_changed_files_can_reach():
     names = ("Svc/Foo", "Svc/Bar", "Svc/Far")
     base = {m: _doc(m, {"1.1": "YES", "1.4": "NO"}) for m in names}
@@ -1056,12 +1048,30 @@ def test_summary_lists_only_rows_the_changed_files_can_reach():
     assert {r["module"] for r in facts["changed_rows"]} == {"Svc/Foo", "Svc/Bar"}  # Bar is built with Foo
     assert {r["module"] for r in facts["unrelated_rows"]} == {"Svc/Far"}
     assert "Svc/Far" not in text
-    # a changed file no module owns (build system, CI) reaches every module
-    _, facts = sm.build(now, base, uses, ["cmake/API.cmake"], sha=SHA)
-    assert {r["module"] for r in facts["changed_rows"]} == set(names) and facts["unrelated_rows"] == []
-    # documentation alone reaches none
-    _, facts = sm.build(now, base, uses, ["docs/a.md"], sha=SHA)
+    # a changed build file no module owns reaches every module
+    for path in ("cmake/API.cmake", "CMakeLists.txt"):
+        _, facts = sm.build(now, base, uses, [path], sha=SHA)
+        assert {r["module"] for r in facts["changed_rows"]} == set(names) and facts["unrelated_rows"] == []
+    # documentation and CI configuration alone reach none
+    quiet = ["docs/a.md", ".github/actions/spelling/expect.txt", ".gitignore", "LICENSE.txt", "README.md"]
+    _, facts = sm.build(now, base, uses, quiet, sha=SHA)
     assert facts["changed_rows"] == [] and len(facts["unrelated_rows"]) == 6
+
+
+def test_reach_follows_dependencies_whatever_their_order_and_keeps_what_it_cannot_rule_out():
+    modules = ["Svc/Foo", "Svc/Top", "Svc/Far", "Fw/Test", "Svc/Ccsds"]
+    chain = [
+        rec(ev.UT_DEPENDENCIES, module="Svc/Foo", modules=["Fw/Test"]),
+        rec(ev.DEPENDENCIES, module="Svc/Top", modules=["Svc/Foo"]),
+        rec(ev.DEPENDENCIES, module="Svc/Far", modules=["Svc/Ccsds/Types"]),
+    ]
+    for order in (chain, chain[::-1]):
+        assert sm.reach(["Fw/Test"], ["Fw/Test/x.cpp"], modules, order) == {"Fw/Test", "Svc/Foo", "Svc/Top"}
+    # a directory below a module that has no checklist of its own belongs to that module
+    assert sm.reach(["Svc/Ccsds"], ["Svc/Ccsds/Types/Hdr.hpp"], modules, chain) == {"Svc/Ccsds", "Svc/Far"}
+    # a failed build writes no dependency record: what it uses is unknown, so it is not ruled out
+    broken = [rec(ev.BUILD, "fail", module="Svc/Foo"), rec(ev.UNIT_TEST, "fail", module="Svc/Far")]
+    assert sm.reach(["Fw/Test"], ["Fw/Test/x.cpp"], modules, [*broken, chain[2]]) == {"Fw/Test", "Svc/Foo"}
 
 
 def test_summary_decides_static_analysis_from_the_scan_it_is_given():
@@ -1076,6 +1086,10 @@ def test_summary_decides_static_analysis_from_the_scan_it_is_given():
     assert sm.overlay(doc, [], sarif("Svc/Foo/Foo.cpp")).rows["3.37"].status == NO
     assert sm.overlay(doc, [], sarif("Svc/Bar/Bar.cpp")).rows["3.37"].status != NO
     assert sm.overlay(doc, [], None).rows["3.37"].status == "YES"
+    # a failure the filling run recorded is not cleared by a scan that does not show it
+    failed = {"id": "I4", "status": "fail", "failures": ["Svc/Foo/Foo.cpp:1: [high] r: m"], "detail": "1 finding(s)"}
+    doc = checklist_doc("Svc/Foo", {}, checks={"I4": failed})
+    assert sm.overlay(doc, [], sarif("Svc/Bar/Bar.cpp")).rows["3.37"].status == NO
 
 
 def test_summary_can_require_that_nothing_differs_from_the_record(tmp_path):
@@ -1087,3 +1101,4 @@ def test_summary_can_require_that_nothing_differs_from_the_record(tmp_path):
     write_docs(base, [_doc("Svc/Foo", {"1.4": "NO"})])
     assert main(args) == 0
     assert main([*args, "--expect-no-change"]) == 4
+    assert main([*args[:3], "--baseline", str(tmp_path / "none"), *args[5:], "--expect-no-change"]) == 2

@@ -164,13 +164,16 @@ def overlay(
     if sarif is not None:
         # The scan of this commit decides the static-analysis check too: the run that filled the
         # checklist may have read one platform's scan, the record reads them all.
+        # It can add findings to what that run saw; a failure that run recorded stands.
         failures, detail = check_static_analysis.judge([sarif], state.module)
-        records["I4"] = {
-            **(records.get("I4") or {"id": "I4", "name": "Passes static analysis", "category": "implementation"}),
-            "status": "fail" if failures else "pass",
-            "failures": failures,
-            "detail": detail,
-        }
+        local = records.get("I4") if isinstance(records.get("I4"), dict) else None
+        if failures or local is None or local.get("status") not in ("fail", "error"):
+            records["I4"] = {
+                **(local or {"id": "I4", "name": "Passes static analysis", "category": "implementation"}),
+                "status": "fail" if failures else "pass",
+                "failures": failures,
+                "detail": detail,
+            }
         codeql = cq.scope_findings(sarif, state.module, codeql_rule_ids(), tool="clang-tidy")
         if codeql.unbuilt:  # why the module has no unit is the checklist run's finding: it saw the sources
             codeql.not_applicable = _codeql_of(doc).not_applicable
@@ -209,21 +212,47 @@ def touched_modules(changed: Iterable[str], modules: Iterable[str]) -> List[str]
     return sorted(out)
 
 
+def _builds_nothing(path: str) -> bool:
+    """A changed file outside every module that no build reads."""
+    name = posixpath.basename(path)
+    if path.startswith((".github/", "docs/")) or name.startswith(".") or name.startswith("LICENSE"):
+        return True
+    return name != "CMakeLists.txt" and name.endswith((".md", ".rst", ".txt"))
+
+
 def reach(touched: Sequence[str], changed: Iterable[str], modules: Iterable[str], evidence: Sequence[ev.Record]) -> set:
-    """The modules whose rows the changed files can change: the modules that own one, and the
-    modules the build links one of those into (the dependency records name what each links).
-    A changed file no module owns (build system, configuration, CI) can reach every module."""
+    """The modules whose rows the changed files can change: the modules that own one, and every
+    module built with one of those (the dependency records name what each links, transitively;
+    a unit-test record names what its tests link).  A module the records name no dependency for
+    is reached when a build or test of it failed: what it uses is not known, so the change cannot
+    be ruled out.  A changed build file no module owns (cmake/, a top-level CMakeLists.txt)
+    reaches every module; documentation and CI configuration reach none."""
     modules = set(modules)
+    by_depth = sorted(modules, key=len, reverse=True)
+
+    def owning(path: str) -> Optional[str]:
+        return next((m for m in by_depth if path == m or path.startswith(m + "/")), None)
+
     for line in changed:
         path = _plain_path(line.strip())
-        if path is None or path.startswith("docs/") or path.endswith(".md"):
-            continue  # documentation is not built into a module
-        if not any(path.startswith(m + "/") for m in modules):
+        if path is not None and owning(path) is None and not _builds_nothing(path):
             return modules
-    within = set(touched)
+    uses: Dict[str, set] = {}
+    failed = set()
     for record in evidence:
-        if record.kind in (ev.DEPENDENCIES, ev.UT_DEPENDENCIES) and within.intersection(record.modules):
-            within.update(m for m in modules if ev.owner(record.module, m, record.kind, lambda p: p in modules))
+        module = owning(record.module)
+        if module is None:
+            continue
+        if record.kind in (ev.DEPENDENCIES, ev.UT_DEPENDENCIES):
+            uses.setdefault(module, set()).update(filter(None, map(owning, record.modules)))
+        elif record.kind in (ev.BUILD, ev.UNIT_TEST, ev.LEAK) and record.status == "fail":
+            failed.add(module)
+    within = set(touched) | {m for m in failed if not uses.get(m)}
+    grew = True
+    while grew:
+        more = {m for m, used in uses.items() if m not in within and used & within}
+        grew = bool(more)
+        within |= more
     return within
 
 

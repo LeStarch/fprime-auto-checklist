@@ -236,23 +236,20 @@ def owner(path: str, module: str, kind: str, is_module: Optional[Callable[[str],
 
     The module's own directory always does.  A directory below it does when it is the module's
     test directory (``test/...``; not for a build: compiling the tests proves nothing about the
-    component's sources) or, for a build or its auto-code, one of its source directories -- and no
-    directory in between is a module of its own."""
+    component's sources) or, for a build, one of its source directories -- and no directory in
+    between is a module of its own."""
     if path == module:
         return True
     if not path.startswith(module + "/"):
         return False
     below = path[len(module) + 1 :].split("/")
-    if kind in (BUILD, AUTOCODE, DEPLOYMENT):
+    if kind in (BUILD, DEPLOYMENT):
         if kind == DEPLOYMENT or "test" in below:
             return False
     elif below[0] != "test":
         return False
     if is_module is None:
-        return kind not in (
-            BUILD,
-            AUTOCODE,
-        )  # without the module list a source directory cannot be told from a nested module
+        return kind != BUILD  # without the module list a source directory cannot be told from a nested module
     return not any(is_module("/".join([module, *below[: n + 1]])) for n in range(len(below)))
 
 
@@ -339,9 +336,11 @@ def apply(
     reported = sorted({r.deployment for r in evidence if r.kind == DEPLOYMENT and r.modules})
     missing = sorted(set(expected) - set(reported))
     record_run = bool(complete or expected)  # the builds have run: what none reported is a NO
-    # One rule for the record and for a pull request: once any build has reported the auto-code
-    # it generated, the row is that report, whatever the run that filled the checklist could see.
-    builds_reported = record_run or any(r.kind == AUTOCODE for r in evidence)
+    # One rule for the record and for a pull request: once builds report the auto-code they
+    # generated, the row is that report, whatever the run that filled the checklist could see.
+    # The local check alone (fpp-check) is not a YES there: the record would read it NO.
+    autocode_reported = any(r.kind == AUTOCODE for r in evidence)
+    built_here = any(r.kind == BUILD and r.status == "pass" for r in matched.get(KINDS[BUILD], []))
     for check_id in KINDS.values():
         found = matched.get(check_id, [])
         local = records.get(check_id)
@@ -358,14 +357,16 @@ def apply(
                 )
                 if missing:
                     failure += f"; {len(missing)} expected deployment build(s) did not report: {', '.join(missing)}"
-            elif (
-                check_id == "D6"
-                and builds_reported
-                and applies
-                and local is not None
-                and local.get("status") in ("skip", "pass")
-            ):
-                failure = "no CI build reported auto-code generated from the FPP of this directory"
+            elif check_id == "D6" and applies and local is not None and local.get("status") in ("skip", "pass"):
+                if record_run or (autocode_reported and built_here):
+                    failure = "no CI build reported auto-code generated from the FPP of this directory"
+                elif autocode_reported and local.get("status") == "pass":
+                    # Its own build has not reported (pending, failed, or it is not built alone).
+                    records[check_id] = {
+                        **local,
+                        "status": "skip",
+                        "detail": "not done yet: no CI build of this directory has reported its auto-code",
+                    }
             elif check_id in _TEST_CHECKS and record_run and undecided and tests is not None:
                 if tests or sources:
                     failure = _TEST_CHECKS[check_id] + ("" if tests else " (it has C++ sources and no unit tests)")
