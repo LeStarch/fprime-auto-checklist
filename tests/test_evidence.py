@@ -996,3 +996,21 @@ def test_not_applicable_analysis_rows_read_na():
     changed = {i for i in plain if plain[i] != excused[i]}
     assert changed and all(excused[i] == NA for i in changed)
     assert len(ITEMS) == len(excused)
+
+
+def test_static_analysis_row_is_not_a_pass_for_a_module_the_scan_read_nothing_of():
+    from fprime_auto_checklist.results import NA, CodeqlEvidence, judge_all
+
+    def row(record, evidence):
+        return {v.item.id: v.status for v in judge_all({"I4": record}, evidence)}["3.37"]
+
+    clean = {"status": "pass", "detail": "0 finding(s) in module; threshold medium"}
+    failed = {"status": "fail", "failures": ["M/a.hpp:1: [medium] rule: text"]}
+    unbuilt = CodeqlEvidence(ran=False, tool="clang-tidy", reason="no unit", unbuilt=True)
+    excused = CodeqlEvidence(ran=False, tool="clang-tidy", reason="no unit", unbuilt=True, not_applicable="test code")
+    assert row(clean, CodeqlEvidence(ran=True, tool="clang-tidy")) == YES
+    assert row(clean, unbuilt) == UNCHECKED
+    assert row(clean, excused) == NA
+    assert row(failed, unbuilt) == NO  # a finding in the module still counts
+    # evidence that says nothing of the module's units leaves the check's verdict
+    assert row(clean, CodeqlEvidence(ran=False, reason="--skip-codeql given")) == YES

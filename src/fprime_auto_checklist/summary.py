@@ -123,6 +123,9 @@ def _codeql_of(doc: dict) -> CodeqlEvidence:
         rules_run=[str(r) for r in raw.get("rules_run") or []],
         autocode_findings=int(raw.get("autocode_findings", 0) or 0),
         suppressed=findings("suppressed"),
+        not_applicable=str(raw.get("not_applicable") or ""),
+        unbuilt=bool(raw.get("unbuilt") or raw.get("not_applicable")),
+        incomplete=bool(raw.get("incomplete")),
     )
 
 
@@ -159,6 +162,8 @@ def overlay(
     ev.apply(records, evidence, state.module, coverage_threshold=coverage_threshold, is_module=is_module)
     if sarif is not None:
         codeql = cq.scope_findings(sarif, state.module, codeql_rule_ids(), tool="clang-tidy")
+        if codeql.unbuilt:  # why the module has no unit is the checklist run's finding: it saw the sources
+            codeql.not_applicable = _codeql_of(doc).not_applicable
     else:
         codeql = _codeql_of(doc)
     recorded = {str(i.get("id")): i for i in doc.get("items") or [] if isinstance(i, dict)}
