@@ -43,8 +43,17 @@ class Finding:
     #: Reason given by the in-source suppression; None for a standing finding.
     reason: Optional[str] = None
 
+    #: error | medium | low: the SARIF level of the result (a clang-tidy check carries the
+    #: ``@problem.severity`` of the CodeQL query it mirrors): error, warning, note.
+    severity: str = "medium"
+
     def __str__(self) -> str:
         return f"{self.file}:{self.line} {self.message}"
+
+
+def severity_of(level: str) -> str:
+    """A SARIF level as the severity the grade pages use; an unknown level is medium."""
+    return {"error": "error", "warning": "medium", "note": "low", "none": "low"}.get(str(level or "").lower(), "medium")
 
 
 @dataclass

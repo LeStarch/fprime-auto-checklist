@@ -108,6 +108,7 @@ def _codeql_of(doc: dict) -> CodeqlEvidence:
                     int(f.get("line", 0) or 0),
                     str(f.get("message", "")),
                     f.get("reason"),
+                    str(f.get("severity") or "medium"),
                 )
                 for f in entries
                 if isinstance(f, dict)

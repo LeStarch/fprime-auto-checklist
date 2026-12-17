@@ -20,6 +20,7 @@ from . import evidence as ev
 from . import summary as sm
 from .carry import DROPPED, apply_previous, parse_previous, sources_changed
 from .checklist import ITEMS, codeql_rule_ids
+from .checks import _sources
 from .fingerprint import section_fingerprints
 from .render import render_json, render_markdown
 from .results import BY_REVIEW, BY_TOOL, NO, OVERRIDE, REVIEW, UNCHECKED, CodeqlEvidence, Verdict, judge_all
@@ -323,6 +324,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             is_module=lambda path: _registers_module(project / path),
             complete=args.evidence_complete,
             expected=args.evidence_deployment,
+            tests=bool(_sources.own(module, _sources.test_sources(module))),
+            sources=bool(_sources.own(module, _sources.impl_sources(module))),
         )
         log.write(f"evidence: {len(found)} record(s) read, {len(used_evidence)} concern {module_rel}\n")
         for problem in problems:
@@ -592,6 +595,15 @@ def _status(value: str) -> str:
     raise emit.EmitError(f"--status {value!r} is not pass, fail, or a GitHub step outcome")
 
 
+def _dependency_records(*args, **kwargs) -> List[ev.Record]:
+    """The dependency records, or none: their failure must not lose the job's other records."""
+    try:
+        return emit.dependency_records(*args, **kwargs)
+    except Exception as error:  # noqa: BLE001
+        print(f"evidence: no dependency records: {error!r}", file=sys.stderr)
+        return []
+
+
 def _registers_module(directory: Path) -> bool:
     """Whether ``directory`` is an F Prime module of its own (its CMakeLists.txt registers one)."""
     try:
@@ -618,10 +630,13 @@ def cmd_evidence(args: argparse.Namespace) -> int:
         if args.what == "build":
             records = emit.build_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
             records += emit.autocode_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
+            if _status(args.status) == "pass":  # the cache of a failed build does not say what is linked
+                records += _dependency_records(project, args.build_cache.resolve(), sha, source)
         elif args.what == "autocode":
             records = emit.autocode_records(project, args.build_cache.resolve(), _status(args.status), sha, source)
         elif args.what == "unit-tests":
             records = emit.unit_test_records(project, args.build_cache.resolve(), args.junit, sha, source)
+            records += _dependency_records(project, args.build_cache.resolve(), sha, source, unit_tests=True)
         elif args.what == "coverage":
             records = emit.coverage_records(project, sha, source, args.subdirectory)
         elif args.what == "deployment":
