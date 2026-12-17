@@ -70,6 +70,8 @@ class CodeqlEvidence:
     suppressed: Dict[str, List[Finding]] = field(default_factory=dict)
     #: Why the analysis does not apply to the module at all (its rows are then N/A), or empty.
     not_applicable: str = ""
+    #: The scan ran and the build it read holds no translation unit of the module.
+    unbuilt: bool = False
 
 
 #: Who decided a row: the tool, a reviewer (a row the tool left at REVIEW), or a reviewer overriding the tool.

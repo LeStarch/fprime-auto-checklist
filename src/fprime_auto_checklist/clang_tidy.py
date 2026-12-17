@@ -891,7 +891,11 @@ _SKIPPED_DIR = re.compile(r"(^|/)(build-fprime-[^/]*|build-artifacts|\.[^/]+|fpr
 
 
 def _header_coverage(
-    project: Path, module: Path, read_by: Dict[Path, List[str]], failed: Sequence[Path]
+    project: Path,
+    module: Path,
+    read_by: Dict[Path, List[str]],
+    failed: Sequence[Path],
+    scratch: Optional[Path] = None,
 ) -> Tuple[List[str], List[str]]:
     """(files under ``module`` a fully analysed unit read, files under it that none read),
     project-relative.  Sources count as well as headers: a source no unit covers (not built
@@ -900,7 +904,11 @@ def _header_coverage(
     bad = {Path(f).resolve() for f in failed}
     inside = "" if module == project else _rel(module, project).rstrip("/") + "/"
 
+    scratch = scratch.resolve() if scratch is not None else None
+
     def kept(path: Path) -> Optional[str]:
+        if scratch is not None and scratch in path.resolve().parents:
+            return None  # the scan's own overlay copies and stubs are not the module's files
         rel = _rel(path, project)
         if rel.startswith("/") or not rel.startswith(inside) or _SKIPPED_DIR.search(rel):
             return None
@@ -952,7 +960,7 @@ def _analyze_unread_headers(
     """
     unread = [
         project / rel
-        for rel in _header_coverage(project, module, read_by, failed)[1]
+        for rel in _header_coverage(project, module, read_by, failed, work_dir)[1]
         if rel.endswith(_HEADER_SUFFIXES) and "/test/" not in "/" + rel
     ]
     try:
@@ -1113,7 +1121,7 @@ def analyze(
         failed_sources=failed,
         suppressed=suppressed,
         analysed=sources,
-        headers=_header_coverage(project, module_abs, read_by, failed),
+        headers=_header_coverage(project, module_abs, read_by, failed, work_dir),
     )
     out = work_dir / "checklist.sarif"
     out.write_text(json.dumps(sarif, indent=2), encoding="utf-8")

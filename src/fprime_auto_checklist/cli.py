@@ -180,37 +180,75 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 _CMAKE_COMMENT = re.compile(r"#.*")
-_CMAKE_TEST_BLOCK = re.compile(r"\bif\s*\(\s*BUILD_TESTING\s*\).*?\bendif\s*\([^)]*\)", re.IGNORECASE | re.DOTALL)
-_CMAKE_ELSE = re.compile(r"\belse(if)?\s*\(", re.IGNORECASE)
-_CMAKE_REGISTER = re.compile(r"\bregister_fprime_(\w+)\s*\(")
-_CODE_SUFFIXES = ct.SOURCE_SUFFIXES + (".hpp", ".h", ".hh", ".hxx")
+_CMAKE_COMMAND = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+#: Commands that build nothing, so they may stand outside the BUILD_TESTING block
+_CMAKE_INERT = {"set", "message", "restrict_platforms", "cmake_minimum_required", "include_guard"}
+_CMAKE_REGISTRATION = re.compile(r"^(register_fprime_\w+|add_library|add_executable)$")
+
+
+def _cmake_commands(text: str) -> Optional[List[Tuple[str, str]]]:
+    """The commands of a CMakeLists.txt in order as (lower-case name, arguments); None when unbalanced."""
+    commands, at = [], 0
+    while True:
+        match = _CMAKE_COMMAND.search(text, at)
+        if match is None:
+            return commands
+        depth, end = 1, match.end()
+        while depth and end < len(text):
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            end += 1
+        if depth:
+            return None
+        commands.append((match.group(1).lower(), text[match.end() : end - 1]))
+        at = end
 
 
 def test_only_reason(module: Path, project: Path) -> str:
     """Why ``module`` holds no code the static analysis is meant for, or "" when it may hold some.
 
     The analysis leaves test code out.  A module is test code when every C or C++ file of
-    it is under a ``test`` directory, or when its CMakeLists.txt registers it only where
-    BUILD_TESTING is set (or as a unit test).  A CMakeLists.txt that cannot be read that
-    plainly (an ``else`` in the block, no registration at all) says nothing.
+    it is under a ``test`` directory of the module, or when its CMakeLists.txt builds
+    something only where BUILD_TESTING is set (or as a unit test) and names every other
+    source there.  Anything else in the file (a command this does not know, an ``else``,
+    a ``return``, a source no guarded command names) says nothing: the module is not excused.
     """
     try:
-        files = [p for p in module.rglob("*") if p.suffix in _CODE_SUFFIXES and p.is_file()]
+        files = [p for p in module.rglob("*") if p.name.endswith(ct._COVERED_SUFFIXES) and p.is_file()]
     except OSError:
         return ""
     if not files:
         return ""
-    if all("test" in _relative(p, project).split("/") for p in files):
+    flight = [p for p in files if "test" not in p.relative_to(module).parts[:-1]]
+    if not flight:
         return "every source of the module is test code"
     try:
         text = _CMAKE_COMMENT.sub("", (module / "CMakeLists.txt").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return ""
-    blocks = _CMAKE_TEST_BLOCK.findall(text)
-    if any(_CMAKE_ELSE.search(block) or block.lower().count("endif") != 1 for block in blocks):
+    commands = _cmake_commands(text)
+    if commands is None:
         return ""
-    outside = [kind for kind in _CMAKE_REGISTER.findall(_CMAKE_TEST_BLOCK.sub("", text)) if kind != "ut"]
-    if outside or not _CMAKE_REGISTER.search(text):
+    guards: List[bool] = []  # one per open if(): whether it is a plain if(BUILD_TESTING)
+    named, registered = "", False
+    for name, arguments in commands:
+        if name == "if":
+            guards.append(arguments.strip() == "BUILD_TESTING")
+        elif name == "endif":
+            if not guards:
+                return ""
+            guards.pop()
+        elif name in ("else", "elseif", "return", "include", "add_subdirectory", "add_fprime_subdirectory"):
+            return ""
+        elif any(guards) or name == "register_fprime_ut":
+            named += arguments + "\n"
+            registered = registered or bool(_CMAKE_REGISTRATION.match(name))
+        elif name not in _CMAKE_INERT:
+            return ""
+    if guards or not registered:
+        return ""
+    stems = {Path(word).stem for word in re.findall(r"[\w.+-]+\.\w+", named) if word.endswith(ct.SOURCE_SUFFIXES)}
+    names = set(re.findall(r"[\w.+-]+\.\w+", named))
+    if any(p.name not in names and (p.suffix in ct.SOURCE_SUFFIXES or p.stem not in stems) for p in flight):
         return ""
     return "the module is built only for unit tests (BUILD_TESTING)"
 
@@ -220,7 +258,7 @@ def _codeql_phase(
 ) -> Tuple[CodeqlEvidence, Optional[Path]]:
     """Run (or reuse) the analysis and scope it to ``module``; test-only modules it did not cover are N/A."""
     evidence, sarif = _analysis_phase(args, project, module, work_dir, log)
-    if not evidence.ran and not args.skip_codeql:
+    if evidence.unbuilt:  # only a module the build holds nothing of: never a missing tool or a failed unit
         evidence.not_applicable = test_only_reason(module, project)
     return evidence, sarif
 
@@ -468,7 +506,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"wrote {output}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
     if queue is not None:
         print(f"stage {args.stage}: {len(queue)} row(s) to decide -> " + ", ".join(e.id for e in queue))
-    if not args.skip_codeql and not codeql_evidence.ran:
+    if not args.skip_codeql and not codeql_evidence.ran and not codeql_evidence.not_applicable:
         print(f"{codeql_evidence.tool} did not run: {codeql_evidence.reason}", file=sys.stderr)
         return EXIT_CODEQL_UNAVAILABLE
     return EXIT_ITEMS_FAILED if counts.get(NO) else EXIT_OK

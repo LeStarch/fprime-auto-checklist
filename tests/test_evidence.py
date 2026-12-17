@@ -925,24 +925,50 @@ def test_union_drops_an_unused_suppression_report_only_where_another_platform_us
 def test_a_module_built_only_for_tests_is_not_applicable(tmp_path):
     from fprime_auto_checklist.cli import test_only_reason as reason
 
-    def module(name, cmake, files=("Helper.cpp",)):
-        directory = tmp_path / name
+    count = iter(range(1000))
+
+    def module(cmake, files=("Helper.cpp", "Helper.hpp"), name=None):
+        directory = tmp_path / (name or f"M{next(count)}")
         directory.mkdir(parents=True)
         (directory / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
         for file in files:
+            (directory / file).parent.mkdir(parents=True, exist_ok=True)
             (directory / file).write_text("", encoding="utf-8")
         return directory
 
-    guarded = "if (BUILD_TESTING)\n  register_fprime_module(SOURCES Helper.cpp)\nendif()\n"
-    assert "BUILD_TESTING" in reason(module("A/GTest", guarded), tmp_path)
-    assert "BUILD_TESTING" in reason(module("B", guarded + "register_fprime_ut(SOURCES main.cpp)\n"), tmp_path)
-    assert "test code" in reason(module("C/test/Tool", "register_fprime_module(SOURCES Helper.cpp)\n"), tmp_path)
+    guarded = "if (BUILD_TESTING)\n  register_fprime_module(SOURCES ${CMAKE_CURRENT_LIST_DIR}/Helper.cpp)\nendif()\n"
+    ut = "register_fprime_ut(SOURCES main.cpp)\n"
+    assert "BUILD_TESTING" in reason(module(guarded), tmp_path)
+    assert "BUILD_TESTING" in reason(module("set(X 1)\n" + guarded + ut), tmp_path)
+    nested = "if(BUILD_TESTING)\n if(A)\n  add_library(H Helper.cpp)\n endif()\nendif()\n"
+    assert "BUILD_TESTING" in reason(module(nested), tmp_path)
+    assert "test code" in reason(module("register_fprime_module()\n", files=("test/ut/main.cpp",)), tmp_path)
     # Anything built without BUILD_TESTING, or a file the rule cannot read plainly, is not excused
-    assert reason(module("D", guarded + "register_fprime_module(SOURCES Other.cpp)\n"), tmp_path) == ""
-    assert reason(module("E", "register_fprime_module(SOURCES Helper.cpp)\n"), tmp_path) == ""
-    assert reason(module("F", guarded.replace("endif()", "else()\n register_fprime_module()\nendif()")), tmp_path) == ""
-    assert reason(module("G", "# register_fprime_module()\n"), tmp_path) == ""
-    assert reason(module("H", guarded, files=()), tmp_path) == ""
+    flight = ("Flight.cpp", "Flight.hpp")
+    for cmake in (
+        guarded + "register_fprime_module(SOURCES Other.cpp)\n",
+        "register_fprime_module(SOURCES Helper.cpp)\n",
+        guarded.replace("endif()", "else()\n register_fprime_module()\nendif()"),
+        "# register_fprime_module()\n",
+        "add_library(Foo Helper.cpp)\n" + ut,
+        "register_os_implementation(Helper.cpp)\n" + ut,
+        "my_component(Helper.cpp)\n" + ut,
+        "REGISTER_FPRIME_MODULE(SOURCES Helper.cpp)\n" + ut,
+        "include(flight.cmake)\n" + ut,
+        "add_fprime_subdirectory(impl)\n" + ut,
+        "target_sources(Other PRIVATE Helper.cpp)\n" + guarded,
+        "if(BUILD_TESTING)\n register_fprime_ut(SOURCES Helper.cpp)\n return()\nendif()\nadd_library(F Helper.cpp)\n",
+        "if(BUILD_TESTING)\n if(A)\n endif()\nelse()\n add_library(F Helper.cpp)\nendif()\n" + ut,
+        "if(BUILD_TESTING AND X)\n register_fprime_module(SOURCES Helper.cpp)\nendif()\n",
+        "if(BUILD_TESTING)\n register_fprime_module(SOURCES Helper.cpp\n",
+    ):
+        assert reason(module(cmake), tmp_path) == "", cmake
+    assert reason(module(guarded + ut, files=flight), tmp_path) == ""  # sources no guarded command names
+    assert reason(module(ut, files=("Flight.hpp",)), tmp_path) == ""
+    assert reason(module(guarded, files=("Helper.cpp", "Flight.tpp")), tmp_path) == ""
+    assert reason(module(guarded, files=()), tmp_path) == ""
+    # A ``test`` directory above the module says nothing about the module
+    assert reason(module("register_fprime_module(SOURCES Helper.cpp)\n", name="test/Deployment/Comp"), tmp_path) == ""
     assert reason(tmp_path / "missing", tmp_path) == ""
 
 
