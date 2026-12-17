@@ -668,6 +668,16 @@ def _dependency_project(tmp_path):
     return project, cache
 
 
+def test_dependency_records_say_when_the_cache_has_no_compile_commands(tmp_path, capsys):
+    from fprime_auto_checklist import emit
+
+    project, _ = _dependency_project(tmp_path)
+    (tmp_path / "bare-ut").mkdir()
+    assert emit.dependency_records(project, tmp_path / "bare-ut", SHA, SRC, unit_tests=True) == []
+    said = capsys.readouterr().err
+    assert "no ut-dependencies records" in said and "bare-ut has no compile_commands.json" in said
+
+
 def test_dependency_records_cover_only_what_the_build_compiled_and_survive_a_broken_check(tmp_path, monkeypatch):
     from fprime_auto_checklist import emit
     from fprime_auto_checklist.checks import check_include_dependencies as check
