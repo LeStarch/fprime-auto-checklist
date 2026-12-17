@@ -68,6 +68,8 @@ class CodeqlEvidence:
     autocode_findings: int = 0
     #: Findings suppressed in source (NOLINTNEXTLINE with a reason), per rule; never counted as findings.
     suppressed: Dict[str, List[Finding]] = field(default_factory=dict)
+    #: Why the analysis does not apply to the module at all (its rows are then N/A), or empty.
+    not_applicable: str = ""
 
 
 #: Who decided a row: the tool, a reviewer (a row the tool left at REVIEW), or a reviewer overriding the tool.
@@ -114,6 +116,8 @@ def _check_outcome(ev: Evidence, records: Dict[str, dict]) -> tuple:
 
 
 def _codeql_outcome(ev: Evidence, codeql: CodeqlEvidence) -> tuple:
+    if not codeql.ran and codeql.not_applicable:
+        return NA, [f"{codeql.tool} `{ev.ref}`: {codeql.not_applicable}"]
     if not codeql.ran:
         return UNCHECKED, [f"{codeql.tool} `{ev.ref}` not run: {codeql.reason}"]
     if ev.ref not in codeql.rules_run:

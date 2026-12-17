@@ -179,7 +179,53 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     q.add_argument("--codeql-threads", type=int, default=0, help="Threads for the analysis (0 = all cores)")
 
 
+_CMAKE_COMMENT = re.compile(r"#.*")
+_CMAKE_TEST_BLOCK = re.compile(r"\bif\s*\(\s*BUILD_TESTING\s*\).*?\bendif\s*\([^)]*\)", re.IGNORECASE | re.DOTALL)
+_CMAKE_ELSE = re.compile(r"\belse(if)?\s*\(", re.IGNORECASE)
+_CMAKE_REGISTER = re.compile(r"\bregister_fprime_(\w+)\s*\(")
+_CODE_SUFFIXES = ct.SOURCE_SUFFIXES + (".hpp", ".h", ".hh", ".hxx")
+
+
+def test_only_reason(module: Path, project: Path) -> str:
+    """Why ``module`` holds no code the static analysis is meant for, or "" when it may hold some.
+
+    The analysis leaves test code out.  A module is test code when every C or C++ file of
+    it is under a ``test`` directory, or when its CMakeLists.txt registers it only where
+    BUILD_TESTING is set (or as a unit test).  A CMakeLists.txt that cannot be read that
+    plainly (an ``else`` in the block, no registration at all) says nothing.
+    """
+    try:
+        files = [p for p in module.rglob("*") if p.suffix in _CODE_SUFFIXES and p.is_file()]
+    except OSError:
+        return ""
+    if not files:
+        return ""
+    if all("test" in _relative(p, project).split("/") for p in files):
+        return "every source of the module is test code"
+    try:
+        text = _CMAKE_COMMENT.sub("", (module / "CMakeLists.txt").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return ""
+    blocks = _CMAKE_TEST_BLOCK.findall(text)
+    if any(_CMAKE_ELSE.search(block) or block.lower().count("endif") != 1 for block in blocks):
+        return ""
+    outside = [kind for kind in _CMAKE_REGISTER.findall(_CMAKE_TEST_BLOCK.sub("", text)) if kind != "ut"]
+    if outside or not _CMAKE_REGISTER.search(text):
+        return ""
+    return "the module is built only for unit tests (BUILD_TESTING)"
+
+
 def _codeql_phase(
+    args: argparse.Namespace, project: Path, module: Path, work_dir: Path, log: io.StringIO
+) -> Tuple[CodeqlEvidence, Optional[Path]]:
+    """Run (or reuse) the analysis and scope it to ``module``; test-only modules it did not cover are N/A."""
+    evidence, sarif = _analysis_phase(args, project, module, work_dir, log)
+    if not evidence.ran and not args.skip_codeql:
+        evidence.not_applicable = test_only_reason(module, project)
+    return evidence, sarif
+
+
+def _analysis_phase(
     args: argparse.Namespace, project: Path, module: Path, work_dir: Path, log: io.StringIO
 ) -> Tuple[CodeqlEvidence, Optional[Path]]:
     """Run (or reuse) the CodeQL analysis and scope it to ``module``."""

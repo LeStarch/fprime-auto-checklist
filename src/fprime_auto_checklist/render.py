@@ -115,6 +115,8 @@ def render_markdown(
             f"_{codeql.tool}: {len(codeql.rules_run)} rules run; {codeql.autocode_findings} finding(s) in autocoded "
             "files were set aside (autocoder, not component)._",
         ]
+    elif codeql.not_applicable:
+        lines += ["", f"_{codeql.tool} does not apply: {codeql.not_applicable}_"]
     else:
         lines += ["", f"_{codeql.tool} did not run: {codeql.reason}_"]
 
@@ -191,6 +193,7 @@ def render_json(
             "ran": codeql.ran,
             "tool": codeql.tool,
             "reason": codeql.reason,
+            "not_applicable": codeql.not_applicable,
             "rules_run": codeql.rules_run,
             "autocode_findings": codeql.autocode_findings,
             "findings": {rule: [vars(f) for f in fs] for rule, fs in codeql.findings.items()},

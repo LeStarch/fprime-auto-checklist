@@ -920,3 +920,41 @@ def test_union_drops_an_unused_suppression_report_only_where_another_platform_us
     assert lines([both]) == [4, 5] and lines([both, macos]) == [4, 5, 20] and lines([macos, both]) == [4, 5, 20]
     # the scan's own suppressed result does not clear its own report
     assert lines([_sarif([held, unused(4)], rules=rules, properties=units)]) == [4, 5]
+
+
+def test_a_module_built_only_for_tests_is_not_applicable(tmp_path):
+    from fprime_auto_checklist.cli import test_only_reason as reason
+
+    def module(name, cmake, files=("Helper.cpp",)):
+        directory = tmp_path / name
+        directory.mkdir(parents=True)
+        (directory / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
+        for file in files:
+            (directory / file).write_text("", encoding="utf-8")
+        return directory
+
+    guarded = "if (BUILD_TESTING)\n  register_fprime_module(SOURCES Helper.cpp)\nendif()\n"
+    assert "BUILD_TESTING" in reason(module("A/GTest", guarded), tmp_path)
+    assert "BUILD_TESTING" in reason(module("B", guarded + "register_fprime_ut(SOURCES main.cpp)\n"), tmp_path)
+    assert "test code" in reason(module("C/test/Tool", "register_fprime_module(SOURCES Helper.cpp)\n"), tmp_path)
+    # Anything built without BUILD_TESTING, or a file the rule cannot read plainly, is not excused
+    assert reason(module("D", guarded + "register_fprime_module(SOURCES Other.cpp)\n"), tmp_path) == ""
+    assert reason(module("E", "register_fprime_module(SOURCES Helper.cpp)\n"), tmp_path) == ""
+    assert reason(module("F", guarded.replace("endif()", "else()\n register_fprime_module()\nendif()")), tmp_path) == ""
+    assert reason(module("G", "# register_fprime_module()\n"), tmp_path) == ""
+    assert reason(module("H", guarded, files=()), tmp_path) == ""
+    assert reason(tmp_path / "missing", tmp_path) == ""
+
+
+def test_not_applicable_analysis_rows_read_na():
+    from fprime_auto_checklist.checklist import ITEMS
+    from fprime_auto_checklist.results import NA, CodeqlEvidence, judge_all
+
+    def rows(evidence):
+        return {v.item.id: v.status for v in judge_all({}, evidence)}
+
+    plain = rows(CodeqlEvidence(ran=False, tool="clang-tidy", reason="no unit"))
+    excused = rows(CodeqlEvidence(ran=False, tool="clang-tidy", reason="no unit", not_applicable="test code"))
+    changed = {i for i in plain if plain[i] != excused[i]}
+    assert changed and all(excused[i] == NA for i in changed)
+    assert len(ITEMS) == len(excused)
