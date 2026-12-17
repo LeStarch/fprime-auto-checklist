@@ -1069,9 +1069,12 @@ def test_reach_follows_dependencies_whatever_their_order_and_keeps_what_it_canno
         assert sm.reach(["Fw/Test"], ["Fw/Test/x.cpp"], modules, order) == {"Fw/Test", "Svc/Foo", "Svc/Top"}
     # a directory below a module that has no checklist of its own belongs to that module
     assert sm.reach(["Svc/Ccsds"], ["Svc/Ccsds/Types/Hdr.hpp"], modules, chain) == {"Svc/Ccsds", "Svc/Far"}
-    # a failed build writes no dependency record: what it uses is unknown, so it is not ruled out
+    # a failed build or test may use what no record names, so it is not ruled out
     broken = [rec(ev.BUILD, "fail", module="Svc/Foo"), rec(ev.UNIT_TEST, "fail", module="Svc/Far")]
-    assert sm.reach(["Fw/Test"], ["Fw/Test/x.cpp"], modules, [*broken, chain[2]]) == {"Fw/Test", "Svc/Foo"}
+    assert sm.reach(["Fw/Test"], ["Fw/Test/x.cpp"], modules, [*broken, chain[2]]) == {"Fw/Test", "Svc/Foo", "Svc/Far"}
+    # a file outside every module that a build may read reaches all of them
+    for path in ("requirements.txt", "ci/tools.txt", "cmake/.settings"):
+        assert sm.reach([], [path], modules, []) == set(modules)
 
 
 def test_summary_decides_static_analysis_from_the_scan_it_is_given():

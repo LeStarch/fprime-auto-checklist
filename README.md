@@ -627,10 +627,11 @@ JSON of every module plus the evidence and writes a Markdown report with only:
 
 The changed files reach the components that own one and every component built with one of those:
 `dependencies` and `ut-dependencies` records name the module directories each links
-(`modules`), followed transitively.  A component the records name nothing for is reached when a
-build or test of it failed, since what it uses is then unknown.  A changed build file outside
-every component (`cmake/`, a top-level `CMakeLists.txt`) reaches all of them; documentation,
-`.github/` and dot-files reach none.  A row that differs anywhere else is not the pull request's
+(`modules`), followed transitively.  A component with a failed build or test is reached as well,
+since the records may not name all it uses.  A changed file outside
+every component (`cmake/`, `requirements.txt`) reaches all of them, except documentation
+(`docs/`, `.md`, `.rst`, `LICENSE*`), `.github/` and top-level
+dot-files, which reach none.  A row that differs anywhere else is not the pull request's
 doing: it is left out of the report, printed as a workflow warning and returned as
 `unrelated_rows` in `--json-output`.  Row 3.37 is decided from `--sarif` (the scans of every
 platform joined), which can add findings to the result of the job that filled the checklist.

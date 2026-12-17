@@ -215,18 +215,18 @@ def touched_modules(changed: Iterable[str], modules: Iterable[str]) -> List[str]
 def _builds_nothing(path: str) -> bool:
     """A changed file outside every module that no build reads."""
     name = posixpath.basename(path)
-    if path.startswith((".github/", "docs/")) or name.startswith(".") or name.startswith("LICENSE"):
+    if path.startswith((".github/", "docs/")) or name.startswith("LICENSE"):
         return True
-    return name != "CMakeLists.txt" and name.endswith((".md", ".rst", ".txt"))
+    return ("/" not in path and name.startswith(".")) or name.endswith((".md", ".rst"))
 
 
 def reach(touched: Sequence[str], changed: Iterable[str], modules: Iterable[str], evidence: Sequence[ev.Record]) -> set:
     """The modules whose rows the changed files can change: the modules that own one, and every
     module built with one of those (the dependency records name what each links, transitively;
-    a unit-test record names what its tests link).  A module the records name no dependency for
-    is reached when a build or test of it failed: what it uses is not known, so the change cannot
-    be ruled out.  A changed build file no module owns (cmake/, a top-level CMakeLists.txt)
-    reaches every module; documentation and CI configuration reach none."""
+    a unit-test record names what its tests link).  A module with a failed build or test is
+    reached as well: the records may not name all it uses (a header it only includes, another
+    platform), so the change cannot be ruled out.  A changed file no module owns reaches every
+    module, unless it is documentation or CI configuration, which reach none."""
     modules = set(modules)
     by_depth = sorted(modules, key=len, reverse=True)
 
@@ -247,7 +247,7 @@ def reach(touched: Sequence[str], changed: Iterable[str], modules: Iterable[str]
             uses.setdefault(module, set()).update(filter(None, map(owning, record.modules)))
         elif record.kind in (ev.BUILD, ev.UNIT_TEST, ev.LEAK) and record.status == "fail":
             failed.add(module)
-    within = set(touched) | {m for m in failed if not uses.get(m)}
+    within = set(touched) | failed
     grew = True
     while grew:
         more = {m for m, used in uses.items() if m not in within and used & within}
