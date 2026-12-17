@@ -200,7 +200,11 @@ def union(scans: Sequence[dict]) -> dict:
         if not out:
             out = {k: v for k, v in scan.items() if k != "runs"}
             out["runs"] = []
-        for run in scan.get("runs") or []:
+        out["runs"].extend(scan.get("runs") or [])
+    if out:
+        # First, so that a report dropped here is not the one kept for its line.
+        _drop_suppressions_used_elsewhere(out["runs"])
+        for run in out["runs"]:
             roots = _roots(run)
             kept, here = [], set()
             for result in run.get("results") or []:
@@ -221,8 +225,6 @@ def union(scans: Sequence[dict]) -> dict:
                 kept.append(result)
             seen |= here
             run["results"] = kept
-            out["runs"].append(run)
-    _drop_suppressions_used_elsewhere(out.get("runs") or [])
     return out or {"version": "2.1.0", "runs": []}
 
 
