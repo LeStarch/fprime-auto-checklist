@@ -185,11 +185,11 @@ def merge(base: dict, extra: dict, rules: Sequence[str]) -> Dict[str, Dict[str, 
 def union(scans: Sequence[dict]) -> dict:
     """One SARIF document holding the runs of all ``scans`` (the same checkout scanned on several
     platforms).  A finding of any scan is kept; one a previous scan already holds (same rule, file
-    and line, both open or both suppressed) is dropped.  Each run keeps its own record of what it
+    and line, and if suppressed the same check) is dropped.  Each run keeps its own record of what it
     analysed and what it could not, so the readers see every scan's coverage: what one platform does
     not build is covered by the scan that builds it, and a unit that failed in any scan stays failed."""
     out: dict = {}
-    seen: Set[Tuple[str, str, int, bool]] = set()
+    seen: Set[Tuple[str, str, int, str]] = set()
     for scan in scans:
         scan = copy.deepcopy(well_formed(scan))
         if not any(
@@ -213,9 +213,15 @@ def union(scans: Sequence[dict]) -> dict:
                 raw = str((physical.get("artifactLocation") or {}).get("uri") or "")
                 uri = _uri(raw, roots)
                 line = (physical.get("region") or {}).get("startLine") or 0
-                # A suppressed result does not stand for an open one on its line.
-                suppressed = bool(result.get("suppressions")) if isinstance(result, dict) else False
-                key = (_rule(result, run), uri, line if isinstance(line, int) else 0, suppressed)
+                # A suppressed result stands only for one suppressed for the same check: it does not hide an
+                # open one, and each check records the use of a suppression.
+                check = ""
+                if isinstance(result, dict) and result.get("suppressions"):
+                    properties = result.get("properties")
+                    check = "suppressed:" + str(
+                        (properties if isinstance(properties, dict) else {}).get("clangTidyCheck")
+                    )
+                key = (_rule(result, run), uri, line if isinstance(line, int) else 0, check)
                 # Only a result written as the readers count it (rule named, path as scanned) stands for another.
                 plain = isinstance(result, dict) and bool(result.get("ruleId")) and bool(uri) and raw == uri
                 if plain and key in seen:

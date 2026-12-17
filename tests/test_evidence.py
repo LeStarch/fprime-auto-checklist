@@ -860,6 +860,11 @@ def test_union_does_not_let_a_suppressed_or_unreadable_result_stand_for_an_open_
     for order in ([hidden, shown], [shown, hidden]):
         evidence = cq.scope_findings(scan.union(order), "Svc/Foo", ["r"])
         assert [f.line for f in evidence.findings["r"]] == [5] and len(evidence.suppressed["r"]) == 1
+    # joined in two steps, a suppression used by a second check is still on record
+    other = _sarif([_result(line=5, suppressions=mark, properties={"clangTidyCheck": "y"})], properties=units)
+    nested = scan.union([scan.union([hidden, other]), shown])
+    assert sum(len(run["results"]) for run in nested["runs"]) == 3
+    assert sum(len(run["results"]) for run in scan.union([nested, hidden, other, shown])["runs"]) == 3
     # a result the readers do not count (path not as scanned, rule by index) does not stand for one they do
     absolute = _sarif([_result(uri="file:///w/Svc/Foo/a.cpp", line=5)], properties=units)
     by_index = _result(line=5)
