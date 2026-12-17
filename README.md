@@ -587,8 +587,10 @@ never speaks for its parent.
 
 **3. Static analysis for the whole project:** `scan` runs the clang-tidy plugin once over every
 translation unit and writes one SARIF file, which `run --sarif` and `summary --sarif` scope to each
-module. A component with a translation unit the scan could not parse, or with none in the scan at
-all, is UNCHECKED on the analysis rows, not YES.
+module. A component with a translation unit the scan could not parse is UNCHECKED on the analysis
+rows, not YES. One with no translation unit of its own (headers only) is judged from its headers
+when a fully analysed translation unit read every one of them (those under `test/` aside);
+otherwise, and when it has none in the scan at all, it is UNCHECKED too.
 
 Where CodeQL also runs, its findings can be fed in for a named list of rules, those where it is
 known to see more than clang-tidy:
