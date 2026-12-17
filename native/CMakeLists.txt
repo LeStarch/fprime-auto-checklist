@@ -19,6 +19,10 @@ target_compile_features(FprimeTidy PRIVATE cxx_std_17)
 target_compile_options(FprimeTidy PRIVATE -fno-rtti -Wall -Wextra -Wno-unused-parameter)
 target_compile_definitions(FprimeTidy PRIVATE ${LLVM_DEFINITIONS})
 set_target_properties(FprimeTidy PROPERTIES PREFIX "lib" OUTPUT_NAME "FprimeTidy")
+if(APPLE)
+    # The clang and LLVM symbols are those of the clang-tidy that loads the plugin.
+    target_link_options(FprimeTidy PRIVATE -undefined dynamic_lookup)
+endif()
 
 # A file the Python side can read to learn which clang-tidy binary matches the plugin.
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/clang-tidy-path.txt "${LLVM_TOOLS_BINARY_DIR}/clang-tidy\n")
