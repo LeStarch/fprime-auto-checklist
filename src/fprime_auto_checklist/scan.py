@@ -185,8 +185,8 @@ def union(scans: Sequence[dict]) -> dict:
     """One SARIF document holding the runs of all ``scans`` (the same checkout scanned on several
     platforms).  A finding of any scan is kept; one a previous scan already holds (same rule, file
     and line, both open or both suppressed) is dropped.  Each run keeps its own record of what it
-    analysed and what it could not, so the readers see every scan's coverage: what one platform does not build is covered by
-    the scan that builds it, and a unit that failed in any scan stays failed."""
+    analysed and what it could not, so the readers see every scan's coverage: what one platform does
+    not build is covered by the scan that builds it, and a unit that failed in any scan stays failed."""
     out: dict = {}
     seen: Set[Tuple[str, str, int, bool]] = set()
     for scan in scans:
