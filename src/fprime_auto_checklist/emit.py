@@ -188,7 +188,14 @@ def dependency_records(
     kind = UT_DEPENDENCIES if unit_tests else DEPENDENCIES
     project, cache = project.resolve(), cache.resolve()
     if not (cache / "compile_commands.json").is_file():
-        return []  # no build to read: the rows stay as the local run left them
+        # No build to read: the rows stay as the local run left them.  Said aloud, because that
+        # run has no cache either and reports what FPP provides as undeclared.
+        print(
+            f"evidence: no {kind} records: {cache.name} has no compile_commands.json "
+            "(generate it with CMAKE_EXPORT_COMPILE_COMMANDS=ON)",
+            file=sys.stderr,
+        )
+        return []
     built = _built_directories(project, cache)
     records: List[Record] = []
     with tempfile.TemporaryDirectory() as work:
