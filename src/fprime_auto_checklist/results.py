@@ -158,6 +158,9 @@ def judge_item(item: Item, records: Dict[str, dict], codeql: CodeqlEvidence) -> 
     for ev in item.evidence:
         if ev.kind == "check":
             status, ev_notes = _check_outcome(ev, records)
+            if ev.ref == "I4" and status == YES and codeql.unbuilt:
+                # No finding in a module the scan read nothing of is not a pass.
+                status, ev_notes = _codeql_outcome(ev, codeql)
         elif ev.kind == "codeql":
             status, ev_notes = _codeql_outcome(ev, codeql)
         elif ev.kind == "human":
