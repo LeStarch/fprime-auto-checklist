@@ -968,6 +968,7 @@ def test_a_module_built_only_for_tests_is_not_applicable(tmp_path):
         "register_fprime_ut(SOURCES test/ut/main.cpp Helper.cpp HEADERS Helper.hpp)\n",
         "if(BUILD_TESTING)\n foreach(X A)\n  register_fprime_module(SOURCES Helper.cpp)\n endforeach()\nendif()\n",
         "if(BUILD_TESTING)\n register_fprime_module(SOURCES ${SRC})\nendif()\n",
+        "set(BUILD_TESTING ON)\n" + guarded,
     ):
         assert reason(module(cmake), tmp_path) == "", cmake
     assert reason(module(guarded + ut, files=flight), tmp_path) == ""  # sources no guarded command names

@@ -254,6 +254,8 @@ def test_only_reason(module: Path, project: Path) -> str:
     guards: List[bool] = []  # one per open if(): whether it is a plain if(BUILD_TESTING)
     named, registered = set(), False
     for name, words in commands:
+        if "BUILD_TESTING" in words and name != "if":
+            return ""  # the file sets the switch itself
         if name == "if":
             guards.append(words == ["BUILD_TESTING"])
         elif name == "endif":
