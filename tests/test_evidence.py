@@ -583,7 +583,12 @@ def test_the_record_run_fails_a_tested_module_no_job_reported(check_id, item):
 
 
 def test_the_build_decides_the_dependency_checks_over_the_local_run():
-    local = {"id": "I1", "status": "fail", "failures": ["dependency 'Fw/Com' is not declared"], "detail": ""}
+    local = {
+        "id": "I1",
+        "status": "fail",
+        "failures": ["dependency 'Fw/Com' is not declared"],
+        "detail": "1 dependency module(s) checked; no build cache",
+    }
     records = {"I1": dict(local), "U3": dict(local, id="U3")}
     found = [
         rec(ev.DEPENDENCIES, detail="3 dependency module(s) checked"),
@@ -622,3 +627,98 @@ def test_findings_carry_the_severity_of_their_rule():
     assert [f.severity for f in found["a"]] == ["error"]
     assert [f.severity for f in found["b"]] == ["low", "medium"]
     assert [f.severity for f in found["c"]] == ["medium"]
+
+
+def test_a_local_dependency_failure_found_with_a_build_cache_is_kept():
+    local = {"id": "I1", "status": "fail", "failures": ["dependency 'Fw/Com' is not declared"], "detail": "1 checked"}
+    records = {"I1": dict(local)}
+    ev.apply(records, [rec(ev.DEPENDENCIES, detail="3 dependency module(s) checked")], "Svc/Foo")
+    assert records["I1"]["status"] == "fail" and status_of(records, "3.1") == NO
+    assert records["I1"]["failures"][0] == "dependency 'Fw/Com' is not declared"
+    assert records["I1"]["failures"][1].startswith("CI disagrees and passes: ")
+
+
+def test_one_failing_dependency_record_outweighs_a_passing_one_of_another_job():
+    records = {"I1": {"id": "I1", "status": "pass", "failures": [], "detail": "0 checked; no build cache"}}
+    found = [rec(ev.DEPENDENCIES), rec(ev.DEPENDENCIES, "fail", failures=["dependency 'Os' is not declared"])]
+    ev.apply(records, found, "Svc/Foo")
+    assert records["I1"]["status"] == "fail" and status_of(records, "3.1") == NO
+
+
+def test_a_complete_record_leaves_a_local_test_result_alone():
+    for check_id in ("U1", "U4", "U5"):
+        local = {"id": check_id, "status": "pass", "failures": [], "detail": "ran here"}
+        records = {check_id: dict(local)}
+        ev.apply(records, [], "Svc/Foo", complete=True, tests=True, sources=True)
+        assert records[check_id] == local
+
+
+def _dependency_project(tmp_path):
+    project, cache = tmp_path / "proj", tmp_path / "proj" / "build-fprime-automatic-native"
+    for name in ("Svc/Built", "Svc/NotBuilt", "Svc/Broken"):
+        (project / name).mkdir(parents=True)
+        (project / name / "CMakeLists.txt").write_text("register_fprime_module()\n")
+        (project / name / "A.cpp").write_text("\n")
+    cache.mkdir()
+    commands = [
+        {"directory": str(cache), "command": "c++ -c x", "file": str(project / n / "A.cpp")}
+        for n in ("Svc/Built", "Svc/Broken")
+    ]
+    (cache / "compile_commands.json").write_text(json.dumps(commands))
+    return project, cache
+
+
+def test_dependency_records_cover_only_what_the_build_compiled_and_survive_a_broken_check(tmp_path, monkeypatch):
+    from fprime_auto_checklist import emit
+    from fprime_auto_checklist.checks import check_include_dependencies as check
+
+    project, cache = _dependency_project(tmp_path)
+    assert emit.dependency_records(project, tmp_path / "none", SHA, SRC) == []  # no build to read
+
+    def fake(argv):
+        module, out = Path(argv[argv.index("--module") + 1]), Path(argv[argv.index("--json-output") + 1])
+        if module.name == "Broken":
+            raise RuntimeError("boom")
+        out.write_text(json.dumps({"status": "fail", "failures": ["dependency 'Os' is not declared"], "detail": "1"}))
+        return 1
+
+    monkeypatch.setattr(check, "main", fake)
+    found = emit.dependency_records(project, cache, SHA, SRC)
+    assert [(r.module, r.status, r.failures) for r in found] == [
+        ("Svc/Built", "fail", ["dependency 'Os' is not declared"])
+    ]
+    for bad in (lambda argv: (_ for _ in ()).throw(SystemExit(2)), lambda argv: 0):  # exits; writes nothing
+        monkeypatch.setattr(check, "main", bad)
+        assert emit.dependency_records(project, cache, SHA, SRC) == []
+    monkeypatch.setattr(
+        check, "main", lambda argv: Path(argv[argv.index("--json-output") + 1]).write_text('{"status": "skip"}')
+    )
+    assert emit.dependency_records(project, cache, SHA, SRC) == []
+
+
+def test_evidence_build_keeps_its_records_when_the_dependency_pass_fails(tmp_path, monkeypatch):
+    from fprime_auto_checklist import emit
+    from fprime_auto_checklist.cli import main
+
+    project, cache = _dependency_project(tmp_path)
+    monkeypatch.setattr(emit, "dependency_records", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(emit, "build_records", lambda *a, **k: [rec(ev.BUILD)])
+    out = tmp_path / "e.jsonl"
+    argv = ["evidence", "build", "--project", str(project), "-o", str(out), "--sha", SHA, "--status", "pass"]
+    assert main(argv + ["--build-cache", str(cache)]) == 0
+    assert [json.loads(line)["kind"] for line in out.read_text().splitlines()] == ["build"]
+
+
+def test_sources_of_a_nested_module_are_not_the_parents(tmp_path):
+    from fprime_auto_checklist.checks import _sources
+
+    parent = tmp_path / "Drv" / "Ports"
+    (parent / "DataTypes" / "test" / "ut").mkdir(parents=True)
+    (parent / "DataTypes" / "CMakeLists.txt").write_text("register_fprime_module()\n")
+    (parent / "DataTypes" / "DataBuffer.cpp").write_text("\n")
+    (parent / "DataTypes" / "test" / "ut" / "T.cpp").write_text("\n")
+    assert _sources.impl_sources(parent) and not _sources.own(parent, _sources.impl_sources(parent))
+    assert _sources.test_sources(parent) and not _sources.own(parent, _sources.test_sources(parent))
+    (parent / "helpers").mkdir()
+    (parent / "helpers" / "H.hpp").write_text("\n")
+    assert [p.name for p in _sources.own(parent, _sources.impl_sources(parent))] == ["H.hpp"]

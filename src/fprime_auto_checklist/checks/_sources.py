@@ -35,6 +35,32 @@ def test_sources(module_dir: Path) -> List[Path]:
     return sorted(out)
 
 
+_REGISTERS = re.compile(r"^\s*register_fprime_(module|library|deployment|executable|config)\s*\(", re.MULTILINE)
+
+
+def own(module_dir: Path, paths: List[Path]) -> List[Path]:
+    """``paths`` without the files of a module registered in a directory below ``module_dir``."""
+    nested: dict = {}
+
+    def registers(directory: Path) -> bool:
+        if directory not in nested:
+            try:
+                text = (directory / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            nested[directory] = bool(_REGISTERS.search(text))
+        return nested[directory]
+
+    def in_nested(directory: Path) -> bool:
+        while directory != module_dir and module_dir in directory.parents:
+            if registers(directory):
+                return True
+            directory = directory.parent
+        return False
+
+    return [p for p in paths if not in_nested(p.parent)]
+
+
 def read_all(paths: List[Path]) -> str:
     chunks = []
     for path in paths:

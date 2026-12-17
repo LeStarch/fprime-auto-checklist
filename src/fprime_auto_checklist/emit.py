@@ -7,6 +7,7 @@ import os
 import platform as _platform
 import shutil
 import subprocess
+import sys
 import xml.etree.ElementTree as ET  # noqa: S405 -- the report is written by ctest in the same job
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -132,6 +133,29 @@ def autocode_records(project: Path, cache: Path, status: str, sha: str, source: 
     ]
 
 
+def _built_directories(project: Path, cache: Path) -> set:
+    """Project-relative directories with a source the cache compiled: its own, or auto-code the
+    cache generated for it (the cache mirrors the source tree, the framework below ``F-Prime``)."""
+    try:
+        commands = json.loads((cache / "compile_commands.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    built = set()
+    for entry in commands if isinstance(commands, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("file"), str):
+            continue
+        path = Path(str(entry.get("directory", ".")), entry["file"]).resolve().parent
+        if cache == path or cache in path.parents:
+            parts = path.relative_to(cache).parts
+            names = ["/".join(parts[1:]), "/".join(parts)] if parts[:1] == ("F-Prime",) else ["/".join(parts)]
+            built.update(n for n in names if n and (project / n).is_dir())
+        else:
+            rel = _rel(path, project)
+            if rel is not None:
+                built.add(rel)
+    return built
+
+
 def dependency_records(
     project: Path, cache: Path, sha: str, source: Dict[str, str], unit_tests: bool = False
 ) -> List[Record]:
@@ -150,12 +174,15 @@ def dependency_records(
     project, cache = project.resolve(), cache.resolve()
     if not (cache / "compile_commands.json").is_file():
         return []  # no build to read: the rows stay as the local run left them
+    built = _built_directories(project, cache)
     records: List[Record] = []
     with tempfile.TemporaryDirectory() as work:
         for cmake in sorted(project.rglob("CMakeLists.txt")):
             directory = _rel(cmake.parent, project)
             if directory is None or "test" in directory.split("/"):
                 continue
+            if directory not in built:
+                continue  # this build did not compile it, so it does not know what it links
             try:
                 registers = "register_fprime_" in cmake.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -164,8 +191,12 @@ def dependency_records(
                 continue
             out = Path(work) / "result.jsonl"
             out.unlink(missing_ok=True)
-            with contextlib.redirect_stdout(io.StringIO()):
-                check.main(["--module", str(cmake.parent), "--build-cache", str(cache), "--json-output", str(out)])
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    check.main(["--module", str(cmake.parent), "--build-cache", str(cache), "--json-output", str(out)])
+            except (SystemExit, Exception) as error:  # noqa: BLE001 -- one broken module must not lose the rest
+                print(f"evidence: the dependency check of {directory} did not complete: {error!r}", file=sys.stderr)
+                continue
             try:
                 result = json.loads(out.read_text(encoding="utf-8").splitlines()[-1])
             except (OSError, ValueError, IndexError):

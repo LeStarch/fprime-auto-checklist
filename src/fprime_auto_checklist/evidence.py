@@ -53,6 +53,7 @@ KINDS = {
 #: FPP adds, which the local check without a cache reports as undeclared.  CI's answer replaces
 #: the local one.
 _BUILD_DECIDES = ("I1", "U3")
+_NO_BUILD_CACHE = "no build cache"  # checks.check_include_dependencies.NO_BUILD_CACHE
 #: Checks the run-for-record fails when no job reported them: the tests ran, so a module with
 #: no result has none to show.
 _TEST_CHECKS = {
@@ -384,9 +385,21 @@ def apply(
         name, category = _NAMES[check_id]
         new = {"id": check_id, "name": name, "category": category, "module": module, "failures": [], "detail": ""}
         if check_id in _BUILD_DECIDES:
-            new["status"] = "fail" if failed else "pass"
-            new["failures"] = [f"CI: {f} [{r.where()}]" for r in failed for f in (r.failures or [r.detail or r.kind])]
-            new["detail"] = "" if failed else "CI: " + "; ".join(_line(r) for r in passed[:MAX_QUOTED])
+            # The build sees the dependencies FPP adds; a local run without a build cache does
+            # not, so its failure is replaced.  One that had a cache keeps its failure.
+            kept = []
+            if (local or {}).get("status") in ("fail", "error") and _NO_BUILD_CACHE not in str(
+                (local or {}).get("detail") or ""
+            ):
+                raw = (local or {}).get("failures")
+                kept = [str(f) for f in raw] if isinstance(raw, list) and raw else ["the local check did not pass"]
+            new["status"] = "fail" if failed or kept else "pass"
+            new["failures"] = kept + [
+                f"CI: {f} [{r.where()}]" for r in failed for f in (r.failures or [r.detail or r.kind])
+            ]
+            if kept and passed and not failed:
+                new["failures"].append("CI disagrees and passes: " + "; ".join(_line(r) for r in passed[:MAX_QUOTED]))
+            new["detail"] = "" if new["status"] == "fail" else "CI: " + "; ".join(_line(r) for r in passed[:MAX_QUOTED])
             records[check_id] = new
             continue
         local_status = (local or {}).get("status", "skip")

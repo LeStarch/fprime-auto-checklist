@@ -16,9 +16,10 @@ import sys
 from pathlib import Path
 
 from ._report import finish, make_parser
-from ._sources import includes_of, test_sources
+from ._sources import includes_of, test_sources, own
 from .check_include_dependencies import (
     _IMPLICIT_TARGETS,
+    NO_BUILD_CACHE,
     _UMBRELLA_ONLY_DIRS,
     declared_in_cmake,
     dependency_of,
@@ -64,7 +65,7 @@ def main(argv=None) -> int:
     provided = _IMPLICIT_TARGETS | ctx.auto_targets
 
     cmake_path = args.module / args.cmake
-    sources = test_sources(args.module)
+    sources = own(args.module, test_sources(args.module))  # a nested module declares its own
 
     skipped_reason = None
     cmake_text = ""
@@ -113,7 +114,8 @@ def main(argv=None) -> int:
         module=args.module,
         failures=failures,
         skipped_reason=skipped_reason,
-        detail=f"{len(deps_needed)} dependency module(s) checked",
+        detail=f"{len(deps_needed)} dependency module(s) checked"
+        + ("" if ctx.cache is not None else f"; {NO_BUILD_CACHE}"),
         json_output=args.json_output,
     )
 

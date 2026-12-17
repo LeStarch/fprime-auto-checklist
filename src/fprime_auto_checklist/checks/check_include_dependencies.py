@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, List, Optional, Set
 
 from ._report import finish, make_parser
-from ._sources import TEST_DIR_NAMES, impl_sources, includes_of
+from ._sources import TEST_DIR_NAMES, impl_sources, includes_of, own
 
 _SKIP_TOP_DIRS = {"config", "fpp", "gtest", "gmock"}
 
@@ -44,6 +44,11 @@ _SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx")
 # Every F Prime module transitively depends on Fw_Types (cmake/API.cmake,
 # GLOBAL_IMPLICIT_DEPENDENCY), so it never needs listing in DEPENDS.
 _IMPLICIT_TARGETS = {"Fw_Types"}
+
+
+#: In the detail of a run without a build cache: it cannot see the dependencies FPP adds, so
+#: a build that can see them decides over it.
+NO_BUILD_CACHE = "no build cache"
 
 
 @dataclass
@@ -346,7 +351,7 @@ def main(argv=None) -> int:
     ctx = load_build_context(args.build_cache, args.module)
 
     cmake_path = args.module / args.cmake
-    sources = impl_sources(args.module)
+    sources = own(args.module, impl_sources(args.module))  # a nested module declares its own
 
     skipped_reason = None
     cmake_text = ""
@@ -394,7 +399,8 @@ def main(argv=None) -> int:
         failures=failures,
         skipped_reason=skipped_reason,
         detail=f"{len(deps_needed)} dependency module(s) checked"
-        + (f"; {len(auto_satisfied)} provided by FPP/implicit framework dependencies" if auto_satisfied else ""),
+        + (f"; {len(auto_satisfied)} provided by FPP/implicit framework dependencies" if auto_satisfied else "")
+        + ("" if ctx.cache is not None else f"; {NO_BUILD_CACHE}"),
         json_output=args.json_output,
     )
 
