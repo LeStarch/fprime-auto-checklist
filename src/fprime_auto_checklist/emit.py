@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET  # noqa: S405 -- the report is written by cte
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from .checks import _topology
+from .checks import _sources, _topology
 from .checks.check_coverage_threshold import line_percent, line_percent_txt
 from .checks.check_leaks import (
     _executable,
@@ -109,6 +109,39 @@ def build_records(project: Path, cache: Path, status: str, sha: str, source: Dic
     return [Record(BUILD, status, d, detail, sha, source) for d, ok in sorted(strict.items()) if ok]
 
 
+_CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
+
+
+def _has_checklist(directory: Path) -> bool:
+    """Whether ``directory`` is a module with a checklist of its own, as the publisher lists
+    them: its CMakeLists.txt registers a module or library and it owns C or C++ sources."""
+    try:
+        text = (directory / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if re.search(r"^\s*register_fprime_(module|library)\s*\(", text, re.MULTILINE) is None:
+        return False
+    files = [p for p in directory.rglob("*") if p.suffix.lower() in _CPP_SUFFIXES and p.is_file()]
+    return bool(_sources.own(directory, files))
+
+
+def _modelled_below(directory: Path, project: Path) -> List[str]:
+    """The modules above ``directory`` whose FPP model it holds: ``directory`` has no checklist of
+    its own and is not a test directory, and the module above keeps no FPP file of its own (one
+    that does must have that file auto-coded).  Stops at the first directory that fails either."""
+    found: List[str] = []
+    while directory != project and not _has_checklist(directory):
+        if directory.name.lower() in ("test", "tests", "ut"):
+            break
+        directory = directory.parent
+        rel = _rel(directory, project)
+        if rel is None or rel in ("", ".") or any(directory.glob("*.fpp")):
+            break
+        if _has_checklist(directory):
+            found.append(rel)
+    return found
+
+
 def autocode_records(project: Path, cache: Path, status: str, sha: str, source: Dict[str, str]) -> List[Record]:
     """One record per module directory whose FPP model the build turned into auto-code: the
     ``*Ac.cpp`` files the build cache holds for it.  Only a build that succeeded says so (it
@@ -126,7 +159,8 @@ def autocode_records(project: Path, cache: Path, status: str, sha: str, source: 
         for directory in candidates:
             rel = _rel(directory, project)
             if rel is not None and any(directory.glob("*.fpp")):
-                generated[rel] = generated.get(rel, 0) + 1
+                for credited in [rel, *_modelled_below(directory, project)]:
+                    generated[credited] = generated.get(credited, 0) + 1
                 break
     return [
         Record(AUTOCODE, "pass", d, f"{n} auto-coded source file(s) generated and built in {cache.name}", sha, source)

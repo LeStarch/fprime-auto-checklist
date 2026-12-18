@@ -434,7 +434,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             found,
             module_rel,
             coverage_threshold=args.coverage_threshold,
-            is_module=lambda path: _has_checklist(project / path),
+            is_module=lambda path: _registers_module(project / path),
             complete=args.evidence_complete,
             expected=args.evidence_deployment,
             tests=bool(_sources.own(module, _sources.test_sources(module))),
@@ -724,23 +724,6 @@ def _registers_module(directory: Path) -> bool:
     except OSError:
         return False
     return re.search(r"\bregister_fprime_(module|library|deployment|executable|config)\s*\(", text) is not None
-
-
-def _has_checklist(directory: Path) -> bool:
-    """Whether ``directory`` is a module with a checklist of its own, as the publisher lists
-    them: its CMakeLists.txt registers a module or library and it owns C or C++ sources.  One
-    that only registers an FPP model or a configuration is part of the module above."""
-    try:
-        text = (directory / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    if re.search(r"^\s*register_fprime_(module|library)\s*\(", text, re.MULTILINE) is None:
-        return False
-    files = [p for p in directory.rglob("*") if p.suffix.lower() in _CPP_SUFFIXES and p.is_file()]
-    return bool(_sources.own(directory, files))
-
-
-_CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
 
 
 def cmd_evidence(args: argparse.Namespace) -> int:
