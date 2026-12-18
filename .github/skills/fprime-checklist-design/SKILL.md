@@ -40,6 +40,11 @@ run coverage, or touch the component.
    memory, hardware I/O, runtime performance) is constrained by at least one of
    them, or is declared not applicable with a rationale in the SDD. Do not
    infer a convention (no `Kind` column, no keyword table) — judge the text.
+   For 1.6, the handler of an asynchronous rate group input port
+   (`async input port` of type `Svc.Sched`) needs no runtime performance
+   requirement: it runs on the component's own thread, so its duration does not
+   delay the rate group. Decide 1.6 from the remaining inputs, and `N/A` when
+   none of them is performance-relevant.
 
 3. Record every decision through the tool, never by editing the Markdown:
 
