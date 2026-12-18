@@ -364,6 +364,8 @@ def test_override_registered_under_a_condition_replaces_nothing(tree):
     config = projects / "board" / "Board" / "Config" / "CMakeLists.txt"
     config.write_text("if (BUILD_TESTING)\n" + config.read_text() + "endif ()\n")
     assert _not_replaced(tree)
+    config.write_text("if (BUILD_TESTING)\n    return()\nendif ()\n" + _OVERRIDE_CMAKE.format(name="SubConfig.fpp"))
+    assert _not_replaced(tree)
 
 
 @needs_fpp

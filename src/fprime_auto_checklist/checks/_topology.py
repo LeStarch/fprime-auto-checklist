@@ -268,7 +268,7 @@ _CMAKE_ENTER = frozenset({"include", "add_subdirectory", "add_fprime_subdirector
 def _cmake_commands(path: Path) -> List[Tuple[str, List[str], bool]]:
     """``(command, arguments, unconditional)`` for each command of one CMake file, in order.
     ``unconditional`` is false inside ``if``, a loop, a function, a macro or a block, and for
-    every command once the nesting is not understood.  A file not read gives no command."""
+    every command once the nesting is not understood or after a ``return``.  A file not read gives no command."""
     try:
         text = _CMAKE_COMMENT_RE.sub("", path.read_text(encoding="utf-8", errors="replace"))
     except OSError:
@@ -290,6 +290,7 @@ def _cmake_commands(path: Path) -> List[Tuple[str, List[str], bool]]:
         commands.append((name, [t.strip('"') for t in text[match.end() : end - 1].split()], sound and depth == 0))
         if name in _CMAKE_OPEN:
             depth += 1
+        sound = sound and name != "return"  # what follows a return, however nested, may not run
         position = end
 
 
