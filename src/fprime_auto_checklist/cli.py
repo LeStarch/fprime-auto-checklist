@@ -434,7 +434,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             found,
             module_rel,
             coverage_threshold=args.coverage_threshold,
-            is_module=lambda path: _registers_module(project / path),
+            is_module=lambda path: _has_checklist(project / path),
             complete=args.evidence_complete,
             expected=args.evidence_deployment,
             tests=bool(_sources.own(module, _sources.test_sources(module))),
@@ -726,6 +726,23 @@ def _registers_module(directory: Path) -> bool:
     return re.search(r"\bregister_fprime_(module|library|deployment|executable|config)\s*\(", text) is not None
 
 
+def _has_checklist(directory: Path) -> bool:
+    """Whether ``directory`` is a module with a checklist of its own, as the publisher lists
+    them: its CMakeLists.txt registers a module or library and it owns C or C++ sources.  One
+    that only registers an FPP model or a configuration is part of the module above."""
+    try:
+        text = (directory / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if re.search(r"^\s*register_fprime_(module|library)\s*\(", text, re.MULTILINE) is None:
+        return False
+    files = [p for p in directory.rglob("*") if p.suffix.lower() in _CPP_SUFFIXES and p.is_file()]
+    return bool(_sources.own(directory, files))
+
+
+_CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
+
+
 def cmd_evidence(args: argparse.Namespace) -> int:
     """Write CI evidence records for what the calling job produced.  Exit codes: 0 ok; 2 not readable."""
     project = args.project.resolve()
@@ -755,8 +772,11 @@ def cmd_evidence(args: argparse.Namespace) -> int:
         elif args.what == "deployment":
             root = (args.root or args.project).resolve()
             files = [(f if f.is_absolute() else root / f) for f in args.topology_file]
-            modules = emit.deployment_modules(project, root, files, args.topology)
+            read = emit._deployment_model(project, root, files, args.topology)
+            modules = emit.deployment_modules(project, root, files, args.topology, read)
             records = [emit.deployment_record(args.name, modules, _status(args.status), sha, source, args.platform)]
+            imports = emit.deployment_imports(project, root, files, args.topology, read)
+            records += emit.imported_autocode_records(args.name, imports, _status(args.status), sha, source)
         else:
             records = [emit.hardware_record(args.name, _status(args.status), sha, source, args.platform)]
     except emit.EmitError as exc:

@@ -235,21 +235,25 @@ def owner(path: str, module: str, kind: str, is_module: Optional[Callable[[str],
     """Whether a record about directory ``path`` speaks about ``module``.
 
     The module's own directory always does.  A directory below it does when it is the module's
-    test directory (``test/...``; not for a build: compiling the tests proves nothing about the
-    component's sources) or, for a build, one of its source directories -- and no directory in
-    between is a module of its own."""
+    test directory (``test/...``; not for a build or its auto-code: compiling the tests proves
+    nothing about the component's sources) or, for a build or its auto-code, one of its source
+    directories -- and no directory in between is a module of its own (``is_module``: one with a
+    checklist; a directory that only registers an FPP model belongs to the module above)."""
     if path == module:
         return True
     if not path.startswith(module + "/"):
         return False
     below = path[len(module) + 1 :].split("/")
-    if kind in (BUILD, DEPLOYMENT):
+    if kind in (BUILD, AUTOCODE, DEPLOYMENT):
         if kind == DEPLOYMENT or "test" in below:
             return False
     elif below[0] != "test":
         return False
     if is_module is None:
-        return kind != BUILD  # without the module list a source directory cannot be told from a nested module
+        return kind not in (
+            BUILD,
+            AUTOCODE,
+        )  # without the module list a source directory cannot be told from a nested module
     return not any(is_module("/".join([module, *below[: n + 1]])) for n in range(len(below)))
 
 

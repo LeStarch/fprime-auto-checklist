@@ -383,9 +383,8 @@ def coverage_records(project: Path, sha: str, source: Dict[str, str], subdirecto
     return records
 
 
-def deployment_modules(framework: Path, root: Path, topology_files: Sequence[Path], topology: str) -> List[str]:
-    """Framework-relative directories of the components the topology instantiates, directly or
-    through the subtopologies it imports.  A component the reader is not sure of is left out."""
+def _deployment_model(framework: Path, root: Path, topology_files: Sequence[Path], topology: str):
+    """(model, the one definition of ``topology``) read from ``root`` and the framework."""
     framework = framework.resolve()
     try:
         tool = _topology.fpp_syntax(framework)
@@ -398,6 +397,16 @@ def deployment_modules(framework: Path, root: Path, topology_files: Sequence[Pat
     wanted = {f.resolve() for f in topology_files}
     if len(definitions) != 1 or (wanted and definitions[0].path not in wanted):
         raise EmitError(f"topology {topology} is defined {len(definitions)} time(s) in the files read")
+    return model, definitions[0]
+
+
+def deployment_modules(
+    framework: Path, root: Path, topology_files: Sequence[Path], topology: str, read=None
+) -> List[str]:
+    """Framework-relative directories of the components the topology instantiates, directly or
+    through the subtopologies it imports.  A component the reader is not sure of is left out."""
+    framework = framework.resolve()
+    model, top = read or _deployment_model(framework, root, topology_files, topology)
     by_dir: Dict[Path, Dict[str, Set[Path]]] = {}
     for name, files in model.components.items():
         parents = {f.parent for f in files}
@@ -408,10 +417,46 @@ def deployment_modules(framework: Path, root: Path, topology_files: Sequence[Pat
         rel = _rel(directory, framework)
         if rel is None:
             continue
-        verdict, _, _ = _topology.instance_of(model, definitions[0], components)
+        verdict, _, _ = _topology.instance_of(model, top, components)
         if verdict == _topology.YES:
             modules.append(rel)
     return modules
+
+
+def deployment_imports(
+    framework: Path, root: Path, topology_files: Sequence[Path], topology: str, read=None
+) -> List[str]:
+    """Framework-relative directories of the subtopologies the topology imports, directly or
+    through one another: the deployment's build generates their topology code, their own build
+    none.  A name with more than one definition, or one that is not a topology, is left out."""
+    framework = framework.resolve()
+    model, top = read or _deployment_model(framework, root, topology_files, topology)
+    seen = {top.name}
+    found: Set[str] = set()
+    pending = [top]
+    while pending:
+        node = pending.pop()
+        for _, ref in node.refs:
+            name = _topology._resolve(ref, node.scope, model.names, model.modules)
+            definitions = model.names.get(name, []) if name else []
+            if name in seen or len(definitions) != 1 or not isinstance(definitions[0], _topology.Topology):
+                continue
+            seen.add(name)
+            pending.append(definitions[0])
+            rel = _rel(definitions[0].path.parent, framework)
+            if rel is not None:
+                found.add(rel)
+    return sorted(found)
+
+
+def imported_autocode_records(
+    name: str, directories: Sequence[str], status: str, sha: str, source: Dict[str, str]
+) -> List[Record]:
+    """One auto-code record per subtopology directory a deployment that built imports."""
+    if status != "pass":
+        return []
+    detail = f"topology imported by deployment {name}, whose build generated and compiled its auto-code"
+    return [Record(AUTOCODE, "pass", d, detail, sha, source) for d in directories]
 
 
 def deployment_record(

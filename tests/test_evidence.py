@@ -535,9 +535,21 @@ def test_autocode_records_decide_fpp_generation(tmp_path):
     records = {"D6": dict(local_pass)}
     ev.apply(records, [rec(ev.BUILD, module="Svc/Bar")], "Svc/Bar")  # no build reports auto-code: local stands
     assert status_of(records, "2.17") == YES
-    # a nested directory is credited to itself, never to the module above it
+    # auto-code of a directory below credits the module, unless a module with a checklist of its
+    # own is in between, it is a test directory, or the modules are not known
+    nested = [rec(ev.AUTOCODE, module="Svc/Bar/Models")]
+    for is_module, expected in (
+        (lambda p: p == "Svc/Bar", YES),
+        (lambda p: p in ("Svc/Bar", "Svc/Bar/Models"), UNCHECKED),
+        (None, UNCHECKED),
+    ):
+        records = {"D6": skip("D6", no_cache)}
+        ev.apply(records, nested, "Svc/Bar", is_module=is_module)
+        assert status_of(records, "2.17") == expected
     records = {"D6": skip("D6", no_cache)}
-    ev.apply(records, [rec(ev.AUTOCODE, module="Svc/Bar/Models")], "Svc/Bar", is_module=lambda p: p == "Svc/Bar")
+    ev.apply(records, [rec(ev.AUTOCODE, module="Svc/Bar/test/ut")], "Svc/Bar", is_module=lambda p: p == "Svc/Bar")
+    assert status_of(records, "2.17") == UNCHECKED
+    ev.apply(records, nested, "Svc", is_module=lambda p: p in ("Svc", "Svc/Bar"))
     assert status_of(records, "2.17") == UNCHECKED
     assert status_of({"D6": skip("D6", "declares no FPP model")}, "2.17") == NA
     # the run-for-record: an FPP model no build reported auto-code for is NO; no model stays N/A
@@ -550,6 +562,40 @@ def test_autocode_records_decide_fpp_generation(tmp_path):
     # a local fpp-check failure is not cured by the CI build
     records = {"D6": {"id": "D6", "status": "fail", "failures": ["fpp-check failed"], "detail": ""}}
     ev.apply(records, found, "Svc/Foo")
+    assert status_of(records, "2.17") == NO
+
+
+def test_a_deployment_that_built_credits_the_subtopologies_it_imports(tmp_path):
+    from fprime_auto_checklist import emit
+    from fprime_auto_checklist.checks import _topology as topo
+
+    def topology(name, directory, *imports):
+        scope = tuple(name.split(".")[:-1])
+        return topo.Topology(name, tmp_path / directory / "top.fpp", scope, [("instance", i) for i in imports])
+
+    top = topology("Ref.Ref", "Ref/Top", "CdhCore.Subtopology", "Com.Subtopology", "cmdDisp", "Twice.Subtopology")
+    model = topo.Model(
+        names={
+            "Ref.Ref": [top],
+            "CdhCore.Subtopology": [topology("CdhCore.Subtopology", "Svc/Subtopologies/CdhCore")],
+            "Com.Subtopology": [topology("Com.Subtopology", "Svc/Subtopologies/Com", "Tee.Subtopology", "Ref.Ref")],
+            "Tee.Subtopology": [topology("Tee.Subtopology", "Svc/Subtopologies/Tee")],
+            "Ref.cmdDisp": [topo.Instance("Svc.CommandDispatcher", ("Ref",))],
+            "Twice.Subtopology": [topology("Twice.Subtopology", "a"), topology("Twice.Subtopology", "b")],
+            "Unused.Subtopology": [topology("Unused.Subtopology", "Svc/Subtopologies/Unused")],
+        },
+        modules={"Ref", "CdhCore", "Com", "Tee", "Twice", "Unused"},
+    )
+    imports = emit.deployment_imports(tmp_path, tmp_path, [], "Ref.Ref", (model, top))
+    assert imports == ["Svc/Subtopologies/CdhCore", "Svc/Subtopologies/Com", "Svc/Subtopologies/Tee"]
+    assert emit.imported_autocode_records("Ref", imports, "fail", SHA, {}) == []
+    found = emit.imported_autocode_records("Ref", imports, "pass", SHA, {})
+    assert [(r.kind, r.status, r.module) for r in found] == [(ev.AUTOCODE, "pass", d) for d in imports]
+    records = {"D6": skip("D6", "the FPP build cache was not found")}
+    ev.apply(records, found, "Svc/Subtopologies/Tee", complete=True)
+    assert status_of(records, "2.17") == YES
+    records = {"D6": skip("D6", "the FPP build cache was not found")}
+    ev.apply(records, found, "Svc/Subtopologies/Unused", complete=True)
     assert status_of(records, "2.17") == NO
 
 
