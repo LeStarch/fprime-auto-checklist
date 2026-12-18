@@ -755,8 +755,11 @@ def cmd_evidence(args: argparse.Namespace) -> int:
         elif args.what == "deployment":
             root = (args.root or args.project).resolve()
             files = [(f if f.is_absolute() else root / f) for f in args.topology_file]
-            modules = emit.deployment_modules(project, root, files, args.topology)
+            read = emit._deployment_model(project, root, files, args.topology)
+            modules = emit.deployment_modules(project, root, files, args.topology, read)
             records = [emit.deployment_record(args.name, modules, _status(args.status), sha, source, args.platform)]
+            imports = emit.deployment_imports(project, root, files, args.topology, read)
+            records += emit.imported_autocode_records(args.name, imports, _status(args.status), sha, source)
         else:
             records = [emit.hardware_record(args.name, _status(args.status), sha, source, args.platform)]
     except emit.EmitError as exc:

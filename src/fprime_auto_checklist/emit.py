@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET  # noqa: S405 -- the report is written by cte
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from .checks import _topology
+from .checks import _sources, _topology
 from .checks.check_coverage_threshold import line_percent, line_percent_txt
 from .checks.check_leaks import (
     _executable,
@@ -109,6 +109,39 @@ def build_records(project: Path, cache: Path, status: str, sha: str, source: Dic
     return [Record(BUILD, status, d, detail, sha, source) for d, ok in sorted(strict.items()) if ok]
 
 
+_CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
+
+
+def _has_checklist(directory: Path) -> bool:
+    """Whether ``directory`` is a module with a checklist of its own, as the publisher lists
+    them: its CMakeLists.txt registers a module or library and it owns C or C++ sources."""
+    try:
+        text = (directory / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if re.search(r"^\s*register_fprime_(module|library)\s*\(", text, re.MULTILINE) is None:
+        return False
+    files = [p for p in directory.rglob("*") if p.suffix.lower() in _CPP_SUFFIXES and p.is_file()]
+    return bool(_sources.own(directory, files))
+
+
+def _modelled_below(directory: Path, project: Path) -> List[str]:
+    """The modules above ``directory`` whose FPP model it holds: ``directory`` has no checklist of
+    its own and is not a test directory, and the module above keeps no FPP file of its own (one
+    that does must have that file auto-coded).  Stops at the first directory that fails either."""
+    found: List[str] = []
+    while directory != project and not _has_checklist(directory):
+        if directory.name.lower() in ("test", "tests", "ut"):
+            break
+        directory = directory.parent
+        rel = _rel(directory, project)
+        if rel is None or rel in ("", ".") or any(directory.glob("*.fpp")):
+            break
+        if _has_checklist(directory):
+            found.append(rel)
+    return found
+
+
 def autocode_records(project: Path, cache: Path, status: str, sha: str, source: Dict[str, str]) -> List[Record]:
     """One record per module directory whose FPP model the build turned into auto-code: the
     ``*Ac.cpp`` files the build cache holds for it.  Only a build that succeeded says so (it
@@ -126,7 +159,8 @@ def autocode_records(project: Path, cache: Path, status: str, sha: str, source: 
         for directory in candidates:
             rel = _rel(directory, project)
             if rel is not None and any(directory.glob("*.fpp")):
-                generated[rel] = generated.get(rel, 0) + 1
+                for credited in [rel, *_modelled_below(directory, project)]:
+                    generated[credited] = generated.get(credited, 0) + 1
                 break
     return [
         Record(AUTOCODE, "pass", d, f"{n} auto-coded source file(s) generated and built in {cache.name}", sha, source)
@@ -383,9 +417,8 @@ def coverage_records(project: Path, sha: str, source: Dict[str, str], subdirecto
     return records
 
 
-def deployment_modules(framework: Path, root: Path, topology_files: Sequence[Path], topology: str) -> List[str]:
-    """Framework-relative directories of the components the topology instantiates, directly or
-    through the subtopologies it imports.  A component the reader is not sure of is left out."""
+def _deployment_model(framework: Path, root: Path, topology_files: Sequence[Path], topology: str):
+    """(model, the one definition of ``topology``) read from ``root`` and the framework."""
     framework = framework.resolve()
     try:
         tool = _topology.fpp_syntax(framework)
@@ -398,6 +431,16 @@ def deployment_modules(framework: Path, root: Path, topology_files: Sequence[Pat
     wanted = {f.resolve() for f in topology_files}
     if len(definitions) != 1 or (wanted and definitions[0].path not in wanted):
         raise EmitError(f"topology {topology} is defined {len(definitions)} time(s) in the files read")
+    return model, definitions[0]
+
+
+def deployment_modules(
+    framework: Path, root: Path, topology_files: Sequence[Path], topology: str, read=None
+) -> List[str]:
+    """Framework-relative directories of the components the topology instantiates, directly or
+    through the subtopologies it imports.  A component the reader is not sure of is left out."""
+    framework = framework.resolve()
+    model, top = read or _deployment_model(framework, root, topology_files, topology)
     by_dir: Dict[Path, Dict[str, Set[Path]]] = {}
     for name, files in model.components.items():
         parents = {f.parent for f in files}
@@ -408,10 +451,46 @@ def deployment_modules(framework: Path, root: Path, topology_files: Sequence[Pat
         rel = _rel(directory, framework)
         if rel is None:
             continue
-        verdict, _, _ = _topology.instance_of(model, definitions[0], components)
+        verdict, _, _ = _topology.instance_of(model, top, components)
         if verdict == _topology.YES:
             modules.append(rel)
     return modules
+
+
+def deployment_imports(
+    framework: Path, root: Path, topology_files: Sequence[Path], topology: str, read=None
+) -> List[str]:
+    """Framework-relative directories of the subtopologies the topology imports, directly or
+    through one another: the deployment's build generates their topology code, their own build
+    none.  A name with more than one definition, or one that is not a topology, is left out."""
+    framework = framework.resolve()
+    model, top = read or _deployment_model(framework, root, topology_files, topology)
+    seen = {top.name}
+    found: Set[str] = set()
+    pending = [top]
+    while pending:
+        node = pending.pop()
+        for _, ref in node.refs:
+            name = _topology._resolve(ref, node.scope, model.names, model.modules)
+            definitions = model.names.get(name, []) if name else []
+            if name in seen or len(definitions) != 1 or not isinstance(definitions[0], _topology.Topology):
+                continue
+            seen.add(name)
+            pending.append(definitions[0])
+            rel = _rel(definitions[0].path.parent, framework)
+            if rel is not None:
+                found.add(rel)
+    return sorted(found)
+
+
+def imported_autocode_records(
+    name: str, directories: Sequence[str], status: str, sha: str, source: Dict[str, str]
+) -> List[Record]:
+    """One auto-code record per subtopology directory a deployment that built imports."""
+    if status != "pass":
+        return []
+    detail = f"topology imported by deployment {name}, whose build generated and compiled its auto-code"
+    return [Record(AUTOCODE, "pass", d, detail, sha, source) for d in directories]
 
 
 def deployment_record(

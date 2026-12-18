@@ -553,6 +553,74 @@ def test_autocode_records_decide_fpp_generation(tmp_path):
     assert status_of(records, "2.17") == NO
 
 
+def test_a_deployment_that_built_credits_the_subtopologies_it_imports(tmp_path):
+    from fprime_auto_checklist import emit
+    from fprime_auto_checklist.checks import _topology as topo
+
+    def topology(name, directory, *imports):
+        scope = tuple(name.split(".")[:-1])
+        return topo.Topology(name, tmp_path / directory / "top.fpp", scope, [("instance", i) for i in imports])
+
+    top = topology("Ref.Ref", "Ref/Top", "CdhCore.Subtopology", "Com.Subtopology", "cmdDisp", "Twice.Subtopology")
+    model = topo.Model(
+        names={
+            "Ref.Ref": [top],
+            "CdhCore.Subtopology": [topology("CdhCore.Subtopology", "Svc/Subtopologies/CdhCore")],
+            "Com.Subtopology": [topology("Com.Subtopology", "Svc/Subtopologies/Com", "Tee.Subtopology", "Ref.Ref")],
+            "Tee.Subtopology": [topology("Tee.Subtopology", "Svc/Subtopologies/Tee")],
+            "Ref.cmdDisp": [topo.Instance("Svc.CommandDispatcher", ("Ref",))],
+            "Twice.Subtopology": [topology("Twice.Subtopology", "a"), topology("Twice.Subtopology", "b")],
+            "Unused.Subtopology": [topology("Unused.Subtopology", "Svc/Subtopologies/Unused")],
+        },
+        modules={"Ref", "CdhCore", "Com", "Tee", "Twice", "Unused"},
+    )
+    imports = emit.deployment_imports(tmp_path, tmp_path, [], "Ref.Ref", (model, top))
+    assert imports == ["Svc/Subtopologies/CdhCore", "Svc/Subtopologies/Com", "Svc/Subtopologies/Tee"]
+    assert emit.imported_autocode_records("Ref", imports, "fail", SHA, {}) == []
+    found = emit.imported_autocode_records("Ref", imports, "pass", SHA, {})
+    assert [(r.kind, r.status, r.module) for r in found] == [(ev.AUTOCODE, "pass", d) for d in imports]
+    records = {"D6": skip("D6", "the FPP build cache was not found")}
+    ev.apply(records, found, "Svc/Subtopologies/Tee", complete=True)
+    assert status_of(records, "2.17") == YES
+    records = {"D6": skip("D6", "the FPP build cache was not found")}
+    ev.apply(records, found, "Svc/Subtopologies/Unused", complete=True)
+    assert status_of(records, "2.17") == NO
+
+
+def test_auto_code_generated_below_a_module_credits_it_when_it_keeps_no_fpp_of_its_own(tmp_path):
+    from fprime_auto_checklist import emit
+
+    project, cache = tmp_path / "fprime", tmp_path / "fprime" / "build-fprime-automatic-native"
+    module = "register_fprime_module(\n  SOURCES x.cpp\n)\n"
+    tree = {
+        "Os/Posix": (module, "Task.cpp", None),  # model only in Models: credited
+        "Os/Posix/Models": ("register_fprime_module(\n AUTOCODER_INPUTS Task.fpp\n)\n", None, "Task.fpp"),
+        "Svc/Sub": (module, "Ping.cpp", "Sub.fpp"),  # own FPP not auto-coded: not credited by its config
+        "Svc/Sub/SubConfig": ("register_fprime_config(\n AUTOCODER_INPUTS C.fpp\n)\n", None, "C.fpp"),
+        "Svc/Two": (module, "Two.cpp", None),  # the module below has a checklist of its own
+        "Svc/Two/Inner": (module, "Inner.cpp", "Inner.fpp"),
+        "Svc/Ut": (module, "Ut.cpp", None),  # a test directory proves nothing about the sources
+        "Svc/Ut/test/ut": ("", None, "T.fpp"),
+    }
+    for path, (cmake, source, fpp) in tree.items():
+        (project / path).mkdir(parents=True, exist_ok=True)
+        (project / path / "CMakeLists.txt").write_text(cmake, encoding="utf-8")
+        for name in (source, fpp):
+            if name:
+                (project / path / name).write_text("", encoding="utf-8")
+        if fpp and path != "Svc/Sub":
+            (cache / "F-Prime" / path).mkdir(parents=True)
+            (cache / "F-Prime" / path / "XAc.cpp").write_text("", encoding="utf-8")
+    found = emit.autocode_records(project, cache, "pass", SHA, SRC)
+    assert [r.module for r in found] == [
+        "Os/Posix",
+        "Os/Posix/Models",
+        "Svc/Sub/SubConfig",
+        "Svc/Two/Inner",
+        "Svc/Ut/test/ut",
+    ]
+
+
 def test_expected_deployments_decide_built_into_a_deployment():
     ref = rec(ev.DEPLOYMENT, module="", deployment="Ref", platform="Linux", modules=["Svc/Bar"])
     records = {"C1": skip("C1")}

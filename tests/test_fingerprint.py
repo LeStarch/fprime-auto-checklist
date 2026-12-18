@@ -108,3 +108,17 @@ def test_a_model_change_makes_the_rows_that_read_the_model_stale(tmp_path):
         assert any(n.startswith("STALE: the FPP model") for n in rows[item].notes), item
     (m / "Extra.fppi").write_text("# a new model file\n")
     assert fingerprint.section_fingerprints(m)["3"] != before["3"]
+
+
+def test_the_checklist_kept_in_docs_is_not_the_design_document(tmp_path):
+    from fprime_auto_checklist.checks._sdd import find_sdd
+
+    docs = tmp_path / "Svc" / "NoSdd" / "docs"
+    docs.mkdir(parents=True)
+    before = fingerprint.section_fingerprints(docs.parent)
+    (docs / "checklist.md").write_text("# Checklist\n")
+    (docs / "hardware-run.md").write_text("# Run\n")
+    assert find_sdd(docs.parent) is None
+    assert fingerprint.section_fingerprints(docs.parent) == before
+    (docs / "design.md").write_text("# Design\n")
+    assert find_sdd(docs.parent) == docs / "design.md"
