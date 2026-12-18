@@ -97,7 +97,9 @@ def find_sdd(module_dir: Path) -> Optional[Path]:
     for name in ("sdd.md", "SDD.md", "Sdd.md"):
         if (docs / name).is_file():
             return docs / name
-    candidates = sorted(docs.glob("*.md")) if docs.is_dir() else []
+    # the tool's own records kept in docs/ are not a design document
+    records = ("checklist.md", "hardware-run.md")
+    candidates = sorted(p for p in docs.glob("*.md") if p.name.lower() not in records) if docs.is_dir() else []
     return candidates[0] if candidates else None
 
 
