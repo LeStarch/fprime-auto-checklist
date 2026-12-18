@@ -279,6 +279,13 @@ _DEFAULT_CMAKE = """register_fprime_config(
     INTERFACE
 )
 """
+_ROOT_CMAKE = """project(board C CXX)
+if ((NOT BUILD_TESTING) OR (FPRIME_PLATFORM STREQUAL "Linux"))
+    set(SOMETHING ON)
+endif ()
+include("${CMAKE_CURRENT_LIST_DIR}/lib/fprime/cmake/FPrime.cmake")
+add_fprime_subdirectory("${CMAKE_CURRENT_LIST_DIR}/Board")
+"""
 
 
 def _configured(tree, override_name="SubConfig.fpp"):
@@ -294,6 +301,10 @@ def _configured(tree, override_name="SubConfig.fpp"):
     config.mkdir()
     (config / override_name).write_text("module Sub {\n  instance thing: Svc.Ghost base id 0x100\n}\n")
     (config / "CMakeLists.txt").write_text(_OVERRIDE_CMAKE.format(name=override_name))
+    (projects / "board" / "CMakeLists.txt").write_text(_ROOT_CMAKE)
+    (projects / "board" / "Board" / "CMakeLists.txt").write_text(
+        'add_fprime_subdirectory("${CMAKE_CURRENT_LIST_DIR}/Config")\n'
+    )
 
 
 @needs_fpp
@@ -337,6 +348,64 @@ def test_two_overrides_of_one_name_replace_nothing(tree):
     (other / "CMakeLists.txt").write_text(_OVERRIDE_CMAKE.format(name="SubConfig.fpp"))
     evidence = _evidence(tree, "Svc/Ghost")
     assert evidence.built == [] and len(evidence.unavailable) == 1
+
+
+def _not_replaced(tree):
+    evidence = _evidence(tree, "Svc/Ghost")
+    return evidence.built == [] and evidence.unavailable == [
+        "Board: instance Sub.thing is defined 2 times and only some definitions use the component"
+    ]
+
+
+@needs_fpp
+def test_override_registered_under_a_condition_replaces_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    config = projects / "board" / "Board" / "Config" / "CMakeLists.txt"
+    config.write_text("if (BUILD_TESTING)\n" + config.read_text() + "endif ()\n")
+    assert _not_replaced(tree)
+
+
+@needs_fpp
+def test_override_in_a_directory_added_under_a_condition_replaces_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    (projects / "board" / "Board" / "CMakeLists.txt").write_text(
+        'if (BUILD_TESTING)\n    add_fprime_subdirectory("${CMAKE_CURRENT_LIST_DIR}/Config")\nendif ()\n'
+    )
+    assert _not_replaced(tree)
+
+
+@needs_fpp
+def test_override_the_deployment_build_does_not_add_replaces_nothing(tree):
+    """E.g. the configuration of a library's own test project, present in the checkout."""
+    _configured(tree)
+    _, projects = tree
+    (projects / "board" / "Board" / "CMakeLists.txt").write_text("")
+    assert _not_replaced(tree)
+
+
+@needs_fpp
+def test_override_of_a_build_the_topology_is_not_in_replaces_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    other = projects / "board" / "OtherBuild"
+    other.mkdir()
+    (projects / "board" / "CMakeLists.txt").rename(other / "CMakeLists.txt")
+    assert _not_replaced(tree)
+
+
+@needs_fpp
+def test_override_held_in_a_variable_stops_every_replacement(tree):
+    """A variable may hold a second override of the same name."""
+    _configured(tree)
+    _, projects = tree
+    extra = projects / "board" / "Board" / "Extra"
+    extra.mkdir()
+    (extra / "CMakeLists.txt").write_text(
+        "register_fprime_config(\n    CONFIGURATION_OVERRIDES\n        ${EXTRA_OVERRIDE}\n    INTERFACE\n)\n"
+    )
+    assert _not_replaced(tree)
 
 
 @needs_fpp

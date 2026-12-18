@@ -36,7 +36,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import _git
 
@@ -240,8 +240,8 @@ def _fpp_files(root: Path) -> List[Path]:
     return _source_files(root, lambda name: name.endswith(".fpp"))
 
 
-_REGISTER_CONFIG_RE = re.compile(r"\bregister_fprime_config\s*\(([^()]*)\)")
 _CMAKE_COMMENT_RE = re.compile(r"#[^\n]*")
+_CMAKE_COMMAND_RE = re.compile(r"\b([A-Za-z_]\w*)[ \t]*\(")
 _LIST_DIR = "${CMAKE_CURRENT_LIST_DIR}/"
 _OVERRIDES = "CONFIGURATION_OVERRIDES"
 #: Arguments of ``register_fprime_config`` that are not files.
@@ -260,48 +260,144 @@ _CONFIG_KEYWORDS = frozenset(
         "BASE_CONFIG",
     }
 )
+_CMAKE_OPEN = frozenset({"if", "foreach", "while", "function", "macro", "block"})
+_CMAKE_CLOSE = frozenset({"endif", "endforeach", "endwhile", "endfunction", "endmacro", "endblock"})
+_CMAKE_ENTER = frozenset({"include", "add_subdirectory", "add_fprime_subdirectory"})
 
 
-def _config_files(root: Path) -> Tuple[Set[Path], Set[Path]]:
-    """``(supplied, overrides)``: the ``.fpp`` files the ``register_fprime_config`` calls of one
-    checkout supply as configuration, and those they register under ``CONFIGURATION_OVERRIDES``.
-    Only a file written as ``${CMAKE_CURRENT_LIST_DIR}/<path>`` is taken: any other spelling
-    is not resolved here, and so replaces nothing."""
+def _cmake_commands(path: Path) -> List[Tuple[str, List[str], bool]]:
+    """``(command, arguments, unconditional)`` for each command of one CMake file, in order.
+    ``unconditional`` is false inside ``if``, a loop, a function, a macro or a block, and for
+    every command once the nesting is not understood.  A file not read gives no command."""
+    try:
+        text = _CMAKE_COMMENT_RE.sub("", path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return []
+    commands: List[Tuple[str, List[str], bool]] = []
+    depth, position, sound = 0, 0, True
+    while True:
+        match = _CMAKE_COMMAND_RE.search(text, position)
+        if not match:
+            return commands
+        end, nesting = match.end(), 1
+        while end < len(text) and nesting:
+            nesting += {"(": 1, ")": -1}.get(text[end], 0)
+            end += 1
+        name = match.group(1).lower()
+        if name in _CMAKE_CLOSE:
+            depth -= 1
+            sound = sound and depth >= 0
+        commands.append((name, [t.strip('"') for t in text[match.end() : end - 1].split()], sound and depth == 0))
+        if name in _CMAKE_OPEN:
+            depth += 1
+        position = end
+
+
+def _list_dir_path(cmake: Path, token: str) -> Optional[Path]:
+    """The path ``token`` names when written as ``${CMAKE_CURRENT_LIST_DIR}/<path>`` with no
+    other variable in it; ``None`` for any other spelling, which is not resolved here."""
+    if not token.startswith(_LIST_DIR) or "$" in token[len(_LIST_DIR) :]:
+        return None
+    return (cmake.parent / token[len(_LIST_DIR) :]).resolve()
+
+
+def _config_files(cmake: Path) -> Tuple[Set[Path], Set[Path], Set[Path], bool]:
+    """``(supplied, overrides, certain, resolved)`` of the ``register_fprime_config`` calls of
+    one CMake file: the ``.fpp`` files supplied as configuration, those registered under
+    ``CONFIGURATION_OVERRIDES``, those of the overrides registered unconditionally, and whether
+    every file under ``CONFIGURATION_OVERRIDES`` was resolved (see ``_list_dir_path``)."""
     supplied: Set[Path] = set()
     overrides: Set[Path] = set()
-    for cmake in _source_files(root, lambda name: name == "CMakeLists.txt"):
-        try:
-            text = _CMAKE_COMMENT_RE.sub("", cmake.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
+    certain: Set[Path] = set()
+    resolved = True
+    for name, arguments, unconditional in _cmake_commands(cmake):
+        if name != "register_fprime_config":
             continue
-        for call in _REGISTER_CONFIG_RE.finditer(text):
-            keyword = ""
-            for token in call.group(1).split():
-                token = token.strip('"')
-                if token in _CONFIG_KEYWORDS:
-                    keyword = token
-                elif token.startswith(_LIST_DIR) and "$" not in token[len(_LIST_DIR) :] and token.endswith(".fpp"):
-                    (overrides if keyword == _OVERRIDES else supplied).add(
-                        (cmake.parent / token[len(_LIST_DIR) :]).resolve()
-                    )
-    return supplied, overrides
+        keyword = ""
+        for token in arguments:
+            if token in _CONFIG_KEYWORDS:
+                keyword = token
+                continue
+            path = _list_dir_path(cmake, token)
+            if path is None:
+                resolved = resolved and keyword != _OVERRIDES
+            elif path.name.endswith(".fpp"):
+                (overrides if keyword == _OVERRIDES else supplied).add(path)
+                if keyword == _OVERRIDES and unconditional:
+                    certain.add(path)
+    return supplied, overrides, certain, resolved
 
 
-def _overridden(project: Path, framework: Path) -> Set[Path]:
-    """Configuration ``.fpp`` files a build of ``project`` does not read, because the project
-    registers a file of the same name under ``CONFIGURATION_OVERRIDES``: the build copies the
-    override over the file a configuration module supplied (cmake/config_assembler.cmake).
+def _build_root(project: Path, topologies: Sequence[Path]) -> Optional[Path]:
+    """The ``CMakeLists.txt`` of the build the topology files belong to: that of the nearest
+    directory above each, within ``project``, that includes ``FPrime.cmake``.  ``None`` when
+    there is no topology file, one has no such directory, or they do not agree."""
+    found: Set[Path] = set()
+    for topology in topologies:
+        for directory in topology.resolve().parents:
+            cmake = directory / "CMakeLists.txt"
+            if any(
+                name == "include" and arguments and arguments[0].endswith("/FPrime.cmake")
+                for name, arguments, _ in _cmake_commands(cmake)
+            ):
+                found.add(cmake)
+                break
+            if directory == project.resolve() or project.resolve() not in directory.parents:
+                return None
+    return found.pop() if len(found) == 1 else None
 
-    A file is given only when exactly one override of its name is registered in the project and
-    exactly one configuration module, of the project or of ``framework``, supplies that name:
-    otherwise which file the build reads is not known and both stay read.  It is taken that the
-    build of every deployment of the project includes the module registering the override."""
+
+def _built(root: Path) -> Set[Path]:
+    """CMake files a build starting at ``root`` reads for certain: those entered by an
+    unconditional ``include``, ``add_subdirectory`` or ``add_fprime_subdirectory`` whose path
+    is resolved (see ``_list_dir_path``), from ``root`` on."""
+    seen: Set[Path] = set()
+    pending = [root.resolve()]
+    while pending:
+        cmake = pending.pop()
+        if cmake in seen or not cmake.is_file():
+            continue
+        seen.add(cmake)
+        for name, arguments, unconditional in _cmake_commands(cmake):
+            if name in _CMAKE_ENTER and unconditional and arguments:
+                path = _list_dir_path(cmake, arguments[0])
+                if path is not None and path.name != "FPrime.cmake":
+                    pending.append(path / "CMakeLists.txt" if path.is_dir() else path)
+    return seen
+
+
+def _overridden(project: Path, framework: Path, topologies: Sequence[Path]) -> Set[Path]:
+    """Configuration ``.fpp`` files the build of the deployment whose topology files are
+    ``topologies`` does not read, because ``project`` registers a file of the same name under
+    ``CONFIGURATION_OVERRIDES``: the build copies the override over the file a configuration
+    module supplied (cmake/config_assembler.cmake).
+
+    A file is given only when it is certain: the override is registered unconditionally in a
+    CMake file the deployment's build reads for certain (``_built``), it is the only override
+    of that name anywhere in the project, every override of the project is resolved, and
+    exactly one configuration module, of the project or of ``framework``, supplies that name.
+    Otherwise which file the build reads is not known and both stay read."""
     if project.resolve() == framework.resolve():
         return set()
-    supplied, overrides = _config_files(project)
-    supplied |= _config_files(framework)[0]
+    root = _build_root(project, topologies)
+    if root is None:
+        return set()
+    built = _built(root)
+    supplied: Set[Path] = set()
+    overrides: Set[Path] = set()
+    certain: Set[Path] = set()
+    for cmake in _source_files(project, lambda name: name == "CMakeLists.txt" or name.endswith(".cmake")):
+        found = _config_files(cmake)
+        if not found[3]:
+            return set()
+        supplied |= found[0]
+        overrides |= found[1]
+        if cmake.resolve() in built:
+            certain |= found[2]
+    for cmake in _source_files(framework, lambda name: name == "CMakeLists.txt"):
+        supplied |= _config_files(cmake)[0]
     replaced: Set[Path] = set()
-    for override in overrides:
+    for override in certain:
         same = [o for o in overrides if o.name == override.name]
         targets = [s for s in supplied - overrides if s.name == override.name]
         if len(same) == 1 and len(targets) == 1 and override.is_file():
@@ -529,7 +625,10 @@ def _read(paths: List[Path], model: Model, tool: str) -> None:
             model.unreadable.append(str(error))
 
 
-def load(tool: str, *roots: Path) -> Model:
+def load(tool: str, *roots: Path, topologies: Sequence[Path] = ()) -> Model:
+    """The model of the ``.fpp`` files below ``roots``.  With a project and the framework it
+    builds against as ``roots`` and the topology files of one deployment of the project as
+    ``topologies``, the files that deployment's build replaces are left out (``_overridden``)."""
     model = Model()
     paths: List[Path] = []
     for root in roots:
@@ -543,7 +642,7 @@ def load(tool: str, *roots: Path) -> Model:
                 paths.append(path.resolve())
     if len(roots) == 2:  # a project and the framework it builds against
         try:
-            replaced = _overridden(roots[0], roots[1])
+            replaced = _overridden(roots[0], roots[1], topologies)
         except Unreadable as error:
             model.unreadable.append(str(error))
             replaced = set()
@@ -701,7 +800,7 @@ def ci_evidence(
     if not components:
         return evidence
     directory = projects_dir(projects)
-    models: Dict[Path, Model] = {}
+    models: Dict[Tuple[Path, Tuple[Path, ...]], Model] = {}
     for deployment in load_catalog() if catalog is None else catalog:
         if not deployment.topologies:
             continue
@@ -714,9 +813,10 @@ def ci_evidence(
         if missing:
             evidence.unavailable.append(f"{deployment.name}: {missing[0]} not found in {root}")
             continue
-        if root not in models:
-            models[root] = load(tool, root, framework)
-        model = models[root]
+        key = (root, tuple(files))
+        if key not in models:
+            models[key] = load(tool, root, framework, topologies=files)
+        model = models[key]
         if model.unreadable:
             more = f" (+{len(model.unreadable) - 1} more)" if len(model.unreadable) > 1 else ""
             evidence.unavailable.append(f"{deployment.name}: {model.unreadable[0]}{more}")
