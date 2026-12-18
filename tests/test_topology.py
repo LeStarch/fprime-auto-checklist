@@ -266,6 +266,79 @@ def test_instance_defined_twice_is_not_matched(tree):
     assert _evidence(tree, "Svc/Declared").unavailable == []
 
 
+_OVERRIDE_CMAKE = """register_fprime_config(
+    # the project's choice of telemetry component
+    CONFIGURATION_OVERRIDES
+        "${{CMAKE_CURRENT_LIST_DIR}}/{name}"
+    INTERFACE
+)
+"""
+_DEFAULT_CMAKE = """register_fprime_config(
+    AUTOCODER_INPUTS
+        "${CMAKE_CURRENT_LIST_DIR}/SubConfig.fpp"
+    INTERFACE
+)
+"""
+
+
+def _configured(tree, override_name="SubConfig.fpp"):
+    """Sub.thing moves to a configuration file of the framework (a Thing); the external
+    project overrides that file with one making it a Ghost."""
+    fprime, projects = tree
+    sub = fprime / "Svc" / "Subtopologies"
+    (sub / "Sub.fpp").write_text(_SUB.replace("  instance thing: Svc.Thing base id 0x100\n", ""))
+    (sub / "SubConfig").mkdir()
+    (sub / "SubConfig" / "SubConfig.fpp").write_text("module Sub {\n  instance thing: Svc.Thing base id 0x100\n}\n")
+    (sub / "SubConfig" / "CMakeLists.txt").write_text(_DEFAULT_CMAKE)
+    config = projects / "board" / "Board" / "Config"
+    config.mkdir()
+    (config / override_name).write_text("module Sub {\n  instance thing: Svc.Ghost base id 0x100\n}\n")
+    (config / "CMakeLists.txt").write_text(_OVERRIDE_CMAKE.format(name=override_name))
+
+
+@needs_fpp
+def test_configuration_override_replaces_the_framework_file(tree):
+    """The project's CONFIGURATION_OVERRIDES file is the one its build reads."""
+    _configured(tree)
+    ghost = _evidence(tree, "Svc/Ghost")
+    line = (
+        "instance Sub.thing through Sub.Subtopology in deployment Board of acme/board, "
+        "built by nasa/fprime workflow ext-board.yml"
+    )
+    assert ghost.built == [line] and ghost.unavailable == []
+    assert ghost.hardware == [line + " and run on hardware (Acme board)"]
+    # the framework's own deployment still reads the framework's file
+    thing = _evidence(tree, "Svc/Thing")
+    assert thing.built == [
+        "instance Sub.thing through Sub.Subtopology in deployment Ref, built by nasa/fprime workflow ref.yml"
+    ]
+    assert thing.unavailable == []
+
+
+@needs_fpp
+def test_same_named_file_not_registered_as_an_override_replaces_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    (projects / "board" / "Board" / "Config" / "CMakeLists.txt").write_text("")
+    evidence = _evidence(tree, "Svc/Ghost")
+    assert evidence.built == []
+    assert evidence.unavailable == [
+        "Board: instance Sub.thing is defined 2 times and only some definitions use the component"
+    ]
+
+
+@needs_fpp
+def test_two_overrides_of_one_name_replace_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    other = projects / "board" / "Board" / "Other"
+    other.mkdir()
+    (other / "SubConfig.fpp").write_text("module Sub {\n  instance thing: Svc.Other base id 0x100\n}\n")
+    (other / "CMakeLists.txt").write_text(_OVERRIDE_CMAKE.format(name="SubConfig.fpp"))
+    evidence = _evidence(tree, "Svc/Ghost")
+    assert evidence.built == [] and len(evidence.unavailable) == 1
+
+
 @needs_fpp
 def test_topology_not_in_the_list_gives_nothing(tree):
     """A deployment topology in the checkout that the list does not name is not CI evidence."""

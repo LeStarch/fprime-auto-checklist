@@ -214,8 +214,9 @@ class Unreadable(Exception):
     """FPP that could not be read for certain; the message says what and why."""
 
 
-def _fpp_files(root: Path) -> List[Path]:
-    """``.fpp`` files of one checkout, its library submodules and hidden directories included.
+def _source_files(root: Path, wanted) -> List[Path]:
+    """Files of one checkout whose name ``wanted`` accepts, its library submodules and hidden
+    directories included.
     Skipped: ``.git``, a directory named as ``fprime-util`` names its build output or that is
     the ``site-packages`` of a Python virtual environment, in which git tracks no file, and a copy of F Prime below the root (a directory holding
     ``cmake/FPrime.cmake`` and ``Fw/Types``): the framework is read from the module's checkout.
@@ -230,8 +231,82 @@ def _fpp_files(root: Path) -> List[Path]:
             and not ((_BUILD_DIR_RE.match(n) or _site_packages(here / n)) and not _tracked(here / n))
             and not _has_framework_files(here / n)
         )
-        found.extend(here / f for f in sorted(files) if f.endswith(".fpp"))
+        found.extend(here / f for f in sorted(files) if wanted(f))
     return found
+
+
+def _fpp_files(root: Path) -> List[Path]:
+    """``.fpp`` files of one checkout: see ``_source_files``."""
+    return _source_files(root, lambda name: name.endswith(".fpp"))
+
+
+_REGISTER_CONFIG_RE = re.compile(r"\bregister_fprime_config\s*\(([^()]*)\)")
+_CMAKE_COMMENT_RE = re.compile(r"#[^\n]*")
+_LIST_DIR = "${CMAKE_CURRENT_LIST_DIR}/"
+_OVERRIDES = "CONFIGURATION_OVERRIDES"
+#: Arguments of ``register_fprime_config`` that are not files.
+_CONFIG_KEYWORDS = frozenset(
+    {
+        _OVERRIDES,
+        "SOURCES",
+        "HEADERS",
+        "AUTOCODER_INPUTS",
+        "DEPENDS",
+        "EXCLUDE_FROM_ALL",
+        "STATIC",
+        "INTERFACE",
+        "CHOOSES_IMPLEMENTATIONS",
+        "GLOBAL_IMPLICIT_DEPENDENCY",
+        "BASE_CONFIG",
+    }
+)
+
+
+def _config_files(root: Path) -> Tuple[Set[Path], Set[Path]]:
+    """``(supplied, overrides)``: the ``.fpp`` files the ``register_fprime_config`` calls of one
+    checkout supply as configuration, and those they register under ``CONFIGURATION_OVERRIDES``.
+    Only a file written as ``${CMAKE_CURRENT_LIST_DIR}/<path>`` is taken: any other spelling
+    is not resolved here, and so replaces nothing."""
+    supplied: Set[Path] = set()
+    overrides: Set[Path] = set()
+    for cmake in _source_files(root, lambda name: name == "CMakeLists.txt"):
+        try:
+            text = _CMAKE_COMMENT_RE.sub("", cmake.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        for call in _REGISTER_CONFIG_RE.finditer(text):
+            keyword = ""
+            for token in call.group(1).split():
+                token = token.strip('"')
+                if token in _CONFIG_KEYWORDS:
+                    keyword = token
+                elif token.startswith(_LIST_DIR) and "$" not in token[len(_LIST_DIR) :] and token.endswith(".fpp"):
+                    (overrides if keyword == _OVERRIDES else supplied).add(
+                        (cmake.parent / token[len(_LIST_DIR) :]).resolve()
+                    )
+    return supplied, overrides
+
+
+def _overridden(project: Path, framework: Path) -> Set[Path]:
+    """Configuration ``.fpp`` files a build of ``project`` does not read, because the project
+    registers a file of the same name under ``CONFIGURATION_OVERRIDES``: the build copies the
+    override over the file a configuration module supplied (cmake/config_assembler.cmake).
+
+    A file is given only when exactly one override of its name is registered in the project and
+    exactly one configuration module, of the project or of ``framework``, supplies that name:
+    otherwise which file the build reads is not known and both stay read.  It is taken that the
+    build of every deployment of the project includes the module registering the override."""
+    if project.resolve() == framework.resolve():
+        return set()
+    supplied, overrides = _config_files(project)
+    supplied |= _config_files(framework)[0]
+    replaced: Set[Path] = set()
+    for override in overrides:
+        same = [o for o in overrides if o.name == override.name]
+        targets = [s for s in supplied - overrides if s.name == override.name]
+        if len(same) == 1 and len(targets) == 1 and override.is_file():
+            replaced.add(targets[0])
+    return replaced
 
 
 def _site_packages(directory: Path) -> bool:
@@ -466,6 +541,13 @@ def load(tool: str, *roots: Path) -> Model:
         for path in files:
             if path.resolve() not in paths:
                 paths.append(path.resolve())
+    if len(roots) == 2:  # a project and the framework it builds against
+        try:
+            replaced = _overridden(roots[0], roots[1])
+        except Unreadable as error:
+            model.unreadable.append(str(error))
+            replaced = set()
+        paths = [p for p in paths if p not in replaced]
     _read(paths, model, tool)
     return model
 

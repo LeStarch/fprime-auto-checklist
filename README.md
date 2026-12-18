@@ -476,6 +476,18 @@ definitions disagree.  A name defined more than once is
 evaluated once per definition: every definition uses the component, credit;
 none does, no credit, decided; some do, undecided, never a credit.
 
+A project's configuration override is the exception.  When an external project
+registers `<name>.fpp` under `CONFIGURATION_OVERRIDES` of
+`register_fprime_config`, its build copies that file over the configuration
+file of the same name, so the replaced file is not read for that project's
+deployments: `CdhCoreTlmConfig.fpp` overridden to make `CdhCore.tlmSend` a
+`Svc.TlmPacketizer` credits TlmPacketizer and not TlmChan.  This applies only
+when the project registers exactly one override of that name, written as
+`${CMAKE_CURRENT_LIST_DIR}/<path>`, and exactly one configuration module (of
+the project or of the framework) supplies the name; otherwise both files stay
+read and the name is undecided as above.  It is taken that every listed
+deployment of the project builds with the module registering the override.
+
 Every `.fpp` file below a checkout is read, hidden directories included,
 whether or not the build uses it; a file the build takes from outside the
 checkouts is not.  Only `.git`, the directories `fprime-util` generates
