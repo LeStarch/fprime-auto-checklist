@@ -476,6 +476,29 @@ definitions disagree.  A name defined more than once is
 evaluated once per definition: every definition uses the component, credit;
 none does, no credit, decided; some do, undecided, never a credit.
 
+A project's configuration override is the exception.  When an external project
+registers `<name>.fpp` under `CONFIGURATION_OVERRIDES` of
+`register_fprime_config`, its build copies that file over the configuration
+file of the same name, so the replaced file is not read for a deployment built
+with it: `CdhCoreTlmConfig.fpp` overridden to make `CdhCore.tlmSend` a
+`Svc.TlmPacketizer` credits TlmPacketizer and not TlmChan.  This applies only
+when it is certain that the deployment's build registers the override:
+
+- the build is the `CMakeLists.txt` nearest above the deployment's topology
+  files that includes `FPrime.cmake`;
+- the override is registered outside any `if`, loop, function, macro or block,
+  in a CMake file that build enters through `include`, `add_subdirectory` or
+  `add_fprime_subdirectory` calls that are themselves outside any of these;
+- every path on the way and the override itself are written as
+  `${CMAKE_CURRENT_LIST_DIR}/<path>`, and no override of the project is written
+  otherwise (a variable may hold a second override of the same name);
+- it is the only override of that name in the checkout, and exactly one
+  configuration module, of the project or of the framework, supplies the name.
+
+Otherwise both files stay read and the name is undecided as above.  An override
+a library registers is not followed, since the build adds libraries from
+`settings.ini`.
+
 Every `.fpp` file below a checkout is read, hidden directories included,
 whether or not the build uses it; a file the build takes from outside the
 checkouts is not.  Only `.git`, the directories `fprime-util` generates

@@ -266,6 +266,150 @@ def test_instance_defined_twice_is_not_matched(tree):
     assert _evidence(tree, "Svc/Declared").unavailable == []
 
 
+_OVERRIDE_CMAKE = """register_fprime_config(
+    # the project's choice of telemetry component
+    CONFIGURATION_OVERRIDES
+        "${{CMAKE_CURRENT_LIST_DIR}}/{name}"
+    INTERFACE
+)
+"""
+_DEFAULT_CMAKE = """register_fprime_config(
+    AUTOCODER_INPUTS
+        "${CMAKE_CURRENT_LIST_DIR}/SubConfig.fpp"
+    INTERFACE
+)
+"""
+_ROOT_CMAKE = """project(board C CXX)
+if ((NOT BUILD_TESTING) OR (FPRIME_PLATFORM STREQUAL "Linux"))
+    set(SOMETHING ON)
+endif ()
+include("${CMAKE_CURRENT_LIST_DIR}/lib/fprime/cmake/FPrime.cmake")
+add_fprime_subdirectory("${CMAKE_CURRENT_LIST_DIR}/Board")
+"""
+
+
+def _configured(tree, override_name="SubConfig.fpp"):
+    """Sub.thing moves to a configuration file of the framework (a Thing); the external
+    project overrides that file with one making it a Ghost."""
+    fprime, projects = tree
+    sub = fprime / "Svc" / "Subtopologies"
+    (sub / "Sub.fpp").write_text(_SUB.replace("  instance thing: Svc.Thing base id 0x100\n", ""))
+    (sub / "SubConfig").mkdir()
+    (sub / "SubConfig" / "SubConfig.fpp").write_text("module Sub {\n  instance thing: Svc.Thing base id 0x100\n}\n")
+    (sub / "SubConfig" / "CMakeLists.txt").write_text(_DEFAULT_CMAKE)
+    config = projects / "board" / "Board" / "Config"
+    config.mkdir()
+    (config / override_name).write_text("module Sub {\n  instance thing: Svc.Ghost base id 0x100\n}\n")
+    (config / "CMakeLists.txt").write_text(_OVERRIDE_CMAKE.format(name=override_name))
+    (projects / "board" / "CMakeLists.txt").write_text(_ROOT_CMAKE)
+    (projects / "board" / "Board" / "CMakeLists.txt").write_text(
+        'add_fprime_subdirectory("${CMAKE_CURRENT_LIST_DIR}/Config")\n'
+    )
+
+
+@needs_fpp
+def test_configuration_override_replaces_the_framework_file(tree):
+    """The project's CONFIGURATION_OVERRIDES file is the one its build reads."""
+    _configured(tree)
+    ghost = _evidence(tree, "Svc/Ghost")
+    line = (
+        "instance Sub.thing through Sub.Subtopology in deployment Board of acme/board, "
+        "built by nasa/fprime workflow ext-board.yml"
+    )
+    assert ghost.built == [line] and ghost.unavailable == []
+    assert ghost.hardware == [line + " and run on hardware (Acme board)"]
+    # the framework's own deployment still reads the framework's file
+    thing = _evidence(tree, "Svc/Thing")
+    assert thing.built == [
+        "instance Sub.thing through Sub.Subtopology in deployment Ref, built by nasa/fprime workflow ref.yml"
+    ]
+    assert thing.unavailable == []
+
+
+@needs_fpp
+def test_same_named_file_not_registered_as_an_override_replaces_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    (projects / "board" / "Board" / "Config" / "CMakeLists.txt").write_text("")
+    evidence = _evidence(tree, "Svc/Ghost")
+    assert evidence.built == []
+    assert evidence.unavailable == [
+        "Board: instance Sub.thing is defined 2 times and only some definitions use the component"
+    ]
+
+
+@needs_fpp
+def test_two_overrides_of_one_name_replace_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    other = projects / "board" / "Board" / "Other"
+    other.mkdir()
+    (other / "SubConfig.fpp").write_text("module Sub {\n  instance thing: Svc.Other base id 0x100\n}\n")
+    (other / "CMakeLists.txt").write_text(_OVERRIDE_CMAKE.format(name="SubConfig.fpp"))
+    evidence = _evidence(tree, "Svc/Ghost")
+    assert evidence.built == [] and len(evidence.unavailable) == 1
+
+
+def _not_replaced(tree):
+    evidence = _evidence(tree, "Svc/Ghost")
+    return evidence.built == [] and evidence.unavailable == [
+        "Board: instance Sub.thing is defined 2 times and only some definitions use the component"
+    ]
+
+
+@needs_fpp
+def test_override_registered_under_a_condition_replaces_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    config = projects / "board" / "Board" / "Config" / "CMakeLists.txt"
+    config.write_text("if (BUILD_TESTING)\n" + config.read_text() + "endif ()\n")
+    assert _not_replaced(tree)
+    config.write_text("if (BUILD_TESTING)\n    return()\nendif ()\n" + _OVERRIDE_CMAKE.format(name="SubConfig.fpp"))
+    assert _not_replaced(tree)
+
+
+@needs_fpp
+def test_override_in_a_directory_added_under_a_condition_replaces_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    (projects / "board" / "Board" / "CMakeLists.txt").write_text(
+        'if (BUILD_TESTING)\n    add_fprime_subdirectory("${CMAKE_CURRENT_LIST_DIR}/Config")\nendif ()\n'
+    )
+    assert _not_replaced(tree)
+
+
+@needs_fpp
+def test_override_the_deployment_build_does_not_add_replaces_nothing(tree):
+    """E.g. the configuration of a library's own test project, present in the checkout."""
+    _configured(tree)
+    _, projects = tree
+    (projects / "board" / "Board" / "CMakeLists.txt").write_text("")
+    assert _not_replaced(tree)
+
+
+@needs_fpp
+def test_override_of_a_build_the_topology_is_not_in_replaces_nothing(tree):
+    _configured(tree)
+    _, projects = tree
+    other = projects / "board" / "OtherBuild"
+    other.mkdir()
+    (projects / "board" / "CMakeLists.txt").rename(other / "CMakeLists.txt")
+    assert _not_replaced(tree)
+
+
+@needs_fpp
+def test_override_held_in_a_variable_stops_every_replacement(tree):
+    """A variable may hold a second override of the same name."""
+    _configured(tree)
+    _, projects = tree
+    extra = projects / "board" / "Board" / "Extra"
+    extra.mkdir()
+    (extra / "CMakeLists.txt").write_text(
+        "register_fprime_config(\n    CONFIGURATION_OVERRIDES\n        ${EXTRA_OVERRIDE}\n    INTERFACE\n)\n"
+    )
+    assert _not_replaced(tree)
+
+
 @needs_fpp
 def test_topology_not_in_the_list_gives_nothing(tree):
     """A deployment topology in the checkout that the list does not name is not CI evidence."""

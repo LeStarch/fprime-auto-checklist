@@ -424,7 +424,7 @@ def _deployment_model(framework: Path, root: Path, topology_files: Sequence[Path
         tool = _topology.fpp_syntax(framework)
     except _topology.Unreadable as error:
         raise EmitError(str(error)) from error
-    model = _topology.load(tool, root.resolve(), framework)
+    model = _topology.load(tool, root.resolve(), framework, topologies=topology_files)
     if model.unreadable:
         raise EmitError(f"topology model not read: {model.unreadable[0]}")
     definitions = model.topologies(topology)
