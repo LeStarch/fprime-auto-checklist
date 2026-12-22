@@ -181,6 +181,76 @@ private:
   }
 };
 
+// cpp/fprime/duplicate-command-response
+class DuplicateCommandResponseCheck : public ClangTidyCheck {
+public:
+  using ClangTidyCheck::ClangTidyCheck;
+  void registerMatchers(MatchFinder *F) override {
+    F->addMatcher(functionDecl(isDefinition(), hasBody(compoundStmt()), unless(isImplicit())).bind("fn"), this);
+  }
+  void check(const MatchFinder::MatchResult &R) override {
+    const auto *Fn = R.Nodes.getNodeAs<FunctionDecl>("fn");
+    if (Fn->isDependentContext() || !Seen.insert(Fn).second)
+      return;
+    CFG::BuildOptions Options;
+    std::unique_ptr<CFG> Graph = CFG::buildCFG(Fn, Fn->getBody(), R.Context, Options);
+    if (!Graph)
+      return;
+    // Every response call with its position in the control-flow graph.
+    struct Response {
+      const CFGBlock *Block;
+      unsigned Index;
+      const CallExpr *Call;
+      const ParmVarDecl *OpCode; // the command answered: opcode and sequence number
+      const ParmVarDecl *CmdSeq; // parameters of the enclosing function
+    };
+    std::vector<Response> Responses;
+    for (const CFGBlock *B : *Graph) {
+      unsigned Index = 0;
+      for (const CFGElement &E : *B) {
+        ++Index;
+        if (auto S = E.getAs<CFGStmt>())
+          if (const auto *C = dyn_cast<CallExpr>(S->getStmt()))
+            if (const FunctionDecl *Callee = C->getDirectCallee();
+                Callee && identName(Callee) == "cmdResponse_out" && C->getNumArgs() >= 2)
+              if (const ParmVarDecl *OpCode = parameter(C->getArg(0), Fn))
+                if (const ParmVarDecl *CmdSeq = parameter(C->getArg(1), Fn))
+                  Responses.push_back({B, Index, C, OpCode, CmdSeq});
+      }
+    }
+    if (Responses.empty())
+      return;
+    const SourceManager &SM = *R.SourceManager;
+    for (const Response &Second : Responses) {
+      const Response *Earliest = nullptr;
+      for (const Response &First : Responses) {
+        if (First.OpCode != Second.OpCode || First.CmdSeq != Second.CmdSeq)
+          continue; // a different (e.g. stored) command
+        bool Follows = (First.Block == Second.Block && First.Index < Second.Index) ||
+                       blocksAfter(First.Block).count(Second.Block) != 0;
+        if (Follows && (!Earliest || SM.isBeforeInTranslationUnit(First.Call->getBeginLoc(), Earliest->Call->getBeginLoc())))
+          Earliest = &First;
+      }
+      if (!Earliest)
+        continue;
+      diag(SM.getExpansionLoc(Second.Call->getBeginLoc()),
+           "This command response in %0 can execute after an earlier command response on the same path.")
+          << Fn->getName();
+      diag(SM.getExpansionLoc(Earliest->Call->getBeginLoc()), "an earlier command response", DiagnosticIDs::Note);
+    }
+  }
+
+private:
+  std::set<const FunctionDecl *> Seen;
+  // The parameter of Fn that E reads, if E is exactly that.
+  static const ParmVarDecl *parameter(const Expr *E, const FunctionDecl *Fn) {
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts()))
+      if (const auto *P = dyn_cast<ParmVarDecl>(DRE->getDecl()); P && P->getDeclContext() == Fn)
+        return P;
+    return nullptr;
+  }
+};
+
 // cpp/fprime/no-blocking-in-isr and cpp/fprime/no-blocking-in-sched-handler
 class NoBlockingCheckBase : public ClangTidyCheck {
 public:
@@ -306,6 +376,7 @@ private:
 void registerHandlerChecks(ClangTidyCheckFactories &F) {
   F.registerCheck<InternalPortInvokeCheck>("fprime-internal-port-invoke");
   F.registerCheck<ValidationFailureReturnCheck>("fprime-validation-failure-return");
+  F.registerCheck<DuplicateCommandResponseCheck>("fprime-duplicate-command-response");
   F.registerCheck<NoBlockingInIsrCheck>("fprime-no-blocking-in-isr");
   F.registerCheck<NoBlockingInSchedHandlerCheck>("fprime-no-blocking-in-sched-handler");
   F.registerCheck<NoFileAccessInCriticalCheck>("fprime-no-file-access-in-critical");

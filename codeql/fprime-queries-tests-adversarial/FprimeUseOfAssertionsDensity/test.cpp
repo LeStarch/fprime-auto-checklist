@@ -254,3 +254,166 @@ void braceLines(U32 x)
     sink(2);
   }
 }
+
+// --- rejecting command responses ---
+namespace Fw {
+struct CmdResponse {
+  enum T { OK, VALIDATION_ERROR, EXECUTION_ERROR };
+  CmdResponse(T value) : e(value) {}
+  T e;
+};
+}  // namespace Fw
+#define RESPOND_OK(op, seq) this->cmdResponse_out(op, seq, Fw::CmdResponse::OK)
+#define RESPOND_BAD(op, seq) this->cmdResponse_out(op, seq, Fw::CmdResponse::VALIDATION_ERROR)
+void cmdSink(unsigned value);
+struct CmdComp {
+  void cmdResponse_out(unsigned opCode, unsigned cmdSeq, Fw::CmdResponse response);
+  void notAResponse(unsigned opCode, unsigned cmdSeq, Fw::CmdResponse response);
+  Fw::CmdResponse::T m_last;
+  // Only OK through a macro: still a violation.
+  void A_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    RESPOND_OK(op, seq);
+  }
+  // A failure response through a macro.
+  void B_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    if (arg > 10) {
+      RESPOND_BAD(op, seq);
+      return;
+    }
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    RESPOND_OK(op, seq);
+  }
+  // The failure constant goes to another function: no exemption.
+  void C_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    if (arg > 10) {
+      this->notAResponse(op, seq, Fw::CmdResponse::VALIDATION_ERROR);
+      return;
+    }
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    this->cmdResponse_out(op, seq, Fw::CmdResponse::OK);
+  }
+  // The failure response is sent only inside a lambda: the handler itself is not exempt.
+  void D_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    auto reject = [this, op, seq] { this->cmdResponse_out(op, seq, Fw::CmdResponse::VALIDATION_ERROR); };
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    reject();
+    this->cmdResponse_out(op, seq, Fw::CmdResponse::OK);
+  }
+  // A response held in a variable is a computed response.
+  void E_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    Fw::CmdResponse response = Fw::CmdResponse::OK;
+    if (arg > 10) {
+      response = Fw::CmdResponse::EXECUTION_ERROR;
+    }
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    this->cmdResponse_out(op, seq, response);
+  }
+  // OK wrapped in an explicit conversion is still only OK.
+  void F_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    this->cmdResponse_out(op, seq, Fw::CmdResponse(Fw::CmdResponse::OK));
+  }
+  // The failure branch does not return: the response is not a binding check.
+  void G_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    if (arg > 10) {
+      this->cmdResponse_out(op, seq, Fw::CmdResponse::VALIDATION_ERROR);
+    }
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+  }
+  // A rejecting response in a loop does not exit the function.
+  void H_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    unsigned count = 0;
+    while (count < 3) {
+      count++;
+      this->cmdResponse_out(op, seq, Fw::CmdResponse::EXECUTION_ERROR);
+    }
+    cmdSink(count);
+    cmdSink(count);
+    cmdSink(count);
+    cmdSink(count);
+    cmdSink(count);
+  }
+  // Every branch ends the function right after its response: no return statement needed.
+  void I_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    if (arg > 10) {
+      this->cmdResponse_out(op, seq, Fw::CmdResponse::VALIDATION_ERROR);
+    } else if (arg > 5) {
+      cmdSink(arg);
+      this->cmdResponse_out(op, seq, Fw::CmdResponse::EXECUTION_ERROR);
+    } else {
+      cmdSink(arg);
+      cmdSink(arg);
+      this->cmdResponse_out(op, seq, Fw::CmdResponse::OK);
+    }
+  }
+  // Work on a local copy of the argument between the response and the return.
+  void J_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    const unsigned copy = arg;
+    if (copy > 10) {
+      this->cmdResponse_out(op, seq, Fw::CmdResponse::VALIDATION_ERROR);
+      cmdSink(copy);
+      return;
+    }
+    cmdSink(copy);
+    cmdSink(copy);
+    cmdSink(copy);
+    cmdSink(copy);
+    this->m_last = Fw::CmdResponse::OK;
+  }
+  // Work in the same statement, after the response in evaluation order.
+  void K_cmdHandler(unsigned op, unsigned seq, unsigned arg) {
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    cmdSink(arg);
+    (this->cmdResponse_out(op, seq, Fw::CmdResponse::EXECUTION_ERROR), cmdSink(arg));
+  }
+};

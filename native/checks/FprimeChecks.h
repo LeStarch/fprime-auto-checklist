@@ -14,6 +14,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace clang {
 namespace tidy {
@@ -35,6 +36,21 @@ bool isIsrName(llvm::StringRef Name);
 inline bool isSchedInHandler(llvm::StringRef Name) {
   return Name.contains("schedIn") && Name.endswith("_handler");
 }
+/// The blocks that can be entered after leaving From, following one or more reachable edges
+/// (From itself only when it lies on a cycle).
+inline std::set<const CFGBlock *> blocksAfter(const CFGBlock *From) {
+  std::set<const CFGBlock *> Visited;
+  std::vector<const CFGBlock *> Work{From};
+  while (!Work.empty()) {
+    const CFGBlock *B = Work.back();
+    Work.pop_back();
+    for (const CFGBlock::AdjacentBlock &Succ : B->succs())
+      if (const CFGBlock *Next = Succ.getReachableBlock(); Next && Visited.insert(Next).second)
+        Work.push_back(Next);
+  }
+  return Visited;
+}
+
 inline bool isFprimeHandler(llvm::StringRef Name) {
   return Name.endswith("_handler") || Name.endswith("_cmdHandler") || Name.endswith("_internalInterfaceHandler");
 }

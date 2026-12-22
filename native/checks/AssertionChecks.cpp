@@ -297,10 +297,13 @@ public:
       return;
     if (logsEvents(Fn->getBody()))
       return;
+    if (rejectsCommand(Fn, *R.Context))
+      return;
     if (isAssertInfrastructure(Fn))
       return;
     diag(Fn->getLocation(), "All functions of more than 10 lines should have at least one assertion, unless they "
-                            "handle errors by returning a status enum or bool, or by emitting a WARNING/FATAL event.");
+                            "handle errors by returning a status enum or bool, by emitting a WARNING/FATAL event, or by sending a "
+                            "rejecting command response and returning.");
   }
 
 private:
@@ -365,6 +368,57 @@ private:
       if (const auto *E = dyn_cast<EnumDecl>(D); E && E->getName() == "T")
         return true;
     return false;
+  }
+  static void enumConstants(const Stmt *S, bool &NonOk, bool &Ok) {
+    if (!S)
+      return;
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(S))
+      if (const auto *EC = dyn_cast<EnumConstantDecl>(DRE->getDecl()))
+        (identName(EC) == "OK" ? Ok : NonOk) = true;
+    for (const Stmt *C : S->children())
+      enumConstants(C, NonOk, Ok);
+  }
+  // Nothing executes between element It of B and the function's exit other than a return.
+  static bool exitsAfter(const CFGBlock *B, CFGBlock::const_iterator It, const CFG &Graph) {
+    for (auto Later = std::next(It); Later != B->end(); ++Later) {
+      auto S = Later->getAs<CFGStmt>();
+      if (!S || !(isa<ReturnStmt>(S->getStmt()) || isa<ExprWithCleanups>(S->getStmt())))
+        return false;
+    }
+    if (B->getTerminatorStmt())
+      return false;
+    for (const CFGBlock *After : blocksAfter(B))
+      if (After != &Graph.getExit())
+        return false;
+    return true;
+  }
+  // The command handler's form of a status return: Fn sends cmdResponse_out(_, _, R) where R is
+  // anything but the constant OK (a failure constant or a computed response), and exits right
+  // after every such response. Only then is the response a binding check, as an assertion is.
+  // Lambda bodies are other functions and are not part of Fn's control flow.
+  static bool rejectsCommand(const FunctionDecl *Fn, ASTContext &Ctx) {
+    CFG::BuildOptions Options;
+    std::unique_ptr<CFG> Graph = CFG::buildCFG(Fn, Fn->getBody(), &Ctx, Options);
+    if (!Graph)
+      return false;
+    bool Rejects = false;
+    for (const CFGBlock *B : *Graph) {
+      for (auto It = B->begin(); It != B->end(); ++It) {
+        auto S = It->getAs<CFGStmt>();
+        const auto *C = S ? dyn_cast<CallExpr>(S->getStmt()) : nullptr;
+        const FunctionDecl *Callee = C ? C->getDirectCallee() : nullptr;
+        if (!Callee || identName(Callee) != "cmdResponse_out" || C->getNumArgs() < 3)
+          continue;
+        bool NonOk = false, Ok = false;
+        enumConstants(C->getArg(2), NonOk, Ok);
+        if (!NonOk && Ok)
+          continue; // the constant OK
+        if (!exitsAfter(B, It, *Graph))
+          return false;
+        Rejects = true;
+      }
+    }
+    return Rejects;
   }
   static bool logsEvents(const Stmt *S) {
     if (!S)
