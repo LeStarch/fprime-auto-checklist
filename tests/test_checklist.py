@@ -140,3 +140,11 @@ def test_a_not_done_skip_is_unchecked_whatever_its_text_holds():
     ev = results.CodeqlEvidence(ran=False, reason="x")
     detail = "not done yet: component 'Ghost' is not instantiated; not read: no checkout below fx/declares no"
     assert results.judge_item(item, {"C1": _rec("C1", "skip", detail=detail)}, ev).status == results.UNCHECKED
+
+
+def test_an_asynchronous_rate_group_port_needs_no_performance_requirement():
+    """Row 1.6 does not apply to the handler of an async Svc.Sched input port."""
+    rule = checklist.REVIEW_RULES["CL-6"]
+    assert "asynchronous rate group input port (async input port of type Svc.Sched)" in rule
+    assert "needs no runtime performance requirement" in rule
+    assert "N/A when none of them is performance-relevant" in rule
