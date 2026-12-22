@@ -289,7 +289,12 @@ ITEMS: Tuple[Item, ...] = (
         "Are the priorities of all data products produced by the component configurable via command(s) or parameter(s)?",
         (check("I3"),),
     ),
-    Item("3.13", "3", "Are all commands acknowledged with success/failure?", (codeql("command-response"),)),
+    Item(
+        "3.13",
+        "3",
+        "Are all commands acknowledged with success/failure?",
+        (codeql("command-response"), codeql("duplicate-command-response")),
+    ),
     Item(
         "3.14",
         "3",
